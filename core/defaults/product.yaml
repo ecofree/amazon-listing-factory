@@ -1,5 +1,8 @@
 archetype: default
 
+template:
+  delivery_warning_fields: [fabric_type, model_name, item_shape, is_assembly_required, finish_type]
+
 variation_themes:
   - COLOR
   - SIZE

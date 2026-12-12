@@ -21,10 +21,11 @@ from .text_evidence import extract_measurements, us_measurement_text, measuremen
 
 
 class CopyWriterError(RuntimeError):
-    def __init__(self, message: str, *, retryable: bool = False, fields: tuple[str, ...] = ()) -> None:
+    def __init__(self, message: str, *, retryable: bool = False, fields: tuple[str, ...] = (), reason_code='', request_outcome='') -> None:
         super().__init__(message)
         self.retryable = retryable
         self.fields = fields
+        self.reason_code,self.request_outcome=reason_code,request_outcome
 
 
 @dataclass(frozen=True)
@@ -49,13 +50,11 @@ class CopyWriterConfig:
 COPY_CACHE_MAX_ENTRIES = 256
 _LOGGER = logging.getLogger(__name__)
 COPY_RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
-COPY_WRITER_PROMPT_VERSION = "copy-writer-v30-child-derived-parent"
+COPY_WRITER_PROMPT_VERSION = "copy-writer-v31-bound-measurement-repair"
 _CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 TITLE_PREFERRED_CHARS = 68
 TITLE_MAX_CHARS = 75
-ITEM_HIGHLIGHT_MIN_COUNT = 2
 ITEM_HIGHLIGHT_MAX_COUNT = 5
-ITEM_HIGHLIGHT_MAX_WORDS = 6
 ITEM_HIGHLIGHT_TOTAL_LIMIT_CHARS = 120
 ITEM_HIGHLIGHT_SEPARATOR = ", "
 BULLET_PREFERRED_CHARS = BULLET_MODEL_MAX_CHARS = 120
@@ -220,13 +219,14 @@ def rewrite_listing_copy(
     deadline_monotonic: float | None = None,
     trace_dir: Path | None = None,
     receipt_root: Path | None = None, request_owners: tuple[str, ...] = (), retry_received: bool = False,
+    recover_only: bool = False,
 ) -> dict[str, Any]:
     config = replace(load_copy_writer_config(env), deadline_monotonic=deadline_monotonic, trace_dir=trace_dir,
                      receipt_root=receipt_root, request_owners=request_owners, retry_received=retry_received)
-    if not config.enabled:
-        raise CopyWriterError('Copy AI is disabled',retryable=True)
-    if not config.api_key:
-        raise CopyWriterError('Copy AI API key is not configured',retryable=True)
+    if not recover_only and not config.enabled:
+        raise CopyWriterError('Copy AI is disabled',retryable=True,reason_code='configuration_failure',request_outcome='not_sent')
+    if not recover_only and not config.api_key:
+        raise CopyWriterError('Copy AI API key is not configured',retryable=True,reason_code='configuration_failure',request_outcome='not_sent')
     product_specific = _copy_safe_product_specific(product_specific, brand=brand, source_title=source_title)
     market_context = _copy_market_context(
         env=env,
@@ -258,18 +258,24 @@ def rewrite_listing_copy(
         cached = _CACHE.pop(cache_key)
         _CACHE[cache_key] = cached
         return cached
-    result = _rewrite_listing_copy_with_openai(
-        config=config,
-        category=category,
-        brand=brand,
-        row_type=row_type,
-        source_title=source_title,
-        source_bullets=source_bullets,
-        source_description=source_description,
-        product_specific=product_specific,
-        market_context=market_context,
-        forbidden_reference_brands=forbidden_reference_brands,
-    )
+    if recover_only:
+        result = _recover_saved_copy(config, category=category, brand=brand, row_type=row_type,
+            product_specific={**product_specific,'source_description':us_measurement_text(
+                _redact_reference_brands(source_description, forbidden_reference_brands))},
+            market_context=market_context, forbidden_reference_brands=forbidden_reference_brands)
+    else:
+        result = _rewrite_listing_copy_with_openai(
+            config=config,
+            category=category,
+            brand=brand,
+            row_type=row_type,
+            source_title=source_title,
+            source_bullets=source_bullets,
+            source_description=source_description,
+            product_specific=product_specific,
+            market_context=market_context,
+            forbidden_reference_brands=forbidden_reference_brands,
+        )
     result["_model"] = config.model
     result["_request_fingerprint"] = cache_key
     _store_cache(cache_key, result)
@@ -455,6 +461,7 @@ def _rewrite_listing_copy_with_openai(
         "item_highlights": [us_measurement_text(_redact_reference_brands(item, forbidden_reference_brands)) for item in source_bullets],
         "description": us_measurement_text(_redact_reference_brands(source_description, forbidden_reference_brands)),
     }
+    from .copy_measurements import copy_measurement_evidence
     payload = {
         "model": config.model,
         "messages": [
@@ -500,11 +507,11 @@ def _rewrite_listing_copy_with_openai(
                 "role": "user",
                 "content": json.dumps(
                     {
-                        "task": "Rewrite the brandless listing title, synthesize multiple source-supported Item Highlights, write five bullets, and write the product description.",
+                        "task": "Write a brandless listing title, distinct supported bullets and product description. Add Item Highlights when useful.",
                         "constraints": {
                             "title_preferred_chars": TITLE_PREFERRED_CHARS,
                             "title_max_chars": TITLE_MAX_CHARS,
-                            "bullet_count": 5,
+                            "bullet_count": "one to five for a child; zero to five for a parent",
                             "bullet_preferred_chars": BULLET_PREFERRED_CHARS,
                             "bullet_max_chars": BULLET_MODEL_MAX_CHARS,
                             "description_target_chars": "700-1200",
@@ -566,6 +573,7 @@ def _rewrite_listing_copy_with_openai(
                             **source_for_model,
                         },
                         "known_product_facts": product_specific,
+                        "measurement_evidence": copy_measurement_evidence(product_specific),
                         "concrete_facts_to_cover": _concrete_prompt_facts(product_specific),
                         "fact_semantics": {
                             "item_weight": "product's own mass only; never express as load or weight capacity",
@@ -574,9 +582,9 @@ def _rewrite_listing_copy_with_openai(
                         "market_search_reference": _market_context_for_model(market_context),
                             "output_schema": {
                              "title": f"brandless natural phrase preferably <={TITLE_PREFERRED_CHARS} chars, hard max <={TITLE_MAX_CHARS} chars; if a confirmed size is used it must be the first phrase",
-                             "item_highlights": f"array of {ITEM_HIGHLIGHT_MIN_COUNT}-{ITEM_HIGHLIGHT_MAX_COUNT} distinct source-supported phrases, each 2-{ITEM_HIGHLIGHT_MAX_WORDS} words; their comma-and-space joined text must be under {ITEM_HIGHLIGHT_TOTAL_LIMIT_CHARS} characters",
+                             "item_highlights": f"array of up to {ITEM_HIGHLIGHT_MAX_COUNT} distinct source-supported phrases, joined under {ITEM_HIGHLIGHT_TOTAL_LIMIT_CHARS} characters; empty is allowed",
                              "bullets": [
-                                ("zero to five shared strings" if row_type.casefold() == 'parent' else "exactly five strings") + f", target <={BULLET_MODEL_MAX_CHARS} chars, audit hard max <={BULLET_AUDIT_MAX_CHARS} chars",
+                                ("zero to five shared strings" if row_type.casefold() == 'parent' else "one to five strings") + f", target <={BULLET_MODEL_MAX_CHARS} chars, audit hard max <={BULLET_AUDIT_MAX_CHARS} chars",
                                 "each bullet starts with CAPITALIZED FEATURE LABEL: followed by description",
                                 "each bullet focuses on a different selling point",
                             ],
@@ -606,7 +614,7 @@ def _rewrite_listing_copy_with_openai(
             try:
                 body = _merge_copy_repair(invalid_copy, body, repair_fields)
             except CopyWriterError as exc:
-                if attempt >= parse_attempts:raise CopyWriterError(str(exc), retryable=True) from exc
+                if attempt >= parse_attempts:raise CopyWriterError(str(exc), reason_code='copy_validation_exhausted', request_outcome='response_received') from exc
                 payload = _copy_validation_repair_payload(payload, str(exc), invalid_body=_copy_body(invalid_copy), failed_fields=repair_fields)
                 continue
         try:
@@ -625,16 +633,16 @@ def _rewrite_listing_copy_with_openai(
             error_text = str(exc)
             if _is_non_json_copy_error(error_text):
                 if attempt >= parse_attempts:
-                    raise CopyWriterError(str(exc), retryable=True) from exc
+                    raise CopyWriterError(str(exc), reason_code='copy_validation_exhausted', request_outcome='response_received') from exc
                 payload = _copy_json_repair_payload(payload, error_text, invalid_body=body)
                 continue
             if attempt >= parse_attempts:
-                raise CopyWriterError(str(exc), retryable=True) from exc
+                raise CopyWriterError(str(exc), reason_code='copy_validation_exhausted', request_outcome='response_received') from exc
             if not exc.fields:raise
             repair_fields=exc.fields;invalid_copy=_copy_response_content_object(body)
             payload = _copy_validation_repair_payload(payload, error_text, invalid_body=body, failed_fields=repair_fields)
     if result is None:
-        raise CopyWriterError("Copy AI response could not be parsed", retryable=True)
+        raise CopyWriterError("Copy AI response could not be parsed", reason_code='copy_validation_exhausted', request_outcome='response_received')
     result["_provider"] = config.base_url
     if market_context:
         result["_market_search_reference"] = {
@@ -669,8 +677,8 @@ def _copy_json_repair_payload(
     user_payload["output_contract"] = {
         "required_keys": ["title", "item_highlights", "bullets", "description"],
         "title": "string only",
-        "item_highlights": ("empty array allowed for Parent; otherwise " if str(user_payload.get("row_type", "")).lower() == "parent" else "") + f"array of {ITEM_HIGHLIGHT_MIN_COUNT}-{ITEM_HIGHLIGHT_MAX_COUNT} strings whose comma-separated total is under {ITEM_HIGHLIGHT_TOTAL_LIMIT_CHARS} characters",
-        "bullets": "array of zero to five shared strings" if str(user_payload.get('row_type', '')).casefold() == 'parent' else "array of exactly five strings",
+        "item_highlights": f"array of up to {ITEM_HIGHLIGHT_MAX_COUNT} strings whose comma-separated total is under {ITEM_HIGHLIGHT_TOTAL_LIMIT_CHARS} characters",
+        "bullets": "array of zero to five shared strings" if str(user_payload.get('row_type', '')).casefold() == 'parent' else "array of one to five strings",
         "description": "string only",
         "forbidden_output": [
             "reasoning",
@@ -721,6 +729,16 @@ def _copy_validation_repair_payload(
     user_payload["task"] = "Repair every listed failed field together. Other fields and bullet indexes are immutable."
     user_payload["validation_error"] = _response_snippet(error_text, limit=1000)
     user_payload["invalid_copy_to_repair"] = _copy_invalid_response_text(invalid_body)
+    from .copy_measurements import copy_measurement_issues
+    user_payload['measurement_repair_contract'] = {
+        'evidence': user_payload.get('measurement_evidence', []),
+        'issues_by_field': {field: copy_measurement_issues(value if isinstance(value,list) else [value],
+                            user_payload.get('known_product_facts',{}))
+                            for field,value in _copy_field_values(invalid) if field in failed_fields},
+        'instruction': 'Label every dimension with its original object and axis from evidence. Never infer L/W/H order. '
+                       'When the evidence cannot bind an axis, omit that numeric claim; describe only supported nonnumeric benefits. '
+                       'A labelled dimension example is 24 inches wide, 8 inches deep, 30 inches high; example values are not product facts.',
+    }
     if "title exceeds" in error_text.lower():
         user_payload["title_repair_contract"] = {
             "target": f"{TITLE_PREFERRED_CHARS} characters or fewer",
@@ -750,15 +768,14 @@ def _copy_validation_repair_payload(
         }
     if "item highlight" in error_text.lower() or "item_highlights" in error_text.lower():
         user_payload["item_highlights_repair_contract"] = {
-            "shape": ("empty array allowed for Parent; otherwise " if str(user_payload.get("row_type", "")).lower() == "parent" else "") + f"{ITEM_HIGHLIGHT_MIN_COUNT}-{ITEM_HIGHLIGHT_MAX_COUNT} distinct concrete source-supported phrases",
-            "word_limit": f"2-{ITEM_HIGHLIGHT_MAX_WORDS} words per phrase",
+            "shape": f"Up to {ITEM_HIGHLIGHT_MAX_COUNT} distinct source-supported phrases. Empty is allowed.",
             "joined_character_limit": f"under {ITEM_HIGHLIGHT_TOTAL_LIMIT_CHARS} characters including comma-and-space separators",
             "source": "synthesize only from source.item_highlights and confirmed product facts",
-            "forbidden": "Do not return sentences, duplicate phrases, copied source statements, unsupported claims, or an empty Child array.",
+            "forbidden": "Do not return duplicate phrases, copied source statements or unsupported claims.",
         }
     user_payload["repair_rules"] = [
         "Return only output_keys as JSON. replacement_bullets is an array of {index: one-based original index, text: replacement} for exactly the requested indexes.",
-        "Count every character including spaces and punctuation before returning.",
+        "Count every character including spaces and punctuation before returning; each standalone number, x and unit is also a word in highlights.",
         f"Keep the title at or below {TITLE_MAX_CHARS} characters.",
         f"Keep every bullet at or below {BULLET_AUDIT_MAX_CHARS} characters and target {BULLET_MODEL_MAX_CHARS}.",
         "If the title was too long, rebuild it as a short buyer-facing title instead of editing word-by-word.",
@@ -794,7 +811,7 @@ def _merge_copy_repair(invalid: dict[str, Any], body: str, fields: tuple[str, ..
         merged[field] = repaired[field]
     indexes = {int(field[8:-1]) for field in fields if field.startswith('bullets[')}
     if indexes:
-        if isinstance(repaired.get('bullets'),list) and len(repaired['bullets'])==5:
+        if isinstance(repaired.get('bullets'),list) and len(repaired['bullets']) == len(merged['bullets']):
             replacements = {i:repaired['bullets'][i] for i in indexes}
         else:
             rows=repaired.get('replacement_bullets')
@@ -823,12 +840,12 @@ def _select_item_highlights_within_budget(values: list[str]) -> list[str]:
         phrases.append(phrase)
         if len(phrases) >= 12:
             break
-    for count in range(min(ITEM_HIGHLIGHT_MAX_COUNT, len(phrases)), ITEM_HIGHLIGHT_MIN_COUNT - 1, -1):
+    for count in range(min(ITEM_HIGHLIGHT_MAX_COUNT, len(phrases)), 0, -1):
         for indexes in combinations(range(len(phrases)), count):
             selected = [phrases[index] for index in indexes]
             if len(ITEM_HIGHLIGHT_SEPARATOR.join(selected)) < ITEM_HIGHLIGHT_TOTAL_LIMIT_CHARS:
                 return selected
-    return phrases
+    return []
 
 
 def _copy_payload_clone(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1081,8 +1098,71 @@ def rewrite_title(**kwargs: Any) -> str:
     return str(rewrite_listing_copy(**kwargs).get("title") or "")
 
 
+def _recover_saved_copy(config: CopyWriterConfig, **validation) -> dict[str, Any]:
+    """Recheck a complete reply and its recorded repair input with the current validator."""
+    from .io import read_json
+    from .service_response import LocalResponseUnavailable, ServiceOutcomeUnknown, perform_request
+
+    valid = []
+    if config.trace_dir and config.receipt_root and config.request_owners:
+        for trace in config.trace_dir.glob('*.request.json'):
+            receipt = {}
+            try:
+                payload = read_json(trace)
+                submitted = _copy_payload_user(payload)
+                identity = {'operation':'copy_completion','provider':copy_request_identity(config),'payload':payload}
+                body = perform_request(config.receipt_root, list(config.request_owners), identity, None,
+                                       receipt_observer=receipt.update).decode('utf-8')
+                if fields := submitted.get('failed_fields'):
+                    if not isinstance(fields,list) or any(not isinstance(field,str) or not re.fullmatch(
+                        r'title|description|item_highlights|bullets(?:\[\d+\])?',field) for field in fields):
+                        continue
+                    draft = json.loads(submitted['invalid_copy_to_repair'])
+                    body = _merge_copy_repair(draft, body, tuple(fields))
+                result = _parse_copy_response(body, **validation)
+            except (LocalResponseUnavailable,ServiceOutcomeUnknown,CopyWriterError,OSError,ValueError,KeyError,IndexError,TypeError):
+                continue
+            receipt_id = Path(receipt['receipt']).stem
+            valid.append((receipt_id,{**result,'_provider':config.base_url,'_recovered_request':receipt_id}))
+    if not valid:
+        raise CopyWriterError('No saved response passed current copy validation',
+                              reason_code='copy_validation_exhausted',request_outcome='response_received')
+    return max(valid,key=lambda item:item[0])[1]
+
+
+def _copy_refusal(error, endpoint, checkpoint):
+    from email.utils import parsedate_to_datetime
+    from .service_response import rejected_submission
+    allowed = {401: {'invalid_api_key', 'invalid_token', 'authentication_error', 'unauthorized'},
+               403: {'permission_denied', 'insufficient_permissions', 'forbidden'},
+               429: {'rate_limit_exceeded', 'rate_limit_error', 'too_many_requests', 'insufficient_quota'}}
+    if error.code not in allowed or error.url != endpoint:
+        return None
+    body = error.read(65537)
+    headers = error.headers or {}
+    if len(body) > 65536 or str(headers.get('Content-Length', len(body))).strip() != str(len(body)):
+        return None
+    try:
+        payload = json.loads(body)
+        detail = payload['error']
+        if payload.get('choices') or not isinstance(detail, dict) or not any(
+                str(detail.get(k, '')).lower() in allowed[error.code] for k in ('type','code')):
+            return None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    retry_at = None
+    delay = headers.get('Retry-After')
+    if error.code == 429 and delay:
+        try:
+            retry_at = time.time() + int(delay) if str(delay).isdigit() else parsedate_to_datetime(delay).timestamp()
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return rejected_submission(checkpoint, body, http_status=error.code, retry_at=retry_at)
+
+
 def _post_chat_completion(config: CopyWriterConfig, payload: dict[str, Any]) -> str:
-    from .service_response import perform_request, known_unsent, ServiceOutcomeUnknown
+    from .io import read_json
+    from .service_response import perform_request, known_unsent, request_key, saved_request_key, ServiceOutcomeUnknown, RequestRejected
     if config.deadline_monotonic is not None and config.deadline_monotonic <= time.monotonic():
         raise CopyWriterError('Copy execution deadline exhausted before request', retryable=True)
     root = config.receipt_root or (config.trace_dir / 'requests' if config.trace_dir else None)
@@ -1091,7 +1171,36 @@ def _post_chat_completion(config: CopyWriterConfig, payload: dict[str, Any]) -> 
     if not config.request_owners and config.trace_dir is None:
         raise CopyWriterError('Copy POST requires stable logical request owners; no request sent')
     owners = list(config.request_owners) or ['copy:' + str(config.trace_dir.resolve())]
+    def canonical_wire(wire):
+        try:
+            content=_copy_payload_user(wire)
+        except (KeyError,IndexError,TypeError,ValueError):
+            return wire
+        messages=list(wire['messages'])
+        messages[1]={**messages[1], 'content':json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(',', ':'))}
+        return {**wire,'messages':messages}
+
+    payload=canonical_wire(payload)
     identity = {'operation': 'copy_completion', 'provider': copy_request_identity(config), 'payload': payload}
+    # A prior wire serialization retains its exact receipt and authorization.
+    equivalents = {}
+    if config.trace_dir:
+        for trace in config.trace_dir.glob('*.request.json'):
+            try:
+                saved = read_json(trace)
+                if saved != payload and canonical_wire(saved) == payload:
+                    original = {**identity, 'payload':saved}
+                    equivalents[request_key(original)] = original
+            except (OSError,ValueError,KeyError,IndexError,TypeError):
+                continue
+    if equivalents:
+        current_key = request_key(identity)
+        try:
+            saved_key = saved_request_key(root, owners, {current_key, *equivalents})
+        except ServiceOutcomeUnknown as exc:
+            raise CopyWriterError(str(exc), retryable=False) from exc
+        identity = equivalents.get(saved_key, identity)
+        payload = identity['payload']
     attempts = _copy_retry_attempts(config)
     last_exc: Exception | None = None
     for attempt in range(1, attempts + 1):
@@ -1116,17 +1225,24 @@ def _post_chat_completion(config: CopyWriterConfig, payload: dict[str, Any]) -> 
                 from .batch_ledger import admit_paid_request
                 from .service_response import prepare_request,start_submission
                 with prepare_request():admit_paid_request('copy')
-                start_submission()
-                with urllib.request.urlopen(request, timeout=timeout) as response:
-                    return response.read(16 * 1024 * 1024 + 1)
-            def rejected(exc):
-                return known_unsent(exc) or (isinstance(exc, urllib.error.HTTPError) and exc.code in {400, 401, 403, 404, 422, 429})
-            raw = perform_request(root, owners, identity, send, known_not_executed=rejected, retry_received=config.retry_received)
+                checkpoint = start_submission()
+                try:
+                    with urllib.request.urlopen(request, timeout=timeout) as response:
+                        return response.read(16 * 1024 * 1024 + 1)
+                except urllib.error.HTTPError as exc:
+                    refusal = _copy_refusal(exc, request.full_url, checkpoint)
+                    if refusal is not None:raise refusal from exc
+                    raise
+            raw = perform_request(root, owners, identity, send, known_not_executed=known_unsent, retry_received=config.retry_received,
+                                  connection_revision=hashlib.sha256(config.api_key.encode()).hexdigest())
             body = raw.decode('utf-8', errors='replace')
             _copy_trace(config, trace_id, 'response.txt', body)
             return body
         except ServiceOutcomeUnknown as exc:
             raise CopyWriterError(str(exc), retryable=False) from exc
+        except RequestRejected as exc:
+            raise CopyWriterError(f'Copy provider declined the request (HTTP {exc.code})', retryable=not exc.exhausted,
+                                  request_outcome='rejected') from exc
         except urllib.error.HTTPError as exc:
             last_exc = exc
             if exc.code not in COPY_RETRY_STATUS_CODES or attempt >= attempts:
@@ -1203,6 +1319,7 @@ def _parse_copy_response(
     forbidden_reference_brands: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     parsed = _copy_response_content_object(body)
+    parsed.setdefault('item_highlights', [])
     if set(parsed) != {"title", "item_highlights", "bullets", "description"}:
         raise CopyWriterError("Copy AI response must contain title, item_highlights, bullets, and description keys only")
     if not all(isinstance(parsed.get(key), str) for key in ("title", "description")):
@@ -1211,12 +1328,13 @@ def _parse_copy_response(
     if not isinstance(item_highlights_raw, list) or not all(isinstance(item, str) for item in item_highlights_raw):
         raise CopyWriterError("Copy AI item_highlights must be an array of strings",fields=('item_highlights',))
     bullets_raw = parsed.get("bullets")
-    if (not isinstance(bullets_raw, list) or (len(bullets_raw) > 5 if str(row_type).casefold() == 'parent' else len(bullets_raw) != 5)
+    min_bullets = 0 if str(row_type).casefold() == 'parent' else 1
+    if (not isinstance(bullets_raw, list) or not min_bullets <= len(bullets_raw) <= 5
             or not all(isinstance(item, str) for item in bullets_raw)):
         raise CopyWriterError("Copy AI response bullet count is invalid for its row type",fields=('bullets',))
-    title = _model_text(us_measurement_text(parsed["title"]))
+    from .copy_measurements import label_nominal_title_size
+    title = label_nominal_title_size(_model_text(us_measurement_text(parsed["title"])), product_specific or {})
     item_highlights = _normalize_item_highlights([us_measurement_text(item) for item in item_highlights_raw])
-    optional_parent_highlights = str(row_type or "").strip().casefold() == "parent" and not item_highlights
     bullets = [_model_text(us_measurement_text(item)) for item in bullets_raw]
     description = _model_text(us_measurement_text(parsed["description"]))
     if not title or not description or any(not item for item in item_highlights) or any(not item for item in bullets):
@@ -1247,16 +1365,13 @@ def _parse_copy_response(
         issues.append("Copy title size or dimension must appear at the beginning")
         failed.add('title')
     normalized_highlights = [re.sub(r"\W+", " ", item.casefold()).strip() for item in item_highlights]
-    if not optional_parent_highlights and not ITEM_HIGHLIGHT_MIN_COUNT <= len(item_highlights) <= ITEM_HIGHLIGHT_MAX_COUNT:
-        issues.append(f"Copy Item Highlights must contain {ITEM_HIGHLIGHT_MIN_COUNT}-{ITEM_HIGHLIGHT_MAX_COUNT} phrases")
+    if len(item_highlights) > ITEM_HIGHLIGHT_MAX_COUNT:
+        issues.append(f"Copy Item Highlights exceed {ITEM_HIGHLIGHT_MAX_COUNT} phrases")
         failed.add('item_highlights')
-    if not optional_parent_highlights and any(not 2 <= len(item.split()) <= ITEM_HIGHLIGHT_MAX_WORDS for item in item_highlights):
-        issues.append(f"Copy Item Highlight phrases must contain 2-{ITEM_HIGHLIGHT_MAX_WORDS} words each")
-        failed.add('item_highlights')
-    if not optional_parent_highlights and len(set(normalized_highlights)) != len(normalized_highlights):
+    if len(set(normalized_highlights)) != len(normalized_highlights):
         issues.append("Copy Item Highlights must be distinct")
         failed.add('item_highlights')
-    if not optional_parent_highlights and len(ITEM_HIGHLIGHT_SEPARATOR.join(item_highlights)) >= ITEM_HIGHLIGHT_TOTAL_LIMIT_CHARS:
+    if len(ITEM_HIGHLIGHT_SEPARATOR.join(item_highlights)) >= ITEM_HIGHLIGHT_TOTAL_LIMIT_CHARS:
         issues.append(f"Copy Item Highlights joined text must be under {ITEM_HIGHLIGHT_TOTAL_LIMIT_CHARS} characters")
         failed.add('item_highlights')
     oversized = [

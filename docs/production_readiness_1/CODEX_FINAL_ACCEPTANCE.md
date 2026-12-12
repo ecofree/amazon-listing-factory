@@ -1,119 +1,58 @@
-# Codex Final Acceptance — Amazon Listing Factory Production Readiness 1.0
+# 当前实施与运维交接（2026-11-17）
 
-**Repository:** `ecofree/amazon-listing-factory`  
-**Branch:** `codex/model-native-image-refactor`  
-**Verified code baseline:** `0ab5e9f355b586849f134009a07f4a1a29a79feb`  
-**Evidence:** [Recovery boundary verification](RECOVERY_BOUNDARY_VERIFICATION_20261113.md), [Dispatcher restart and QA review wake verification](DISPATCHER_RESTART_AND_REVIEW_WAKE_20261113.md), [OS-level dispatcher and review crash verification](OS_LEVEL_DISPATCHER_AND_REVIEW_CRASH_20261113.md), GitHub Actions [43402323893](https://github.com/ecofree/amazon-listing-factory/actions/runs/43402323893).
+当前资格仍为 **ENGINEERING_INCOMPLETE**。本轮已经修复模板入口过宽、子流程原因/耗时丢失、旧错误混入本次结算，以及素材识别授权被内部次数上限挡住的问题。真实原订单已经继续生成、审核和上传；模板适用性与四类完整包尚未闭合。
 
-The verified baseline passes the scoped offline gates below. It is not live-production acceptance. Documentation-only descendants preserve that code evidence; any runtime, test, configuration or workflow change requires its own verified run.
+最新记录见 [原订单恢复整改与真实验收](RESUME_REPAIR_20261117.md) 和 [执行清单](../remediation_20261116/execution_checklist.json)。当前冻结源码指纹为 `5c9aaff178aedbffed4e8b0d50049f3a30457683742a33222f4f4e3d6028d6b8`；默认生产套件 100 项、45.453 秒通过。本轮真实执行已收口：36 张候选、34 张审核通过并发布、68 份导出哈希匹配，完整上架包 0/4；两张硬事实失败与一个 SAM 分区阻塞保留。验收快照在 `test_runs/acceptance/20261117-resume-logic/live-results.json`，仍须区分候选图、QA、上传与完整包。
 
-## 1. Safety rules
+原账本已是 schema 4，本轮开始前 435 条消费准入记录哈希一致。下文较早的 schema 3 迁移说明、旧候选及部署描述仅保留为历史交接依据，不能替代当前状态。代码未提交、未推送。
 
-1. Preserve the fixed production workspace, existing ledger, historical jobs, budgets and unknown receipts. Never initialize a replacement workspace to evade consumption, leases or request uncertainty.
-2. No live paid provider call, real upload or Amazon submission is authorized by this document or by an offline test pass.
-3. Do not reduce frozen children/roles, skip QA, fabricate facts, mark inconclusive evidence as pass, or weaken formal template requirements.
-4. Keep the existing production controller, dispatcher, ledger and artifact authorities. Do not add a parallel controller or shadow task store.
-5. Inspect the latest remote branch and local worktree before changing anything. Preserve uncommitted user work. Do not force-push or merge main as part of acceptance.
-6. Changed production code invalidates the existing execution-source fingerprint. Pause, settle and explicitly reconcile the original workspace revision only with operator authorization. Do not clear historical records as a shortcut.
+基线 504cc7c2368b149a45b50a4901a01ab4bc2d60ec；目标分支 codex/model-native-image-refactor。本轮用户明确要求仅保留工作区修改，所有 implementation_commit 均为 null。冻结与结果见 [执行报告](../remediation_20261116/EXECUTION_REPORT.md)、[执行清单](../remediation_20261116/execution_checklist.json) 和 test_runs/acceptance/20261116-remediation/。
 
-## 2. Verify checkout and executed evidence
+这是当前交接入口。旧 CI 和 2026-11-13 恢复文档仅为其各自 SHA 的历史证据；不得替代本轮验收。架构、状态与恢复约定分别见同目录 PRODUCTION_ARCHITECTURE.md、STATE_TRANSITION_SPEC.md、FAILURE_RECOVERY_MATRIX.md。
 
-Record `git status --short`, `git rev-parse HEAD`, the remote SHA and recent commit history. Confirm the checkout is exactly the verified code baseline or a descendant containing it.
+## 1. 运行模型与已选默认值
 
-GitHub Actions run [43398018584](https://github.com/ecofree/amazon-listing-factory/actions/runs/43398018584) checked out exact HEAD `a8b1cf7d637d4bb98b19a4ed765d48d0cdf280d8` and passed:
+- 运行目录：D:/Amazon_pics/amazon_listing_factory；解释器：D:/anaconda/python.exe。
+- 唯一生产入口：scripts/factory.py batch serve --dispatch；唯一原账本：runtime/production.sqlite。
+- 控制台仅监听 127.0.0.1:8766。当前用户交互登录是 Windows 桌面通知的前提。
+- scripts/Install-ProductionConsole.ps1 默认只预览；指定 -Install 才建立任务。已有同名任务不覆盖。任务在用户登录时启动，失败重启最多 3 次、间隔 1 分钟。
+- scripts/Start-ProductionConsole.ps1 启动现有控制台/dispatcher；日志按独立文件保存于 runtime/service_logs。它不创建账本、升级 schema、增加预算或解除暂停。
+- 控制台读取现有 config.env/config.local.env 中的 FACTORY_ALERT_CHANNEL 和 FACTORY_ALERT_WEBHOOK_URL；默认 Windows desktop，也可配置 HTTPS webhook。不得把 webhook 密钥放进报告。
+- /healthz 检查实际 dispatcher 和通知循环，而非只验证网页。服务循环退出会令宿主退出，供操作系统监督器重启。
 
-| Gate | Ubuntu 26.04 / Python 3.11 | Windows Server 2025 / Python 3.11 |
-|---|---:|---:|
-| Curated production suite | 100/100; 37.366 s; exit 0 | Not run in this Windows job |
-| Targeted unattended/restart/review suite | 12/12; 2.373 s; exit 0 | 12/12; 6.721 s; exit 0 |
-| Synthetic 100-order ledger drill | 100 orders; 2.024 s; exit 0 | 100 orders; 24.792 s; exit 0 |
+本轮没有安装真实计划任务，没有启用生产服务或发送真实通知。已完成隔离工作区内的实际控制台进程重启/暂停保持及只读采样短窗口验证。
 
-The curated suite remains capped at 100 cases and 60 seconds. These durations are reported by the isolated runner, not full workflow/setup time. Both platforms report zero live provider requests and zero uploads. Real image quality, four-category delivery and long-running soak remain untested.
+## 2. 原账本维护顺序
 
-The original `b2d79d1` run failed because a process-tree fixture omitted `sys`; `425ba9c` corrected it. The current result is tied to the exact `a8b1cf7` HEAD, not to those earlier runs.
+此流程是已实现的维护入口，不是本轮已执行的生产操作。原账本仍为 schema 3；直接运行新 worker 会明确拒绝，不隐式迁移。
 
-## 2A. Latest OS-level recovery evidence
+1. 固定原库及明确授权的已登记订单范围；停止旧服务并确认原 running worker 已收口。不得扫描或迁移未登记的历史 jobs。
+2. batch maintenance-pause --decision-id <唯一编号> --reason <维护原因>：兼容原 schema 3 的显式维护入口，只在无 running worker 时记录决定并暂停。
+3. batch backup --destination <新快照目录> --decision-id <唯一编号> --reason <原因>：维护锁、原 job 锁、SQLite backup、工件 SHA 校验，最后提交 commit.json；目的地不得覆盖或嵌入任何原订单。
+4. batch verify-backup --snapshot <快照目录>：验证所有成员和 SQLite integrity_check。
+5. batch restore-rehearsal --snapshot <快照目录> --destination <全新隔离目录>：保留 workspace/order/admission/decision/unknown 和字节身份；只改隔离副本中的登记路径。结果明确为 isolated_inactive，不能取得生产准入；绝不替换原库。
+6. batch migrate-ledger --snapshot <快照目录> --decision-id <唯一编号> --reason <原因>：原表必须仍与已核对快照一致；显式 3→4；既有费用不清零。不能恢复绑定的 admission 继续阻止重复消费。
+7. 按原授权核对 source revision，用 batch rebind-source --expected-revision <原值> --decision-id <编号> --reason <原因> 对原工作区协调。语义变化的原订单分别按 revise-order 协调，不能换订单。
+8. 真正具备资料、预算和验收条件后才部署/恢复。预算变化仅用现有 authorize-budget，并保留原政策版本。
 
-GitHub Actions run [43402323893](https://github.com/ecofree/amazon-listing-factory/actions/runs/43402323893) passed on exact code HEAD `0ab5e9f355b586849f134009a07f4a1a29a79feb`:
+若 service sidecar 丢失但原 admission 快照和原 body 都在，batch restore-receipt --admission-id <原准入> --reason <证据> 只恢复原元数据，再调用原 receipt owner 的本地恢复；不发送新请求。其他收据种类仍使用自身权威，不泛化成自动重购。
 
-| Gate | Ubuntu 26.04 / Python 3.11 | Windows Server 2025 / Python 3.11 |
-|---|---:|---:|
-| Curated suite | 100/100; 55.505 s; exit 0 | Not run in Windows job |
-| Existing unattended suite | 12/12; 2.639 s; exit 0 | 12/12; 7.515 s; exit 0 |
-| OS-level dispatcher/review crash suite | 2/2; 3.470 s; exit 0 | 2/2; 4.224 s; exit 0 |
-| Synthetic ledger drill | 100 orders; 2.524 s; exit 0 | 100 orders; 17.926 s; exit 0 |
+快照会排除未提交原子写入临时文件和锁文件；迟到原始结果在维护结束后落盘。恢复证明覆盖进程/文件/数据库边界，不冒充 Windows 物理断电或另一机器恢复验证。
 
-The curated suite remains exactly 100 cases under the 60-second limit, but this run used 55.505 seconds (4.495 seconds of headroom). Continue monitoring runtime variance; do not raise the budget. No ResourceWarning was emitted by the OS-level process suite after child pipe handles were changed to DEVNULL. Both platform reports recorded zero live provider requests and zero uploads.
+## 3. 原订单异常处理
 
-The new tests:
-- kill an actual OS dispatcher process while its worker subprocess remains alive, then start a second dispatcher and prove it adopts the original lease without launching a duplicate worker;
-- terminate an OS process after the actual HumanReviewV5 owner writes its artifact but before ledger wake; a new process replays the same decision, reconciles the original owner, creates one wake, and completes the pending action;
-- start two independent dispatcher OS processes against that same QA-woken order and prove only one worker is launched.
+Gemini 偶发 503、超时和 402 按短暂冷却及原额度内有限恢复处理。完整 `402 / insufficient_balance` 拒绝保留原响应和准入，等待 180 秒后由原阶段继续；来源识别/QA 的同一 owner 累计三次明确拒绝后升级处理。计划调用继续使用原 planning journal 上限。已成功的响应只本地复用。未确认结果的已发送请求仍保留 unknown，不能仅因冷却结束就重新付费。当前针对证据在 `test_runs/acceptance/20261116-transient-recovery/`；它不代表真实图片质量或供应商持续可用性验收。
 
-The worker command and downstream stage completion are synthetic; this does not execute paid provider calls or real publish/template production.
+先打开原订单证据。确定性文件/身份错误必须修复其来源。QA 事实不确定或硬失败，使用来源绑定的核实/拒绝；确认需要改图时提交明确修改目标和风险确认，原 journal 固定一次 revision，由原 worker 执行。重复点击、进程退出和旧候选失效不能获得额外生图。收到原结果则本地恢复，unknown 留在原费用域。
 
+通知确认仅表示看见事件；不会批准候选或消费。通知失败按同一事件重试，投递失败/耗尽在控制台和健康检查可见。收到渠道响应不等于人已阅读。取消保留全部成功成果、拒绝和消费，不算完成订单。
 
-## 3. Isolated local checks
+## 4. 只读持续观察
 
-Use the isolated project interpreter from the repository root:
+scripts/Observe-ProductionConsole.ps1 -OutputDirectory <全新验收目录> -Hours 72 -IntervalSeconds 60
 
-```powershell
-& $env:AMAZON_FACTORY_PYTHON -B -X utf8 scripts/run_readiness_checks.py --report test_runs/production_readiness_offline_report.json
-```
+脚本只读原控制台 health/status，记录服务资源、订单、告警和费用投影；不派工、不重试、不改变状态。代码身份变化会结束本窗口，采样失败留为 unavailable。输出 observation.json 和 samples.jsonl 只是观察证据，必须与预先冻结的真实到达计划及逐单结果结合。短窗口测试不算 72 小时验收。
 
-For focused process/publication/ledger checks:
+## 5. 保留的边界
 
-```powershell
-& $env:AMAZON_FACTORY_PYTHON -B -X utf8 scripts/run_readiness_checks.py --targeted-only --report test_runs/windows_readiness_report.json
-```
-
-Each gate runs in a disposable sanitized source copy. Production dotenv/jobs/runtime and inherited API credentials are excluded; the existing external-network guard is active. The runner writes only its requested final report back to the checkout. Prefer these commands over raw unittest execution in a production checkout.
-
-The full runner executes the curated 18-module/100-case suite, targeted 12-case unattended/restart/review suite and synthetic 100-order ledger drill. The focused runner does not run or certify the curated suite. Preserve logs, test counts, skips, exit codes and timing. Do not remove tests or extend their budgets to get green.
-
-## 4. What the new recovery tests establish
-
-- Actual `_worker` entry and durable request owner are exercised in killed local child processes, with synthetic stage/transport callbacks. Before-submission death is distinguished from unknown post-submission outcomes; changing request identity cannot evade the original owner fence.
-- The real dispatcher, ledger and settlement logic isolate missing worker logs, missing executables, malformed task evidence and an exit-before-PID-attachment race. Unrelated healthy stage work completes.
-- Actual worker bootstrap failures are recorded; expired/replaced workers cannot overwrite a newer `batch_failure.json`. Stale leases are rejected for worker admission and spending.
-- **Dispatcher restart / exited worker:** `_alive` now validates both PID creation identity and process status. A completed POSIX child can remain as a zombie while its former parent still owns the process table entry; the previous PID-plus-creation-time check treated that zombie as live until lease expiry. The new check treats zombie/dead processes as exited without weakening PID-reuse protection. The restart test interrupts the dispatcher loop after a worker is launched, then starts a fresh `run_batch` loop: it observes the same lease, does not relaunch the order, and settles the existing evidence.
-- **Human QA review wake:** the test invokes the real console `apply_action` and `record_human_review` owner, writes the HumanReviewV5 artifact, replays the same decision idempotently, and verifies the changed review revision requeues the same order. Two concurrent dispatcher loops then contend for that woken order; exactly one worker launch occurs and the original order reaches the synthetic delivery-complete boundary. The downstream worker command and final delivery receipt are synthetic; publish/template stage bodies are not run.
-- The production process-tree stop helper rejects a mismatched PID/start-time identity and terminates the correctly identified parent/descendant on both platforms.
-- Real publication/recovery logic consumes exact-byte GET evidence from mocked storage after a remote-write timeout or local receipt-write interruption, without a second PUT. Original uncertain billing receipts remain preserved.
-- Readiness child processes do not inherit synthetic test secrets or the production ledger path, and their runtime writes remain disposable.
-
-The existing 12-order/3-slot dispatcher drill also passes within the curated suite. Its child command and settlement adapter are synthetic; its copy/image failure labels are not equivalent to real stage fault injection. The targeted tests improve specific boundaries, not the complete production route.
-
-## 5. Additional offline acceptance still required
-
-Use isolated temporary workspaces and the same production owners, never the live ledger:
-
-- Repeat dispatcher recovery with an actual OS-level dispatcher process termination/reparenting, not only a dispatcher-loop interruption in the test process. Exercise worker completion and lease expiry under both independent OS processes.
-- Crash between the durable HumanReviewV5 owner write and the ledger wake, then restart and prove reconciliation is idempotent across independent dispatcher processes. The current test verifies duplicate decisions and two concurrent dispatcher loops, but not this crash cut or separate OS processes.
-- Extend mixed-order fault injection to real fetch/copy/planning/image/QA stage bodies with mocked external services, retaining all targets and successful artifacts.
-- Inject failures across candidate/workbook/package commits and verify every affected writer's stale-lease behavior. The diagnostic-file fencing test does not prove universal artifact fencing.
-- Measure queue age, fairness, memory/disk backlog and process cleanup under prolonged load. Do not infer these from a short unit-test pass.
-
-## 6. Four-category live acceptance — separate authorization required
-
-Only after the offline gates pass and the operator approves actual spend:
-
-1. Verify seller identity, brand, market, business facts, templates, provider permissions and the authorized order budgets in the existing workspace.
-2. Use one real family each for `bed_frame`, `artificial_tree`, `bathroom_cabinet` and `medicine_cabinet`. Keep all frozen children and roles.
-3. Validate provider capabilities and configured routes. Do not automatically enable disabled routes or treat registry presence as working connectivity.
-4. Inspect required images for identity, structure, count, color, authorized text and dimensions. Record inconclusive outcomes for human review; evaluate visual design quality separately.
-5. Verify real storage object bytes, published URL SHA and retention. Reconcile original requests and actual invoices; unknown or NULL cost is not zero.
-6. Open actual category workbooks in the supported Excel environment. Check parent-child relationships, variation theme, SKUs, required fields, images and preserved workbook structure.
-7. Download each committed package and verify archive and member hashes. A package is not Amazon acceptance; platform acceptance needs an actual platform receipt.
-
-## 7. Long-running acceptance
-
-After an authorized four-category canary, run the 72-hour soak with queue, lease, provider, budget, memory, disk, SAM/GPU, human-review and URL-retention monitoring. Inject isolated failures and dispatcher restarts. Demonstrate unaffected orders continue and original request evidence survives.
-
-Windows CI verifies the tested process/filesystem paths, not the user's local Windows/SAM/Excel setup. Neither the soak nor a green suite proves image design quality.
-
-## 8. Required report and release decision
-
-Report exact code and remote SHAs, worktree status, changed files, commands/exit codes/counts/durations, synthetic versus live scope, category/ASIN and candidate/QA/release counts, original unknown requests and duplicate-request checks, retries/cooldowns/queue age, costs, URL/workbook/package hashes, resource peaks, restart results and outstanding human decisions.
-
-Keep separate verdicts for offline engineering, multi-order recovery, four-category live canary, 72-hour soak and final live-production acceptance. Preserve every untested or failed gate explicitly. All applicable gates plus operator approval are required before declaring unattended production ready.
+四类卖家业务事实、可验证金额上界/原消费对账、真实通知、四家族完整包与 Excel 打开、真实图像标注和实际目标负载仍须分别验证。图片目录保持 Fianl_pics/<family>/<child>/<role>，模板保持 Final_templates/<family>/；成功原图、冻结范围和历史输出不被整改重建覆盖。

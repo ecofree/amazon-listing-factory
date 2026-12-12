@@ -1,7 +1,7 @@
 # Production Readiness 1.0 — State Transition Specification
 
-**Baseline:** `a74dc61542360ca1ae8ccb30194380d2921cafc9`.  
-**Status:** target semantics. Existing enums and artifact schemas must be reconciled before changing schemas; do not add a parallel state store.
+**Audited baseline:** `504cc7c2368b149a45b50a4901a01ab4bc2d60ec`; current 2026-11-16 worktree.
+**Status:** current semantic mapping. JobState uses existing enums; ledger schema 4 is explicit-maintenance-only. The real original schema-3 ledger is untouched. See the current architecture and execution record for evidence.
 
 ## 1. State authority
 
@@ -36,7 +36,7 @@ The target semantic vocabulary is:
 - `blocked`: hard prerequisite is missing, contradictory or invalid; no dispatch until prerequisite changes.
 - `cancelled`: explicitly cancelled by an authorized decision; terminal for that task revision.
 
-These are semantic states, not a mandate to expand the existing Job State enum immediately. Current Job State uses `pending/running/retryable/blocked/review/success`; current batch ledger has separate order states. Phase 1 must map semantics onto existing schema first and justify any schema change with migration/recovery proof.
+These are semantic states, not additional runtime enums. Job State uses `pending/running/retryable/blocked/review/success`; batch order states remain separate. A QA execution failure yields no successful QA task or factual pass. An unknown request is blocked on its original evidence; an authorized revision uses `revision_queued -> revision_running -> revision_completed` in the existing decision journal, never a second queue. A completed revision resumes the original stage controller, and a new QA failure cannot reuse that consumed grant.
 
 ## 3. Allowed transitions
 

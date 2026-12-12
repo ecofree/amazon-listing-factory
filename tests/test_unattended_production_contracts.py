@@ -27,7 +27,7 @@ from core.vision_gemini_client import gemini_stream_generate
 def _enrolled_worker(root):
     from core.batch_ledger import BatchLedger
     ledger = BatchLedger(root / 'ledger.sqlite')
-    ledger.create(policy={'workers': 1, 'max_paid_calls': 0}, source_revision='boundary-fixture')
+    ledger.create(policy={'workers': 1}, source_revision='boundary-fixture')
     job = root / 'job'
     write_json(job / 'job.json', {'config_path': ''})
     (job / 'reports').mkdir()
@@ -35,7 +35,8 @@ def _enrolled_worker(root):
         'category': 'bed_frame', 'config_path': '', 'config_semantics_sha256': 'boundary-policy',
         'stages': ['copy'], 'upload': False}, job)
     ledger.initialized(row['id'])
-    return ledger, ledger.claim(ttl=30)
+    with patch('core.production_batch.configuration_revision',return_value='boundary-policy'):
+        return ledger, ledger.claim(ttl=30)
 
 
 def _write_service_receipt_then_wait(root: str, stage: str, ready) -> None:
@@ -120,10 +121,13 @@ class UnattendedProductionContractTests(unittest.TestCase):
                         _terminate_process_tree(parent)
                     parent.wait(timeout=5)
                     deadline = time.monotonic() + 5
-                    while child.is_running() and child.status() != psutil.STATUS_ZOMBIE and time.monotonic() < deadline:
+                    alive = True
+                    while time.monotonic() < deadline:
+                        try:alive = child.is_running() and child.status() != psutil.STATUS_ZOMBIE
+                        except psutil.NoSuchProcess:alive = False
+                        if not alive:break
                         time.sleep(.05)
-                    self.assertTrue(not child.is_running() or child.status() == psutil.STATUS_ZOMBIE,
-                                    'descendant survived process-tree termination')
+                    self.assertFalse(alive, 'descendant survived process-tree termination')
                 finally:
                     if parent.poll() is None:
                         _terminate_process_tree(parent)
@@ -141,7 +145,7 @@ class UnattendedProductionContractTests(unittest.TestCase):
             with self.subTest(fast_exit=fast_exit), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 ledger = BatchLedger(root / 'ledger.sqlite')
-                ledger.create(policy={'workers': 3, 'max_paid_calls': 0}, source_revision='boundary-fixture')
+                ledger.create(policy={'workers': 3}, source_revision='boundary-fixture')
                 rows = []
                 for number in range(4):
                     job = root / f'job-{number}'
@@ -211,7 +215,7 @@ class UnattendedProductionContractTests(unittest.TestCase):
                       patch.object(batch, 'production_revision', return_value='boundary-fixture'),
                       patch.object(batch, 'configuration_revision', return_value='wrong-policy'),
                       patch('core.production.run_job') as stage):
-                    with self.assertRaisesRegex(ValueError, 'policy changed'):
+                    with self.assertRaisesRegex(ValueError, '订单执行配置已变化'):
                         batch._worker(str(ledger.path), row['id'], row['lease'])
                     stage.assert_not_called()
                 self.assertEqual(row['lease'], read_json(report)['lease'])
@@ -248,8 +252,8 @@ class UnattendedProductionContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ledger = BatchLedger(root / 'ledger.sqlite')
-            ledger.create(policy={'workers': 1, 'max_paid_calls': 0, 'max_attempts': 2,
-                'job_timeout_seconds': 30, 'total_job_seconds': 60}, source_revision='restart-fixture')
+            ledger.create(policy={'workers': 1, 'max_attempts': 2,
+                'job_timeout_seconds': 30}, source_revision='restart-fixture')
             job = root / 'job'
             (job / 'reports').mkdir(parents=True)
             row = ledger.enqueue({'seed_asin': 'B000000001', 'seller_id': 'restart-fixture',
@@ -257,6 +261,8 @@ class UnattendedProductionContractTests(unittest.TestCase):
             ledger.initialized(row['id'])
             worker_code = (
                 "import json,sys,time; from pathlib import Path; from datetime import datetime,timezone; "
+                "import os,psutil; from core.batch_ledger import BatchLedger; ledger=BatchLedger(sys.argv[2]); "
+                "ledger.attach_process(ledger.worker(*sys.argv[3:5]),os.getpid(),psutil.Process().create_time()); "
                 "job=Path(sys.argv[1]); "
                 "(job/'reports'/'worker-starts.txt').open('a',encoding='utf-8').write('started\\n'); "
                 "time.sleep(0.35); "
@@ -270,7 +276,7 @@ class UnattendedProductionContractTests(unittest.TestCase):
             real_popen = subprocess.Popen
             def command(_ledger, current):
                 launched.append(current['id'])
-                return [sys.executable, '-B', '-c', worker_code, current['path']]
+                return [sys.executable, '-B', '-c', worker_code, current['path'],str(_ledger.path),current['id'],current['lease']]
             def spawn(*args, **kwargs):
                 process = real_popen(*args, **kwargs)
                 processes.append(process)
@@ -279,17 +285,23 @@ class UnattendedProductionContractTests(unittest.TestCase):
             common = (
                 patch.object(BatchLedger, 'require_workspace'),
                 patch.object(batch, 'production_revision', return_value='restart-fixture'),
-                patch.object(batch, 'refresh_operational_alerts'),
+                patch.object(batch, 'reconcile_operational_state'),
                 patch.object(batch, '_worker_command', side_effect=command),
                 patch.object(batch.subprocess, 'Popen', side_effect=spawn),
             )
             try:
-                with common[0], common[1], common[2], common[3], common[4]:
-                    with patch.object(batch.time, 'sleep', side_effect=DispatcherCrash('dispatcher process stopped')):
+                with common[0], common[1], common[2], common[3], common[4], patch('core.batch_notifications._desktop'):
+                    dispatcher_clock = Mock(wraps=time)
+                    dispatcher_clock.sleep.side_effect = DispatcherCrash('dispatcher process stopped')
+                    with patch.object(batch, 'time', dispatcher_clock):
                         with self.assertRaises(DispatcherCrash):
                             batch.run_batch(ledger.path, poll_seconds=0.05)
                     running = ledger.rows()[0]
                     self.assertEqual('running', running['state'])
+                    until=time.monotonic()+5
+                    while not running['pid'] and time.monotonic()<until:
+                        time.sleep(.02)
+                        running=ledger.rows()[0]
                     self.assertTrue(batch._alive(running), 'the worker must survive loss of its dispatcher handle')
                     with patch('core.delivery_package.current_delivery', side_effect=ValueError('not delivered')):
                         result = batch.run_batch(ledger.path, drain=True, poll_seconds=0.05)
@@ -306,99 +318,6 @@ class UnattendedProductionContractTests(unittest.TestCase):
                 for current in ledger.rows():
                     if current.get('state') == 'running' and current.get('pid'):
                         stop_process(current['pid'], current['process_start'])
-
-    def test_human_qa_review_wakes_original_order_and_resumes_dispatch(self) -> None:
-        from core import batch_console as console, production_batch as batch
-        from core.batch_ledger import BatchLedger
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            ledger = BatchLedger(root / 'ledger.sqlite')
-            ledger.create(policy={'workers': 1, 'max_paid_calls': 0, 'max_attempts': 2,
-                'job_timeout_seconds': 30, 'total_job_seconds': 60}, source_revision='review-fixture')
-            job = root / 'order-job'
-            (job / 'reports').mkdir(parents=True)
-            child = 'B000000001'
-            write_json(job / 'job.json', {'seed_asin': child, 'config_path': ''})
-            write_json(job / 'job_state.json', {'tasks': {
-                f'qa:{child}:main': {'logical_task_id': f'qa:{child}:main', 'owner_stage': 'qa',
-                    'status': 'awaiting_review', 'input_revision_id': 'q' * 64},
-            }, 'stages': {'qa': {'status': 'success'}}})
-            write_json(job / 'reports' / 'production_summary_v3.json', {
-                'workflow_status': 'awaiting_review', 'stage_times': {},
-                'run_environment': {'stages': ['fetch', 'copy', 'download', 'classify', 'brief', 'generate', 'qa', 'publish', 'template']},
-            })
-            spec = {'seed_asin': child, 'seller_id': 'review-fixture', 'category': 'bed_frame',
-                'brand': 'Fixture', 'sku_prefix': 'FIX'}
-            row = ledger.enqueue(spec, job)
-            ledger.initialized(row['id'])
-            worker = ledger.claim(ttl=30)
-            with patch('core.delivery_package.current_delivery', side_effect=ValueError('delivery is waiting for QA')):
-                batch._settle(ledger, worker, expired=False)
-            self.assertEqual('exception', ledger.rows()[0]['state'])
-            original_revision = ledger.rows()[0]['review_revision']
-
-            candidate = {
-                'child': child, 'role': 'main', 'candidate_sha256': 'a' * 64,
-                'automatic_decision': 'pass', 'failed_checks': [], 'unresolved_checks': [],
-                'qa_warning_gates': [], 'release_candidate_fingerprint': 'b' * 64,
-                'qa_policy_id': 'fixture-qa-policy', 'qa_evidence_fingerprint': 'c' * 64,
-                'source_sha256': 'd' * 64, 'final_decision': 'awaiting_review',
-            }
-            write_json(job / 'reports' / 'release_manifest_v6.json', {'rows': [candidate]})
-            body = None
-            with patch('core.release_manifest.build_release_manifest', return_value={'rows': [candidate]}):
-                view = console.evidence(ledger, row['id'])
-                body = {'id': row['id'], 'action': 'review', 'decision_id': 'qa-human-review-1',
-                    'reason': 'Operator confirmed the candidate against the source evidence',
-                    'expected_snapshot': view['snapshot'], 'child': child, 'role': 'main',
-                    'decision': 'approve', 'candidate_sha256': candidate['candidate_sha256'], 'resolutions': []}
-                applied = console.apply_action(ledger, body)
-                self.assertEqual('applied', applied['status'])
-                self.assertEqual('queued', ledger.rows()[0]['state'])
-                review_path = job / 'reports' / 'human_review_v5.json'
-                self.assertTrue(review_path.is_file())
-                saved_review = review_path.read_bytes()
-                replay = console.apply_action(ledger, body)
-                self.assertEqual(applied, replay, 'the same human decision must be idempotent')
-                self.assertEqual(saved_review, review_path.read_bytes())
-            self.assertNotEqual(original_revision, ledger.rows()[0]['review_revision'])
-
-            worker_code = (
-                "import sys; from pathlib import Path; "
-                "(Path(sys.argv[1])/'reports'/'downstream-resumed.txt').write_text('full-production-resumed',encoding='utf-8')"
-            )
-            launched = []
-            processes = []
-            real_popen = subprocess.Popen
-            def command(_ledger, current):
-                launched.append(current['id'])
-                return [sys.executable, '-B', '-c', worker_code, current['path']]
-            def spawn(*args, **kwargs):
-                process = real_popen(*args, **kwargs)
-                processes.append(process)
-                return process
-            package = {'context': {'delivery': {'completion': 'order_complete'}}, 'revision': 'synthetic-delivery'}
-            from concurrent.futures import ThreadPoolExecutor
-            with (patch.object(BatchLedger, 'require_workspace'),
-                  patch.object(batch, 'production_revision', return_value='review-fixture'),
-                  patch.object(batch, 'refresh_operational_alerts'),
-                  patch.object(batch, '_worker_command', side_effect=command),
-                  patch.object(batch.subprocess, 'Popen', side_effect=spawn),
-                  patch('core.delivery_package.current_delivery', return_value=package)):
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    futures = [pool.submit(batch.run_batch, ledger.path, drain=True, poll_seconds=0.05)
-                               for _ in range(2)]
-                    results = [future.result(timeout=15) for future in futures]
-            self.assertEqual(1, len(processes))
-            processes[0].wait(timeout=5)
-            self.assertEqual([row['id']], launched, 'two dispatchers must not launch the original order twice')
-            self.assertEqual('full-production-resumed',
-                (job / 'reports' / 'downstream-resumed.txt').read_text(encoding='utf-8'))
-            for result in results:
-                self.assertEqual('delivered', result['jobs'][0]['state'])
-                self.assertEqual(2, result['jobs'][0]['attempt'])
-                self.assertEqual(0, result['cost']['admitted_requests'])
 
     def test_publish_recovers_verified_remote_bytes_without_duplicate_put(self) -> None:
         import requests
@@ -417,7 +336,7 @@ class UnattendedProductionContractTests(unittest.TestCase):
                     service.start_submission()
                     calls.append('PUT')
                     remote[url] = payload
-                    if cut == 'after_put':
+                    if cut == 'after_put' and len(calls) == 1:
                         raise TimeoutError('synthetic disconnect after remote write')
                     return {'width': 1600, 'height': 1600, 'bytes': len(payload)}
                 original_write = service.write_json
@@ -443,17 +362,40 @@ class UnattendedProductionContractTests(unittest.TestCase):
                     with patch.object(service, 'write_json', side_effect=write), self.assertRaises(service.ServiceOutcomeUnknown):
                         publish._upload_bound(job, storage, 'object.png', image, url, None)
                     receipt = next((job / 'reports/storage_requests').rglob('*.json'))
-                    before = receipt.read_bytes()
                     result = publish._upload_bound(job, storage, 'object.png', image, url, None)
                     self.assertEqual(len(payload), result['bytes'])
                     self.assertEqual(['PUT'], calls)
                     self.assertEqual(payload, image.read_bytes())
-                    self.assertEqual(before, receipt.read_bytes(), 'remote verification must not rewrite unknown billing history')
+                    saved=json.loads(receipt.read_bytes())
+                    self.assertEqual('object_verified' if cut=='after_put' else 'received', saved['status'])
+                    if cut=='after_put':
+                        linked=saved['object_verification']
+                        self.assertEqual('unknown',saved['put_response_outcome'])
+                        self.assertEqual(publish.file_sha256(job/linked['receipt']),linked['receipt_sha256'])
+                        self.assertEqual((url,publish.file_sha256(image)),(linked['url'],linked['upload_sha256']))
+                        self.assertNotIn('response_sha256',saved)
+                    with patch.object(publish,'request_public_url',side_effect=requests.Timeout('temporary GET timeout')):
+                        with self.assertRaises(publish.PublishError) as pending:
+                            publish._upload_bound(job,storage,'object.png',image,url,None)
+                        self.assertEqual('retryable',pending.exception.status)
+                        self.assertIn('Timeout',str(pending.exception))
+                        self.assertEqual(['PUT'],calls)
+                    self.assertEqual(len(payload),publish._upload_bound(job,storage,'object.png',image,url,None)['bytes'])
+                    self.assertEqual(['PUT'],calls)
+                    from core.status import exception_recovery
+                    self.assertEqual('retryable',exception_recovery(pending.exception,stage='template')[0])
                     if cut == 'after_put':
                         remote.clear()
                         with self.assertRaises(service.ServiceOutcomeUnknown):
                             publish._upload_bound(job, storage, 'object.png', image, url, None)
                         self.assertEqual(['PUT'], calls)
+                        service.resolve_service_response(receipt, action='approve_one_retry', reason='Synthetic explicit replacement')
+                        with self.assertRaises(service.ServiceOutcomeUnknown):
+                            publish._upload_bound(job, {**storage,'bucket':'different'}, 'object.png', image, url, None)
+                        self.assertEqual(len(payload), publish._upload_bound(job, storage, 'object.png', image, url, None)['bytes'])
+                        self.assertEqual(['PUT', 'PUT'], calls)
+                        self.assertEqual(len(payload), publish._upload_bound(job, storage, 'object.png', image, url, None)['bytes'])
+                        self.assertEqual(['PUT', 'PUT'], calls)
 
     def test_readiness_runner_isolates_credentials_and_runtime(self) -> None:
         from scripts.run_readiness_checks import run_check
@@ -513,7 +455,7 @@ class UnattendedProductionContractTests(unittest.TestCase):
         response = '{"choices":[{"message":{"content":"good"}}]}'
         with (patch('core.vision_gemini_client.gemini_clients', return_value=[client]),
               patch('core.vision_gemini_client._openai_chat_payload', return_value={}),
-              patch('core.vision_gemini_client._post_json_preserve_redirects', return_value=response),
+              patch('core.vision_gemini_client._post_json_once', return_value=response),
               patch('core.vision_gemini_client._image_part', side_effect=AssertionError('native parts were eager')),
               patch('core.batch_ledger.admit_paid_request', return_value='synthetic-admission'),
               patch('core.service_response.prepare_request')):

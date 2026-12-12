@@ -4,11 +4,11 @@ from __future__ import annotations
 import ast
 import os
 from pathlib import Path
-import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -17,10 +17,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 PRODUCTION_TEST_MODULES = (
+    "tests.test_remediation_execution",
     "tests.test_copy_v1_contract",
     "tests.test_image_branch_v1",
+    "tests.test_image_handoff",
     "tests.test_provider_runtime_v1",
-    "tests.test_qa_lite_v1",
     "tests.test_flow_regressions",
     "tests.test_generation_state_contract",
     "tests.test_root_cause_remediation",
@@ -39,23 +40,36 @@ PRODUCTION_TEST_MODULES = (
 MAX_CASES = 100
 MAX_SECONDS = 60.0
 # Separate interpreters AND roots: patched globals/runtime ledgers cannot leak.
-GROUP_COUNT = 3
+GROUP_COUNT = min(8, os.cpu_count() or 1)
 # Measured contract costs only balance execution; every discovered case still runs.
 CASE_WEIGHTS = {
-    'test_pipeline_stops_only_when_a_stage_has_no_usable_output': 26,
-    'test_manifest_recovery_owns_currentness_and_repairs_receipt': 15,
-    'test_original_references_and_execution_permissions_remain_bound': 13,
-    'test_no_action_or_no_change_stops_instead_of_spending_four_calls': 9,
-    'test_interrupted_action_recovers_without_a_second_sam_delta': 8,
-    'test_current_artifact_chain_has_one_fact_authority_and_typed_references': 8,
-    'test_accept_is_bound_to_actual_mask_and_raw_response': 6,
-    'test_one_planner_owns_evidence_without_a_second_claim_judge': 5,
-    'test_plan_revision_does_not_rejudge_ready_siblings': 21,
-    'test_terminal_run_state_is_not_rewritten_by_unrelated_active_error': 13,
-    'test_template_accepts_inline_and_separate_units': 4,
-    'test_apify_normalized_facts_match_product_family_schema': 5,
-    'test_empty_or_foreign_mask_actions_cannot_be_accepted': 3,
-    'test_background_edge_signal_does_not_prove_product_or_canvas': 2,
+    'test_pipeline_stops_only_when_a_stage_has_no_usable_output': 46,
+    'test_terminal_run_state_is_not_rewritten_by_unrelated_active_error': 36,
+    'test_original_initial_plan_arriving_before_first_archive_finishes_order': 34,
+    'test_plan_revision_does_not_rejudge_ready_siblings': 23,
+    'test_one_planner_owns_evidence_without_a_second_claim_judge': 19,
+    'test_manifest_recovery_owns_currentness_and_repairs_receipt': 17,
+    'test_apify_normalized_facts_match_product_family_schema': 12,
+    'test_current_artifact_chain_has_one_fact_authority_and_typed_references': 11,
+    'test_function_demonstrations_and_brand_copy_follow_the_assigned_original': 9,
+    'test_paddleocr_structured_text_drives_local_roles_and_isolates_a_failed_source': 8,
+    'test_normalize_env_removes_obsolete_provider_route_keys_and_preserves_values': 7,
+    'test_compiled_prompt_preserves_design_facts_units_and_authorized_text': 5,
+    'test_production_gallery_adds_distinct_verified_sources_and_reuses_sealed_roles': 5,
+    'test_original_revision_worker_recovers_body_and_consumes_decision_once': 5,
+    'test_workspace_console_decisions_are_fenced_and_idempotent': 5,
+    'test_original_references_and_execution_permissions_remain_bound': 5,
+    'test_metric_display_and_rounding_are_bound_to_physical_values': 4,
+    'test_saved_images_are_delivered_and_eligible_for_publication': 4,
+    'test_dns_resolution_failure_is_retryable': 3,
+    'test_auto_generation_admits_three_child_lanes_across_three_providers': 3,
+    'test_visual_planning_uses_configured_sol_route': 3,
+    'test_child_galleries_plan_independently_and_keep_their_own_colors': 2,
+    'test_model_provider_smoke_passes_text_and_image_steps_with_sse': 2,
+    'test_batch_requeues_capacity_without_failing_logical_task': 2,
+    'test_paused_resident_waits_and_resume_dispatches': 2,
+    'test_switch_storage_preserves_verified_urls_and_recovers_only_missing_upload': 2,
+    'test_field_plan_owns_mode_specific_main_image_readiness': 2,
 }
 
 
@@ -101,35 +115,51 @@ def _synthetic_config(value):
     return value
 
 
-def _copy_test_inputs(destination):
+def _test_input_files():
+    files={Path("requirements.txt"):(ROOT / "requirements.txt").read_bytes()}
     for folder in ('core', 'products', 'schemas', 'configs', 'scripts', 'tests', 'templates'):
         source = ROOT / folder
         for directory, subdirs, names in os.walk(source):
             subdirs[:] = [d for d in subdirs if d != '__pycache__']
-            target_dir = destination / Path(directory).relative_to(ROOT)
-            target_dir.mkdir(parents=True, exist_ok=True)
             for name in names:
                 path = Path(directory) / name
-                if path.suffix not in {'.py', '.json', '.yaml', '.yml', '.xlsm', '.html', '.js', '.css'}:
+                image_fixture = path.is_relative_to(ROOT/'tests'/'fixtures') and path.suffix.lower() in {'.jpg', '.jpeg', '.png', '.webp'}
+                if not image_fixture and path.suffix not in {'.py', '.json', '.yaml', '.yml', '.xlsm', '.html', '.js', '.css', '.ps1'}:
                     continue
-                target = target_dir / name
+                target = path.relative_to(ROOT)
                 if folder=='configs' and path.suffix=='.json':
                     import json
-                    target.write_text(json.dumps(_synthetic_config(json.loads(path.read_text(encoding='utf-8-sig'))),ensure_ascii=False),encoding='utf-8')
-                else:shutil.copy2(path, target)
+                    files[target]=json.dumps(_synthetic_config(json.loads(path.read_text(encoding='utf-8-sig'))),ensure_ascii=False).encode('utf-8')
+                else:files[target]=path.read_bytes()
     # No production dotenv, jobs, runtime or inherited credentials.
-    (destination/'sitecustomize.py').write_text('from tests.offline_guard import install\ninstall()\n',encoding='utf-8')
+    files[Path('sitecustomize.py')]=b'from tests.offline_guard import install\ninstall()\n'
+    return files
+
+
+def _copy_test_inputs(destination, files=None):
+    files=_test_input_files() if files is None else files
+    for directory in {path.parent for path in files}:
+        (destination/directory).mkdir(parents=True,exist_ok=True)
+    for path,data in files.items():
+        (destination/path).write_bytes(data)
     (destination / 'tmp').mkdir()
 
 
 class TimedResult(unittest.TextTestResult):
     def startTest(self, test):
         self.started = time.monotonic()
+        self.cpu = time.process_time()
+        print(f'TEST_START id={test.id()}', flush=True)
         super().startTest(test)
 
     def stopTest(self, test):
         super().stopTest(test)
-        print(f'TEST_TIMING seconds={time.monotonic()-self.started:.3f} id={test.id()}', flush=True)
+        if len(self.errors)+len(self.failures)==1:
+            case,trace=(self.errors or self.failures)[0]
+            if case is test:
+                self.stream.writeln(f'FIRST_FAILURE {test.id()}\n{trace}')
+                self.stream.flush()
+        print(f'TEST_TIMING seconds={time.monotonic()-self.started:.3f} id={test.id()} cpu={time.process_time()-self.cpu:.3f}', flush=True)
 
 
 def _groups(names):
@@ -145,9 +175,26 @@ def _groups(names):
 
 
 def _run_group(index, names):
+    started = time.monotonic()
+    # Keep a stack trace for a slow import or in-flight case before the parent stops the group.
+    def snapshot():
+        frame = sys._current_frames().get(threading.main_thread().ident)
+        print(f'GROUP_SLOW index={index} seconds={time.monotonic()-started:.3f} cpu={time.process_time():.3f}',flush=True)
+        while frame:
+            print(f'  {frame.f_code.co_filename}:{frame.f_lineno} {frame.f_code.co_name}',flush=True)
+            frame = frame.f_back
+    timer = None
+    if 'ALF_SUITE_DEADLINE' in os.environ:
+        timer = threading.Timer(max(.01, float(os.environ.pop('ALF_SUITE_DEADLINE'))-started-4),snapshot)
+        timer.daemon = True
+        timer.start()
     from tests.offline_guard import install
     install()
-    suite = unittest.defaultTestLoader.loadTestsFromNames(names)
+    suite = unittest.TestSuite()
+    for name in names:
+        if name.rsplit('.',2)[0] not in sys.modules:
+            print(f'TEST_IMPORT seconds={time.monotonic()-started:.3f} id={name}',flush=True)
+        suite.addTest(unittest.defaultTestLoader.loadTestsFromName(name))
     def case_ids(branch):
         for node in branch:
             if isinstance(node,unittest.TestSuite):
@@ -158,7 +205,10 @@ def _run_group(index, names):
         actual = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[module])
         if sorted(case_ids(actual)) != sorted(_declared_cases(module)):
             raise ValueError(f'Declared production inventory differs from unittest discovery: {module}')
+    print(f'GROUP_READY index={index} load_seconds={time.monotonic()-started:.3f}', flush=True)
     result = unittest.TextTestRunner(verbosity=2, resultclass=TimedResult).run(suite)
+    if timer:
+        timer.cancel()
     print(f'PRODUCTION_TEST_GROUP index={index} cases={suite.countTestCases()}', flush=True)
     return 0 if result.wasSuccessful() else 1
 
@@ -181,35 +231,50 @@ def main():
     exit_code = 0
     with tempfile.TemporaryDirectory(prefix='production-contracts-') as temporary:
         root = Path(temporary)
-        for index, group in enumerate(groups):
-            work = root / str(index)
-            _copy_test_inputs(work)
-            env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
-            env.update(PYTHONDONTWRITEBYTECODE='1', PYTHONUTF8='1', PYTHONPATH=str(work),
-                       TEMP=str(work/'tmp'), TMP=str(work/'tmp'), NO_PROXY='localhost,127.0.0.1,::1')
-            log_path = root / f'{index}.log'
-            with log_path.open('wb') as log:
-                process = subprocess.Popen([sys.executable, '-B', '-X', 'utf8', str(work/'scripts/run_production_tests.py'),
-                    '--group-worker', str(index), *group], cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT,
-                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0,
-                    start_new_session=os.name != 'nt')
-                try:
-                    while process.poll() is None:
-                        if time.monotonic() - started >= MAX_SECONDS:
-                            print(f'PRODUCTION_TEST_TIME_BUDGET_EXCEEDED hard_deadline={MAX_SECONDS:.1f}', flush=True)
-                            _terminate_process_tree(process)
-                            exit_code = 1
-                            break
-                        time.sleep(.05)
-                    if process.poll() != 0:
-                        exit_code = 1
-                finally:
-                    _terminate_process_tree(process)
-            print(log_path.read_text(encoding='utf-8', errors='replace'), end='')
-            print(f'PRODUCTION_TEST_GROUP_EXIT index={index} returncode={process.returncode} log_bytes={log_path.stat().st_size}', flush=True)
-            if time.monotonic() - started >= MAX_SECONDS:
-                break
+        processes=[];launched={};finished={}
+        try:
+            roots=[root/str(index) for index in range(len(groups))]
+            files=_test_input_files()
+            print(f'TEST_INPUTS files={len(files)} elapsed={time.monotonic()-started:.3f}', flush=True)
+            copied=0.0
+            for index, group in enumerate(groups):
+                work=roots[index]
+                copy_start=time.monotonic()
+                _copy_test_inputs(work,files)
+                copied+=time.monotonic()-copy_start
+                env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
+                env.update(PYTHONDONTWRITEBYTECODE='1', PYTHONUTF8='1', PYTHONPATH=str(work),
+                           ALF_SUITE_DEADLINE=str(started+MAX_SECONDS),
+                           OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1', OMP_NUM_THREADS='1',
+                           TEMP=str(work/'tmp'), TMP=str(work/'tmp'), NO_PROXY='localhost,127.0.0.1,::1')
+                log_path = root / f'{index}.log'
+                with log_path.open('wb') as log:
+                    launched[index]=time.monotonic()
+                    process = subprocess.Popen([sys.executable, '-B', '-X', 'utf8', str(work/'scripts/run_production_tests.py'),
+                        '--group-worker', str(index), *group], cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT,
+                        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0,
+                        start_new_session=os.name != 'nt')
+                processes.append((index,process,log_path))
+            # Isolated roots share neither credentials, artifacts nor resource ledgers.
+            # Keep one wall-clock budget for all groups, including setup and cleanup.
+            while len(finished)<len(processes):
+                for index,process,_ in processes:
+                    if index not in finished and process.poll() is not None:finished[index]=time.monotonic()
+                if len(finished)==len(processes):break
+                if time.monotonic()-started>=MAX_SECONDS:
+                    print(f'PRODUCTION_TEST_TIME_BUDGET_EXCEEDED hard_deadline={MAX_SECONDS:.1f}',flush=True)
+                    exit_code=1;break
+                time.sleep(.05)
+        finally:
+            for _,process,_ in processes:_terminate_process_tree(process)
+        for index,process,log_path in processes:
+            if process.returncode!=0:exit_code=1
+            print(log_path.read_text(encoding='utf-8',errors='replace'),end='')
+            seconds=finished.get(index,time.monotonic())-launched[index]
+            print(f'PRODUCTION_TEST_GROUP_EXIT index={index} returncode={process.returncode} seconds={seconds:.3f} log_bytes={log_path.stat().st_size}',flush=True)
+        cleanup_start=time.monotonic()
     elapsed=time.monotonic()-started
+    print(f'PRODUCTION_TEST_PHASES copy_seconds={copied:.3f} cleanup_seconds={time.monotonic()-cleanup_start:.3f}',flush=True)
     print(f'PRODUCTION_TEST_RESULT cases={count} seconds={elapsed:.3f} limit={MAX_SECONDS:.1f}', flush=True)
     if elapsed>MAX_SECONDS:
         print('PRODUCTION_TEST_TIME_BUDGET_EXCEEDED including setup and cleanup',flush=True)

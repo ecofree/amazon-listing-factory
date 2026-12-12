@@ -5,6 +5,7 @@ import asyncio
 import httpx
 import hashlib
 import hmac
+import json
 import mimetypes
 import os
 import re
@@ -20,7 +21,7 @@ import requests
 from PIL import Image
 
 from .image_upscale import PUBLIC_IMAGE_SIZE
-from .io import file_sha256, load_env, write_csv, write_json
+from .io import file_sha256, load_env, read_json, write_csv, write_json
 from .job import load_job
 from .paths import FACTORY_ROOT, resolve_job_owned_path
 from .plugin import ProductPlugin
@@ -30,6 +31,36 @@ from .url_safety import request_public_url, assert_response_peer_public
 
 class PublishError(RuntimeError):
     pass
+
+
+class PublicationVerificationError(PublishError):
+    def __init__(self,row):
+        audit=row.get('verification_audit') or {};status=audit.get('http_status')
+        transient=audit.get('reason') in {'transport_error','read_deadline'} or status in {408,425,429,500,502,503,504}
+        super().__init__('Existing object verification failed: '+str(audit or 'no complete verification evidence')+'; retain original PUT, retry GET only')
+        self.storage_phase='GET'
+        self.receipt_id=row.get('verification_receipt','')
+        self.status='retryable' if transient else 'blocked'
+        self.details={'reason_code':'publication_verification_pending','request_outcome':'received',
+            'next_action':'verify_existing_remote_object','resume_condition':'bounded_backoff' if transient else 'publication_configuration_or_evidence_changed',
+            'remote_request_allowed':transient}
+
+
+def _publish_failure(row,exc,phase):
+    from .status import exception_recovery
+    state,details=exception_recovery(exc,stage='publish')
+    phase=getattr(exc,'storage_phase',phase)
+    cause=exc.__cause__ or exc
+    message=re.sub(r'(?i)https?://[^\s]+|/p/[^/\s]+|(?:bearer|token|signature|secret|authorization|password|api[_-]?key)[\s:=]+\S+', '[redacted]',str(cause))
+    message=re.sub(r'\b(?:sk-|AKIA)[A-Za-z0-9_-]{8,}', '[redacted]',message)
+    receipt=getattr(exc,'receipt_id',None) or getattr(exc,'receipt',None) or row.get('verification_receipt','')
+    binding = {}
+    if row.get('object_key') and row.get('url'):
+        directory = ('storage_verifications/'+_verification_key(row) if phase=='GET'
+                     else 'storage_requests/'+input_revision_id(row['object_key']))
+        binding['storage_receipt_dir']=directory
+    return {**row,'task_status':state,**details,**binding,'storage_phase':phase,
+            'error':f"{phase} {row.get('child','')}/{row.get('role','')} object={row.get('object_key','')} receipt={Path(str(receipt)).name}: {type(cause).__name__}: {message[:350]}"}
 
 
 def validate_publication_policy(policy):
@@ -49,54 +80,123 @@ def validate_publication_policy(policy):
     return policy
 
 
-def url_record_current(row,policy, *, now=None):
-    """Read-only eligibility; a dashboard view never triggers GET/PUT."""
-    now=time.time() if now is None else now
+def _verification_key(row):
+    return input_revision_id({'url':row['url'], 'sha256':row.get('upload_sha256') or row['candidate_sha256']})
+
+
+def _verification_request(job, row, policy):
+    url, digest = row['url'], row.get('upload_sha256') or row['candidate_sha256']
+    object_key = row['object_key']
+    if not re.fullmatch('[0-9a-f]{64}', digest) or not object_key or not _public_url_matches_key(url, object_key):
+        raise ValueError('Public verification requires its exact object key and upload digest')
+    key = _verification_key(row)
+    root = resolve_job_owned_path(job, Path('reports/storage_verifications') / key)
+    identity = {'operation':'storage_get', 'url_sha256':input_revision_id(url),
+                'object':object_key, 'candidate':digest, 'policy':input_revision_id(policy)}
+    return root, [f'publish-check:{key}'], identity
+
+
+def _retention_current(row, policy, now):
+    validate_publication_policy(policy)
+    if row.get('publication_policy_sha256') != input_revision_id(policy) or row.get('retention_source') != policy['source']:
+        return False
+    if policy.get('retention_mode') == 'operator_managed':
+        return not row.get('valid_until') or float(row['valid_until']) > now
+    until = min(float(row['valid_until']), datetime.fromisoformat(policy['retained_until']).timestamp())
+    return until >= now + policy['minimum_validity_seconds']
+
+
+def url_record_current(job, row, policy, *, now=None):
+    """Verify the original GET evidence for this address, object, bytes and policy, offline."""
+    from .service_response import SCHEMA, request_key
+    now = time.time() if now is None else now
     try:
-        validate_publication_policy(policy)
-        verified=(row.get('verified_sha256')==(row.get('upload_sha256') or row['candidate_sha256'])
-            and row.get('publication_policy_sha256')==input_revision_id(policy)
-            and 0<=now-float(row['verified_at'])<=policy['verification_max_age_seconds'])
-        if policy.get('retention_mode')=='operator_managed':
-            return verified and (not row.get('valid_until') or float(row['valid_until'])>now)
-        return verified and float(row['valid_until'])>=now+policy['minimum_validity_seconds']
-    except (KeyError,TypeError,ValueError,PublishError):return False
+        stamp = float(row['verified_at'])
+        if not 0 <= now-stamp <= policy['verification_max_age_seconds'] or not _retention_current(row,policy,now):
+            return False
+        root, owners, identity = _verification_request(job, row, policy)
+        filename = row['verification_receipt']
+        if not re.fullmatch(r'[0-9]{6,}-[0-9a-f]{32}\.json', filename):
+            return False
+        path = resolve_job_owned_path(root, filename)
+        body = resolve_job_owned_path(root, path.with_suffix('.response'))
+        if path.stat().st_size > 65536 or body.stat().st_size > 65536:
+            return False
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != row['verification_receipt_sha256']:
+            return False
+        receipt = json.loads(raw)
+        if (receipt['schema'] != SCHEMA or receipt['id'] != path.stem or receipt['key'] != request_key(identity)
+                or receipt['owners'] != owners or receipt['operation'] != 'storage_get' or receipt['status'] != 'received'):
+            return False
+        data = body.read_bytes()
+        if len(data) != receipt['response_bytes'] or hashlib.sha256(data).hexdigest() != receipt['response_sha256']:
+            return False
+        check = json.loads(data)
+        return (check['ok'] is True and check['at'] == stamp and check['audit']['complete'] is True
+                and check['audit']['http_status'] == 200 and
+                check['audit']['received_sha256'] == identity['candidate'] == row['verified_sha256'])
+    except (OSError,KeyError,TypeError,ValueError,PublishError):
+        return False
+
+
+def publication_verification_due(job,rows,policy, *, now=None,arrivals=None):
+    """Select an existing retained object for a GET; eligibility still needs its receipt."""
+    from .service_response import request_key
+    now=time.time() if now is None else now
+    due=False
+    for row in rows:
+        if url_record_current(job,row,policy,now=now):continue
+        try:
+            root,owners,identity=_verification_request(job,row,policy)
+            if not _retention_current(row,policy,now):continue
+            due=True
+            if arrivals is None:return True
+            body=max(root.glob('*.response'),default=None)
+            if not body:continue
+            receipt=body.with_suffix('.json')
+            if receipt.name==row.get('verification_receipt') or max(body.stat().st_size,receipt.stat().st_size)>65536:continue
+            origin=read_json(receipt);raw=body.read_bytes();proof=json.loads(raw)
+            if (origin['operation']=='storage_get' and origin['id']==receipt.stem and origin['key']==request_key(identity)
+                    and origin['owners']==owners and proof['ok'] is True and proof['audit']['complete'] is True
+                    and proof['audit']['received_sha256']==identity['candidate'] and proof['audit']['http_status']==200
+                    and 0<=now-proof['at']<=policy['verification_max_age_seconds']):
+                arrivals.append((root.name,receipt.name,hashlib.sha256(raw).hexdigest()))
+        except (OSError,KeyError,TypeError,ValueError,PublishError):continue
+    return due
 
 
 def verify_publication_row(job_path,row, *, force=False):
-    """One bounded, budgeted GET under the existing service receipt authority."""
+    """One registered GET under the existing service receipt authority."""
     from .service_response import perform_request
     from .batch_ledger import admit_paid_request
-    import json
     job_path=Path(job_path);policy=validate_publication_policy(load_job(job_path).get('publication_policy'))
-    if not force and url_record_current(row,policy):return True
+    if not force and url_record_current(job_path,row,policy):return True
     url=str(row['url']);digest=str(row.get('upload_sha256') or row['candidate_sha256'])
-    bucket=int(time.time()//policy['verification_max_age_seconds'])
-    key=input_revision_id({'url':url,'sha256':digest})
+    root,owners,identity = _verification_request(job_path,row,policy)
     def send():
         admit_paid_request('storage_get');audit={}
-        ok=published_url_accessible(url,timeout=8,expected_sha256=digest,audit=audit)
+        ok=published_url_accessible(url,timeout=20,expected_sha256=digest,audit=audit)
         safe=audit.get('http_status') in {404,410} or (audit.get('complete') is True and audit.get('received_sha256')!=digest)
-        return json.dumps({'ok':ok,'at':time.time(),'replacement_safe':safe}).encode()
+        return json.dumps({'ok':ok,'at':time.time(),'replacement_safe':safe,'audit':audit}).encode()
     receipt={}
-    value=json.loads(perform_request(job_path/'reports/storage_verifications'/key,[f'publish-check:{key}'],
-        {'operation':'storage_get','url_sha256':input_revision_id(url),'candidate':digest,'window':bucket},send,
-        retry_received=force,receipt_observer=lambda data:receipt.update(data)))
-    row.update(verification_receipt=receipt['receipt'],replacement_safe=value['replacement_safe'])
-    if not value['ok']:return False
-    from urllib.parse import parse_qs
-    query={k.casefold():v[0] for k,v in parse_qs(urlparse(url).query).items()}
-    expiries=[] if policy.get('retention_mode')=='operator_managed' else [datetime.fromisoformat(policy['retained_until']).timestamp()]
+    def read_verification(refresh):
+        return json.loads(perform_request(root,owners,identity,send,retry_received=refresh,receipt_observer=receipt.update))
     try:
-        if 'x-amz-expires' in query:
-            created=datetime.strptime(query['x-amz-date'],'%Y%m%dT%H%M%SZ').replace(tzinfo=timezone.utc)
-            expiries.append(created.timestamp()+int(query['x-amz-expires']))
-        if 'expires' in query:expiries.append(float(query['expires']))
-        if 'se' in query:expiries.append(datetime.fromisoformat(query['se'].replace('Z','+00:00')).timestamp())
-    except (KeyError,ValueError):return False
-    row.update(verified_at=str(value['at']),verified_sha256=digest,valid_until=str(min(expiries)) if expiries else '',
+        value=read_verification(force)
+        if receipt['reused'] and (not value['ok'] or not 0<=time.time()-value['at']<=policy['verification_max_age_seconds']):
+            value=read_verification(True)
+    except Exception as exc:
+        exc.storage_phase='GET'
+        raise
+    path=Path(receipt['receipt'])
+    row.update(verification_receipt=path.name,verification_receipt_sha256=file_sha256(path),
+               replacement_safe=value['replacement_safe'],verification_audit=value.get('audit',{}))
+    if not value['ok']:return False
+    until = str(datetime.fromisoformat(policy['retained_until']).timestamp()) if 'retained_until' in policy else ''
+    row.update(verified_at=str(value['at']),verified_sha256=digest,valid_until=until,
         retention_source=policy['source'],publication_policy_sha256=input_revision_id(policy))
-    return url_record_current(row,policy)
+    return url_record_current(job_path,row,policy)
 
 
 class StorageResponseRejected(PublishError):
@@ -108,64 +208,29 @@ class PublishBatchError(PublishError):
     def __init__(self, message: str, failures: list[dict[str, str]], successes: list[dict[str, str]]) -> None:
         super().__init__(message)
         self.failures = [
-            {"task": {**row, **_publish_task_identity(row)}, "error": str(row.get("error") or "publish failed")}
+            {"task": {**row, **_publish_task_identity(row)}, "task_status":row.get('task_status','blocked'), "error": str(row.get("error") or "publish failed")}
             for row in failures
         ]
         self.successes = [{**row, **_publish_task_identity(row)} for row in successes]
 
 
-def assert_published_release_complete(*, job_dir: str | Path, plugin: ProductPlugin) -> None:
+def assert_published_release_complete(*, job_dir: str | Path, plugin: ProductPlugin, read_only: bool = False, release=None) -> list[dict[str, str]]:
     from .release_manifest import approved_release_rows, build_release_manifest, release_submit_ready
 
     job_path = Path(job_dir).resolve()
-    release = build_release_manifest(job_dir=job_path, plugin=plugin)
+    if release is None:release = build_release_manifest(job_dir=job_path, plugin=plugin, read_only=read_only)
     if not release_submit_ready(release):
         completion = release.get("production_task_completion") or {}
         raise PublishError(
             "Final publish requires every configured role minimum to be approved; "
             f"required_completion={completion.get('status')}"
         )
-    job = load_job(job_path)
     approved = approved_release_rows(release)
-    manifest = job_path / "images" / "_r2_image_urls.csv"
-    if not manifest.exists():
-        raise PublishError(f"Final publish manifest is missing: {manifest}")
-    with manifest.open(newline="", encoding="utf-8-sig") as handle:
-        published = [dict(row) for row in csv.DictReader(handle)]
-    by_key = {(str(row.get("child") or ""), str(row.get("role") or "")): row for row in published}
-    rows, missing = _required_rows_from_published(release, approved, set(by_key))
+    published = current_published_release_rows(job_path, approved, verified=True, finalized_only=True)
+    _, missing = _required_rows_from_published(release, approved, {(r['child'],r['role']) for r in published})
     if missing:
         raise PublishError("Required published role coverage is incomplete: " + ", ".join(missing))
-    for expected in rows:
-        key = (str(expected.get("child") or ""), str(expected.get("role") or ""))
-        row = by_key.get(key)
-        if row is None:
-            raise PublishError(f"Approved image was not published: {key[0]}/{key[1]}")
-        expected_sha = str(expected.get("candidate_sha256") or "").strip()
-        published_sha = str(row.get("candidate_sha256") or "").strip()
-        if not expected_sha or published_sha != expected_sha:
-            raise PublishError(f"Published image does not match the approved candidate: {key[0]}/{key[1]}")
-        local_path = _publish_local_path(job_path, row.get("local_path"))
-        if (
-            str(row.get("local_sha256") or "") != expected_sha
-            or not local_path.is_file()
-            or file_sha256(local_path) != expected_sha
-        ):
-            raise PublishError(f"Published local pixels differ from the approved candidate: {key[0]}/{key[1]}")
-        url = str(row.get("url") or "").strip()
-        if not url:
-            raise PublishError(f"Published image has no public URL: {key[0]}/{key[1]}")
-        object_key = str(row.get("object_key") or "").strip()
-        expected_key = _build_key(
-            _r2_prefix(job), str(expected.get("parent") or ""), key[0], _uploaded_path(job_path, row), expected_sha,
-        )
-        if object_key != expected_key:
-            raise PublishError(f"Published object key is stale for the current prefix: {key[0]}/{key[1]}")
-        if not _public_url_matches_key(url, object_key):
-            raise PublishError(f"Published URL does not match the public object key: {key[0]}/{key[1]}")
-        if not verify_publication_row(job_path,row):
-            raise PublishError(f"Published URL is not accessible as an image: {url}")
-    _write_manifest(manifest,published,job_path=job_path)
+    return published
 
 
 def published_url_accessible(url: str, *, timeout: int = 20, expected_sha256: str = '', audit: dict | None = None) -> bool:
@@ -183,6 +248,7 @@ def published_url_accessible(url: str, *, timeout: int = 20, expected_sha256: st
             assert_response_peer_public(response, hostname=urlparse(text).hostname or '')
             if audit is not None:audit['http_status']=response.status_code
             if response.status_code != 200 or not str(response.headers.get('Content-Type') or '').lower().startswith('image/'):
+                if audit is not None:audit['reason']='http_status' if response.status_code!=200 else 'not_an_image'
                 return False
             declared = response.headers.get('Content-Length')
             if declared and (not str(declared).isdigit() or int(declared) > IMAGE_OUTPUT_MAX_BYTES):
@@ -192,6 +258,7 @@ def published_url_accessible(url: str, *, timeout: int = 20, expected_sha256: st
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    if audit is not None:audit['reason']='read_deadline'
                     return False
                 sock = getattr(getattr(getattr(response, 'raw', None), '_connection', None), 'sock', None)
                 if sock is not None:
@@ -219,39 +286,9 @@ def published_url_accessible(url: str, *, timeout: int = 20, expected_sha256: st
             return True
         finally:
             response.close()
-    except (requests.RequestException, OSError, ValueError):
+    except (requests.RequestException, OSError, ValueError) as exc:
+        if audit is not None:audit.update(reason='transport_error',error_type=type(exc).__name__)
         return False
-
-
-def published_rows_current(*, job_dir: str | Path, plugin: ProductPlugin, workers: int = 4) -> bool:
-    """Return true when every required role has a byte- and URL-current approved row."""
-    from .release_manifest import approved_release_rows, build_release_manifest
-
-    job_path = Path(job_dir).resolve()
-    release = build_release_manifest(job_dir=job_path, plugin=plugin)
-    approved = approved_release_rows(release)
-    if not approved:
-        return False
-    rows = _reusable_publish_rows(
-        job_path,
-        approved,
-        _load_partial_publish_rows(job_path),
-        upload=True,
-    )
-    required, missing = _required_rows_from_published(
-        release,
-        approved,
-        {(str(row.get("child") or ""), str(row.get("role") or "")) for row in rows},
-    )
-    if missing:
-        return False
-    required_keys = {(str(row.get("child") or ""), str(row.get("role") or "")) for row in required}
-    required_publish_rows = [
-        row for row in rows
-        if (str(row.get("child") or ""), str(row.get("role") or "")) in required_keys
-    ]
-    accessible, inaccessible = _verify_public_rows(required_publish_rows, workers=max(1, int(workers or 1)), job_path=job_path)
-    return len(accessible) == len(required) and not inaccessible
 
 
 def publish_approved_release(
@@ -262,7 +299,7 @@ def publish_approved_release(
     upload: bool = False,
     workers: int = 4,
     deadline_monotonic: float | None = None,
-    work_children: tuple[str, ...] = (), required_only: bool = False,
+    work_children: tuple[str, ...] = (), required_only: bool = False, work_roles: tuple[str,...] = (), release=None,
 ) -> dict[str, list[dict[str, str]]]:
     from .release_manifest import approved_release_rows, build_release_manifest
 
@@ -270,23 +307,24 @@ def publish_approved_release(
     job = load_job(job_path)
     _load_publish_env(config_path, str(job.get("config_path") or ""))
     if upload:validate_publication_policy(job.get('publication_policy'))
-    release = build_release_manifest(job_dir=job_path, plugin=plugin,work_children=work_children)
+    if release is None:release = build_release_manifest(job_dir=job_path, plugin=plugin,work_children=work_children)
     rows = approved_release_rows(release)
     retained_rows=[];work_keys=None
-    if work_children or required_only:
+    if work_children or required_only or work_roles:
         from .run_scope import execution_children
         from .release_manifest import required_task_keys
         selected=execution_children(job_path,work_children)
         required=required_task_keys(release,selected) if required_only else None
-        active=[row for row in rows if row['child'] in selected and (required is None or (row['child'],row['role']) in required)]
-        work_keys={(row['child'],row['role']) for row in release['rows'] if row['child'] in selected and (required is None or (row['child'],row['role']) in required)}
+        work_keys={(row['child'],row['role']) for row in release['rows'] if row['child'] in selected
+                   and (not work_roles or row['role'] in work_roles) and (required is None or (row['child'],row['role']) in required)}
+        active=[row for row in rows if (row['child'],row['role']) in work_keys]
         # Retain the publisher's unselected snapshots without re-verifying or
-        # re-uploading them here. Every final consumer still binds SHA/QA/URLs.
+        # re-uploading them here. Every final consumer still binds candidate hashes, release eligibility and URLs.
         retained_rows=[row for row in _load_publish_rows(job_path,job_path/'images/_r2_image_urls.csv') if (row['child'],row['role']) not in work_keys]
         rows=active
         release={**release,'children':{key:value for key,value in release['children'].items() if key in selected}}
     if not rows:
-        raise PublishError("Publish requires at least one current approved candidate")
+        return {"tasks": [], "failures": [], "warnings": [], "blocked_by": "no_publishable_candidate"}
     valid_rows: list[dict[str, str]] = []
     failures: list[dict[str, str]] = []
     for row in rows:
@@ -305,7 +343,8 @@ def publish_approved_release(
             })
             continue
         valid_rows.append(row)
-    existing_rows = _load_partial_publish_rows(job_path)
+    saved_rows = [*_load_publish_rows(job_path, job_path / 'images/_r2_image_urls.csv'), *_load_partial_publish_rows(job_path)]
+    existing_rows = list({(r['child'], r['role'], r['candidate_sha256']): r for r in saved_rows}.values())
     reusable_rows = _reusable_publish_rows(
         job_path,
         valid_rows,
@@ -365,7 +404,7 @@ def publish_approved_release(
                 current_rows=reusable_rows,
                 failures=[*failures, *preflight_failures],
                 fatal_message=str(exc),
-                cause=exc,retained_rows=retained_rows,work_keys=work_keys,
+                cause=exc,retained_rows=retained_rows,work_keys=work_keys,work_roles=work_roles,shared=upload,
             )
         new_rows = _upload_rows(
             publish_rows,
@@ -392,7 +431,7 @@ def publish_approved_release(
             current_rows=current_rows,
             failures=failures,
             fatal_message=f"Publish completed only {len(new_rows)}/{len(tasks)} new approved rows",
-            retained_rows=retained_rows,work_keys=work_keys,
+            retained_rows=retained_rows,work_keys=work_keys,work_roles=work_roles,shared=upload,
         )
     if upload:
         accessible, inaccessible = _verify_public_rows(current_rows, workers=max(1, int(workers or 1)), job_path=job_path)
@@ -404,12 +443,12 @@ def publish_approved_release(
                 current_rows=accessible,
                 failures=inaccessible,
                 fatal_message=f"{len(inaccessible)} uploaded object(s) do not yet have an accessible public image URL",
-                retained_rows=retained_rows,work_keys=work_keys,
+                retained_rows=retained_rows,work_keys=work_keys,work_roles=work_roles,shared=upload,
             )
-    _write_partial_publish_ledger(job_path,_merge_publish_rows(merged,current_rows))
-    _finalize_partial_publish_manifest(job_dir=job_path, allowed_rows=[*retained_rows,*current_rows],work_keys=work_keys)
     # Remote success is already durable: a local export collision must never cause another PUT.
     _export_final_pics(current_rows,job_path=job_path,shared=upload)
+    _write_partial_publish_ledger(job_path,_merge_publish_rows(merged,current_rows))
+    _finalize_partial_publish_manifest(job_dir=job_path, allowed_rows=[*retained_rows,*current_rows])
     _write_optional_publish_failures(job_path, [])
     return {
         "tasks": [{**row, **_publish_task_identity(row)} for row in current_rows],
@@ -426,13 +465,20 @@ def _finish_publish_attempt(
     current_rows: list[dict[str, str]],
     failures: list[dict[str, str]],
     fatal_message: str,
-    cause: Exception | None = None, retained_rows=(),work_keys=None,
+    cause: Exception | None = None, retained_rows=(),work_keys=None,work_roles=(),shared=False,
 ) -> dict[str, list[dict[str, str]]]:
-    _, missing = _required_rows_from_published(
-        release,
-        approved,
-        {(str(row.get("child") or ""), str(row.get("role") or "")) for row in current_rows},
-    )
+    if shared:
+        policy = load_job(job_path).get('publication_policy')
+        current_rows = [row for row in current_rows if url_record_current(job_path,row,policy)]
+    if current_rows:
+        _export_final_pics(current_rows,job_path=job_path,shared=shared)
+        _write_partial_publish_ledger(job_path,_merge_publish_rows(_load_partial_publish_rows(job_path),current_rows))
+        _finalize_partial_publish_manifest(job_dir=job_path,allowed_rows=[*retained_rows,*current_rows])
+    present={(row['child'],row['role']) for row in current_rows}
+    if work_roles:
+        missing=[f'{child}/{role}' for child,role in sorted(work_keys-present)]
+    else:
+        _,missing=_required_rows_from_published(release,approved,present)
     if missing:
         error = PublishBatchError(
             f"{fatal_message}; missing required role coverage: {', '.join(missing)}",
@@ -442,11 +488,11 @@ def _finish_publish_attempt(
         if cause is not None:
             raise error from cause
         raise error
-    _finalize_partial_publish_manifest(job_dir=job_path, allowed_rows=[*retained_rows,*current_rows],work_keys=work_keys)
     _write_optional_publish_failures(job_path, failures)
     return {
         "tasks": [{**row, **_publish_task_identity(row)} for row in current_rows],
-        "failures": [],
+        "failures": [{"task":{**row,**_publish_task_identity(row)},"task_status":row.get('task_status','blocked'),
+                      "error":str(row.get('error') or fatal_message)} for row in failures],
         "warnings": [
             {
                 "child": str(row.get("child") or ""),
@@ -476,6 +522,7 @@ def _required_rows_from_published(
                 [
                     row for row in approved
                     if str(row.get("child") or "") == child
+                    and row.get("required_slot") is True
                     and str(row.get("role_prefix") or "") == role_family
                     and (child, str(row.get("role") or "")) in published_keys
                 ],
@@ -498,7 +545,7 @@ def _write_optional_publish_failures(job_path: Path, failures: list[dict[str, st
             }
             for row in failures
         ],
-    })
+    }, activation=True)
 
 
 def _publish_task_identity(row: dict[str, str]) -> dict[str, str]:
@@ -517,7 +564,7 @@ def _publish_task_identity(row: dict[str, str]) -> dict[str, str]:
     }
 
 
-def _finalize_partial_publish_manifest(*, job_dir: str | Path, allowed_rows: list[dict[str, str]],work_keys=None) -> list[dict[str, str]]:
+def _finalize_partial_publish_manifest(*, job_dir: str | Path, allowed_rows: list[dict[str, str]]) -> list[dict[str, str]]:
     job_path = Path(job_dir)
     all_rows = _load_partial_publish_rows(job_path)
     allowed = {
@@ -560,11 +607,9 @@ def _finalize_partial_publish_manifest(*, job_dir: str | Path, allowed_rows: lis
         "active_object_keys": sorted(key for key in kept_keys if key),
         "superseded_objects": superseded,
         "automatic_remote_delete": False,
-    })
+    }, activation=True)
     manifest = job_path / "images" / "_r2_image_urls.csv"
     _write_manifest(manifest, rows, job_path=job_path)
-    unselected=[row for row in all_rows if (row['child'],row['role']) not in work_keys] if work_keys is not None else []
-    _write_partial_publish_ledger(job_path,_merge_publish_rows(unselected,rows))
     return rows
 
 
@@ -639,14 +684,7 @@ def _upload_rows(
                 result = future.result()
             except Exception as exc:
                 if failures is not None:
-                    failures.append(
-                        {
-                            **row,
-                            "object_key": object_key,
-                            "url": public_url,
-                            "error": str(exc) if isinstance(exc, PublishError) else f"Upload failed: {type(exc).__name__}",
-                        }
-                    )
+                    failures.append(_publish_failure({**row,'object_key':object_key,'url':public_url},exc,'PUT'))
                 _write_partial_publish_ledger(job_path, _merge_publish_rows(persisted_rows or [], uploaded))
                 continue
             uploaded.append(
@@ -668,19 +706,26 @@ def _upload_rows(
 
 
 def _upload_bound(job_path,storage,object_key,image_path,public_url,deadline):
-    from .service_response import perform_request
-    import json
+    from .service_response import perform_request,record_verified_put_object
     digest=file_sha256(image_path);key=input_revision_id(object_key)
     root=job_path/'reports/storage_requests'/key
+    owner=f'publish-put:{key}'
+    put_identity={'operation':'storage_put','object':object_key,'sha256':digest,'storage_revision':input_revision_id(storage)}
     recovery=''
     # Reconcile a prior PUT with GET of the desired bytes, never another unknown PUT.
     if root.is_dir() and any(root.glob('*.json')):
-        row={'url':public_url,'candidate_sha256':digest}
+        row={'url':public_url,'object_key':object_key,'candidate_sha256':digest}
         if verify_publication_row(job_path,row,force=True):
+            get_root,_,_=_verification_request(job_path,row,load_job(job_path)['publication_policy'])
+            record_verified_put_object(root,owner,put_identity,{
+                'receipt':(get_root/row['verification_receipt']).relative_to(job_path.resolve()).as_posix(),
+                'receipt_sha256':row['verification_receipt_sha256'],'url':public_url,
+                'object_key':object_key,'upload_sha256':digest,'verified_at':row['verified_at']})
             with Image.open(image_path) as image:width,height=image.size
             return {'width':width,'height':height,'bytes':image_path.stat().st_size}
-        if not row.get('replacement_safe'):raise PublishError('Remote object state is uncertain; retain original PUT, do not repurchase')
-        recovery=file_sha256(Path(row['verification_receipt']))
+        if not row.get('replacement_safe'):
+            raise PublicationVerificationError(row)
+        recovery=row['verification_receipt_sha256']
     def send():
         try:
             if storage['provider']=='oci_par':
@@ -690,8 +735,7 @@ def _upload_bound(job_path,storage,object_key,image_path,public_url,deadline):
                     storage['bucket'],object_key,image_path,storage['region'],deadline_monotonic=deadline)
         except StorageResponseRejected as exc:result={'error':str(exc),'status':exc.status}
         return json.dumps(result).encode()
-    result=json.loads(perform_request(root,[f'publish-put:{key}'],
-        {'operation':'storage_put','object':object_key,'sha256':digest,'storage_revision':input_revision_id(storage),'verified_recovery':recovery},send))
+    result=json.loads(perform_request(root,[owner],{**put_identity,'verified_recovery':recovery},send,retry_received=bool(recovery)))
     if result.get('error'):raise PublishError(result['error'])
     return result
 
@@ -723,7 +767,7 @@ def _write_partial_publish_ledger(job_path: Path, rows: list[dict[str, str]]) ->
     partial_json = job_path / "reports" / "publish_partial_summary.json"
     enriched = [_publish_row_with_local_hash(job_path, row) for row in rows]
     _write_manifest(partial_csv, enriched, job_path=job_path)
-    write_json(partial_json, {"images": len(enriched), "rows": enriched})
+    write_json(partial_json, {"images": len(enriched), "rows": enriched}, activation=True)
 
 
 def _load_publish_rows(job_path: Path, manifest: Path) -> list[dict[str, str]]:
@@ -760,7 +804,8 @@ def _load_partial_publish_rows(job_path: Path) -> list[dict[str, str]]:
     return _load_publish_rows(job_path, job_path / "images" / "_r2_image_urls.partial.csv")
 
 
-def current_published_release_rows(job_dir: str | Path, release_rows: list[dict[str, Any]]) -> list[dict[str, str]]:
+def current_published_release_rows(job_dir: str | Path, release_rows: list[dict[str, Any]], *,
+                                   verified=False, finalized_only=False) -> list[dict[str, str]]:
     """Return only ledger rows belonging to the current approved candidates.
 
     The partial ledger is read after the finalized ledger so a newly published
@@ -774,10 +819,10 @@ def current_published_release_rows(job_dir: str | Path, release_rows: list[dict[
         for row in release_rows
     }
     current: dict[tuple[str, str, str], dict[str, str]] = {}
-    for manifest in (
-        job_path / "images" / "_r2_image_urls.csv",
-        job_path / "images" / "_r2_image_urls.partial.csv",
-    ):
+    manifests = [job_path / "images" / "_r2_image_urls.csv"]
+    if not finalized_only:
+        manifests.append(job_path / "images" / "_r2_image_urls.partial.csv")
+    for manifest in manifests:
         for row in _load_publish_rows(job_path, manifest):
             key = (str(row.get("child") or ""), str(row.get("role") or ""), str(row.get("candidate_sha256") or ""))
             release = expected.get(key)
@@ -792,7 +837,9 @@ def current_published_release_rows(job_dir: str | Path, release_rows: list[dict[
             )
             if str(row.get("object_key") or "").strip("/") != expected_key:
                 continue
-            current[key] = row
+            if verified and not url_record_current(job_path,row,job.get('publication_policy')):
+                continue
+            current[key] = {**row, "required_slot": release.get("required_slot") is True}
     return sorted(current.values(), key=lambda row: (row["child"], row["role"]))
 
 
@@ -839,11 +886,8 @@ def _reusable_publish_rows(
         if upload:
             if not _public_url_matches_key(str(row.get("url") or ""), object_key):
                 continue
-            # Do not trust a stale CSV/object key as proof that the remote
-            # object still exists.  Reuse only after the current public URL
-            # passes the same image-content check used by final publish.
-            if not verify_publication_row(job_path,row):
-                continue
+            # A stale verification goes through GET below. An inconclusive
+            # read cannot turn this recorded object into a new PUT.
         reusable.append(row)
     return reusable
 
@@ -855,19 +899,20 @@ def _verify_public_rows(
     failures: list[dict[str, str]] = []
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {
-            executor.submit(verify_publication_row, job_path, row,force=not bool(row.get('verified_at'))): row
+            executor.submit(verify_publication_row, job_path, row): row
             for row in rows
         }
         for future in as_completed(futures):
             row = futures[future]
             try:
                 current = future.result()
-            except Exception:
-                current = False
+            except Exception as exc:
+                failures.append(_publish_failure(row,exc,'GET'));continue
             if current:
                 accessible.append(row)
             else:
-                failures.append({**row, "error": "public URL is not accessible as an image"})
+                error=PublicationVerificationError(row)
+                failures.append(_publish_failure(row,error,'GET'))
     return accessible, failures
 
 
@@ -890,28 +935,51 @@ def _publish_row_with_local_hash(job_path: Path, row: dict[str, str]) -> dict[st
     return enriched
 
 
+def export_family_folder(job_path, family):
+    from .template_runtime import child_sku, parent_sku
+    if family['parent_asin']:
+        return family['parent_asin']
+    metadata = load_job(job_path)
+    return parent_sku(metadata, '', [child_sku(metadata, c, i) for i, c in enumerate(family['children'], 1)])
+
+
+def local_delivery_current(job_path, folder, row, delivery):
+    digest = row.get('candidate_sha256')
+    if not digest or not row.get('local_path') or delivery.get('candidate_sha256') != digest or not delivery.get('local_delivery_path'):
+        return False
+    name = row['role'] + Path(row['local_path']).suffix.lower()
+    expected = Path(job_path).resolve() / 'Fianl_pics' / folder / row['child'] / name
+    try:
+        return (Path(delivery['local_delivery_path']).absolute() == expected
+                and resolve_job_owned_path(job_path, expected) == expected
+                and expected.is_file() and file_sha256(expected) == digest)
+    except (OSError, ValueError):
+        return False
+
+
 def _export_final_pics(rows: list[dict[str,str]], *, job_path: Path, shared: bool) -> list[str]:
     """One-way exports, never a source of approval or parent/child identity."""
     from .product_family import read_product_family
     from .paths import resolve_job_owned_path
-    from .template_runtime import parent_sku, child_sku
     import json
-    family=read_product_family(job_path)['family'];parent=family['parent_asin']
     if not rows:
         return []
-    metadata = load_job(job_path) if not parent else {}
-    folder=parent or parent_sku(metadata,'',[child_sku(metadata,c,i) for i,c in enumerate(family['children'],1)])
+    family=read_product_family(job_path,source_snapshot=True)['family'];parent=family['parent_asin']
+    metadata = load_job(job_path) if shared else {}
+    folder=export_family_folder(job_path, family)
     children={c['asin'] for c in family['children']};seen=set();prepared=[]
-    roots=[job_path/'Fianl_pics']+([FACTORY_ROOT/'Fianl_pics'] if shared else [])
-    policy=load_job(job_path).get('publication_policy') if shared else None
+    roots=[job_path/'Fianl_pics']
+    if shared and not metadata.get('reproduce_from'):
+        roots.append(FACTORY_ROOT/'Fianl_pics')
+    policy=metadata.get('publication_policy') if shared else None
     for row in rows:
         child,role=str(row.get('child') or ''),str(row.get('role') or '')
-        if row.get('parent')!=parent or child not in children or not re.fullmatch(r'(?:main|scene|func|size)(?:_[0-9]+)?',role) or (child,role) in seen:
+        if row.get('parent',parent)!=parent or child not in children or not re.fullmatch(r'(?:main|scene|func|size)(?:_[0-9]+)?',role) or (child,role) in seen:
             raise ValueError('Delivery needs unique roles under the verified family mapping')
         seen.add((child,role));source=_publish_local_path(job_path,row.get('local_path'))
         digest=str(row.get('candidate_sha256') or '')
         if file_sha256(source)!=digest:raise ValueError('Delivery candidate bytes changed')
-        if shared and (not str(row.get('url') or '').startswith('https://') or not url_record_current(row,policy)):
+        if shared and (not str(row.get('url') or '').startswith('https://') or not url_record_current(job_path,row,policy)):
             raise ValueError('Shared delivery requires current verified publication URLs')
         targets=[resolve_job_owned_path(root,Path(folder)/child/(role+source.suffix.lower())) for root in roots]
         prepared.append((row,source,digest,targets))
@@ -920,8 +988,9 @@ def _export_final_pics(rows: list[dict[str,str]], *, job_path: Path, shared: boo
         data=source.read_bytes()
         for target in targets:_commit_export(data,target,digest,owner=job_path)
         row['final_export_path']=str(targets[-1]);exported.append(str(targets[-1]))
-        manifests.setdefault(row['child'],[]).append({key:row.get(key,'') for key in
-            ('role','candidate_sha256','upload_sha256','upload_encoding','url','verified_sha256','valid_until','retention_source','publication_policy_sha256')})
+        if row.get('url'):
+            manifests.setdefault(row['child'],[]).append({key:row.get(key,'') for key in
+                ('role','candidate_sha256','upload_sha256','upload_encoding','url','verified_sha256','valid_until','retention_source','publication_policy_sha256')})
     for child,images in manifests.items():
         payload={'schema':'child-image-url-snapshot-v1','parent':parent,'child':child,
             'kind':'verified_publication' if shared else 'local_export_only',
@@ -937,22 +1006,24 @@ def _export_final_pics(rows: list[dict[str,str]], *, job_path: Path, shared: boo
 def export_final_template(job_path: Path,plan: dict) -> str:
     from .product_family import read_product_family
     from .paths import resolve_job_owned_path
-    from .template_runtime import parent_sku, child_sku
+    from .template_runtime import FINAL_TEMPLATE_STATES
     family=read_product_family(job_path)['family'];parent=family['parent_asin']
-    metadata = load_job(job_path) if not parent else {}
-    folder=parent or parent_sku(metadata,'',[child_sku(metadata,c,i) for i,c in enumerate(family['children'],1)])
-    if plan.get('artifact_state')!='submit_ready' or plan.get('template_mode')!='submit_ready' or plan.get('parent_asin')!=parent:
-        raise ValueError('Only the canonical submit-ready family workbook may be exported')
+    metadata = load_job(job_path)
+    folder=export_family_folder(job_path, family)
+    if plan.get('artifact_state') not in FINAL_TEMPLATE_STATES or plan.get('template_mode')!='submit_ready' or plan.get('parent_asin')!=parent:
+        raise ValueError('Only the canonical final family workbook may be exported')
     source=resolve_job_owned_path(job_path,plan['output_path'])
-    target=resolve_job_owned_path(FACTORY_ROOT/'Final_templates',Path(folder)/source.name)
+    root=job_path if metadata.get('reproduce_from') else FACTORY_ROOT
+    target=resolve_job_owned_path(root/'Final_templates',Path(folder)/source.name)
     return str(_commit_export(source.read_bytes(),target,plan['workbook_sha256'],owner=job_path))
 
 
 def _commit_export(data: bytes,target: Path,expected_sha256: str, *, owner: Path | None = None) -> Path:
     """Fenced publisher CAS. Only this job's recorded output may change versions."""
     import tempfile
-    from .io import read_json, write_bytes_atomic
+    from .io import install_file_exclusively, read_json, write_bytes_atomic
     from .process_lock import process_file_lock
+    from .batch_ledger import activation_guard
     if hashlib.sha256(data).hexdigest()!=expected_sha256:raise ValueError('Export source changed before commit')
     target=Path(target).absolute();target.parent.mkdir(parents=True,exist_ok=True)
     binding={'target':str(target),'owner':str(Path(owner).resolve())} if owner is not None else None
@@ -966,14 +1037,19 @@ def _commit_export(data: bytes,target: Path,expected_sha256: str, *, owner: Path
         if prior.get('status')=='prepared':
             swap=Path(prior['swap_path']) if prior.get('swap_path') else None
             if current is None and swap and swap.is_file() and file_sha256(swap)==prior['previous_sha256']:
-                try:os.link(swap,target)
-                except FileExistsError:pass
+                with activation_guard(Path(owner)/'reports/delivery_exports' if owner else target):
+                    try:install_file_exclusively(swap, target)
+                    except FileExistsError:pass
                 current=file_sha256(target)
             if current==prior['sha256']:
-                prior={**prior,'status':'committed'};write_json(journal,prior)
+                # Equal bytes may have been installed by an external writer while this job was down.
+                identity=target.stat()
+                owns_target=bool(identity.st_ino and prior.get('file_id')==[identity.st_dev, identity.st_ino])
+                prior={**prior,'status':'committed' if owns_target else 'cancelled'}
+                write_json(journal,prior, activation=True)
             elif current==prior['previous_sha256']:
                 # Before-image unchanged: abandon only this uncommitted preparation.
-                write_json(journal.parent/(prior['sha256']+'.cancelled.json'),{**prior,'status':'cancelled'})
+                write_json(journal.parent/(prior['sha256']+'.cancelled.json'),{**prior,'status':'cancelled'}, activation=True)
                 prior={**prior,'status':'committed','sha256':current}
             else:raise ValueError('Prepared export has unrelated later writes')
         if current==expected_sha256:
@@ -988,32 +1064,37 @@ def _commit_export(data: bytes,target: Path,expected_sha256: str, *, owner: Path
             swap=target.with_name('.'+target.name+'.'+input_revision_id({'binding':binding,'before':current,'after':expected_sha256})+'.previous')
             pending={'schema':'managed-export-v1','binding':binding,'previous_sha256':current,
                      'sha256':expected_sha256,'status':'prepared','swap_path':str(swap)}
-            write_json(journal,pending)
         fd,name=tempfile.mkstemp(prefix='.'+target.name+'.',suffix='.tmp',dir=target.parent);tmp=Path(name)
         try:
             with os.fdopen(fd,'wb') as handle:handle.write(data);handle.flush();os.fsync(handle.fileno())
-            if current is None:
-                try:os.link(tmp,target)
+            if journal:
+                identity=tmp.stat()
+                pending['file_id']=[identity.st_dev, identity.st_ino]
+                write_json(journal,pending, activation=True)
+            installed=True
+            with activation_guard(Path(owner)/'reports/delivery_exports' if owner else target):
+                if current is not None:
+                    if not target.is_file() or file_sha256(target)!=current:raise ValueError('Export CAS before-image changed')
+                    if swap.exists():
+                        if not swap.is_file() or file_sha256(swap)!=current:raise ValueError('Export swap contains unrelated bytes')
+                        swap.unlink()
+                    os.rename(target,swap)
+                    if file_sha256(swap)!=current:
+                        try:install_file_exclusively(swap, target)
+                        except FileExistsError:pass
+                        raise ValueError('Concurrent external writer preserved; export CAS refused')
+                try:install_file_exclusively(tmp, target)
                 except FileExistsError:
-                    if not target.is_file() or file_sha256(target)!=expected_sha256:raise ValueError('Delivery destination changed during commit')
-            else:
-                if not target.is_file() or file_sha256(target)!=current:raise ValueError('Export CAS before-image changed')
-                if swap.exists():
-                    if not swap.is_file() or file_sha256(swap)!=current:raise ValueError('Export swap contains unrelated bytes')
-                    swap.unlink()
-                os.rename(target,swap)
-                if file_sha256(swap)!=current:
-                    try:os.link(swap,target)
-                    except FileExistsError:pass
-                    raise ValueError('Concurrent external writer preserved; export CAS refused')
-                try:os.link(tmp,target)
-                except FileExistsError:
-                    if not target.is_file() or file_sha256(target)!=expected_sha256:
-                        raise ValueError('Concurrent export destination preserved; original remains in the recorded backup')
-            if file_sha256(target)!=expected_sha256:raise ValueError('Export bytes changed during commit')
+                    installed=False
+                if installed and (target.is_symlink() or file_sha256(target)!=expected_sha256):raise ValueError('Export bytes changed during commit')
+            if not installed:
+                if journal:write_json(journal,{**pending,'status':'cancelled'}, activation=True)
+                if target.is_symlink() or not target.is_file() or file_sha256(target)!=expected_sha256:
+                    raise ValueError('Concurrent export destination preserved; export ownership not acquired')
+                return target
             if journal:
                 committed={**pending,'status':'committed'}
-                write_json(journal.parent/(expected_sha256+'.committed.json'),committed);write_json(journal,committed)
+                write_json(journal.parent/(expected_sha256+'.committed.json'),committed, activation=True);write_json(journal,committed, activation=True)
                 if swap.is_file() and file_sha256(swap)==current:swap.unlink()
             return target
         finally:tmp.unlink(missing_ok=True)
@@ -1126,9 +1207,9 @@ def _aws_signing_key(secret_key: str, date_stamp: str, region: str, service: str
 
 
 def _write_manifest(path: Path, rows: list[dict[str, str]], *, job_path: Path) -> None:
-    fields = ["upload_path", "upload_sha256", "upload_encoding", "upload_encoder", "upload_bytes", "upload_mime", "job_id", "parent", "child", "role", "candidate_sha256", "local_path", "final_export_path", "object_key", "url", "width", "height", "bytes", "local_sha256", "uploaded_at", "storage_provider", "verified_at", "verified_sha256", "valid_until", "retention_source", "publication_policy_sha256"]
+    fields = ["upload_path", "upload_sha256", "upload_encoding", "upload_encoder", "upload_bytes", "upload_mime", "job_id", "parent", "child", "role", "candidate_sha256", "local_path", "final_export_path", "object_key", "url", "width", "height", "bytes", "local_sha256", "uploaded_at", "storage_provider", "verified_at", "verified_sha256", "valid_until", "retention_source", "publication_policy_sha256", "verification_receipt", "verification_receipt_sha256"]
     ordered = sorted((_manifest_row_with_current_local_metadata(job_path, row, fields) for row in rows), key=lambda item: (item["parent"], item["child"], item["role"]))
-    write_csv(path, ordered, fields)
+    write_csv(path, ordered, fields, activation=True)
 
 
 def _manifest_row_with_current_local_metadata(job_path: Path, row: dict[str, str], fields: list[str]) -> dict[str, str]:

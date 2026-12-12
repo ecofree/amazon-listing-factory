@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from tests.offline_guard import mock_transport_loop
 from unittest.mock import patch
 
 import requests
@@ -38,6 +39,7 @@ def response(status: int, body: bytes = b"", content_type: str = "image/png") ->
 
 class PublishStorageTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(mock_transport_loop())
         self.enterContext(patch('core.batch_ledger.admit_paid_request',return_value='mock-storage-admission'))
 
     def wire(self,handler):
@@ -72,6 +74,7 @@ class PublishStorageTests(unittest.TestCase):
             }
             remote = {}
             attempts = []
+            reads = []
             fail_oci = True
 
             def put(url, *, headers, data, timeout, allow_redirects):
@@ -95,6 +98,7 @@ class PublishStorageTests(unittest.TestCase):
 
             def get(method, url, **kwargs):
                 self.assertEqual("GET", method)
+                reads.append(url)
                 return response(200, remote[url]) if url in remote else response(404)
 
             with (
@@ -111,6 +115,21 @@ class PublishStorageTests(unittest.TestCase):
                 args = {"job_dir": job, "plugin": SimpleNamespace(category_id="test"), "upload": True, "workers": 1}
                 with patch.dict(os.environ, R2_ENV, clear=True):
                     first = publish.publish_approved_release(**args)["tasks"][0]
+                # A final-only manifest may predate GET receipts or point to a different host.
+                final = job / 'images/_r2_image_urls.csv'
+                partial = job / 'images/_r2_image_urls.partial.csv'
+                relocated = first['url'].replace(R2_ENV['R2_PUBLIC_BASE_URL'], 'https://other-images.invalid')
+                remote[relocated] = remote[first['url']]
+                reads.clear()
+                with patch.dict(os.environ, {}, clear=True):
+                    for changes in ({'url': relocated}, {'verification_receipt': '', 'verification_receipt_sha256': ''}):
+                        partial.unlink()
+                        publish._write_manifest(final, [{**first, **changes}], job_path=job)
+                        self.assertFalse(publish.current_published_release_rows(job, images[:1], verified=True, finalized_only=True))
+                        first = publish.publish_approved_release(**args)['tasks'][0]
+                        self.assertTrue(publish.current_published_release_rows(job, images[:1], verified=True, finalized_only=True))
+                self.assertEqual([relocated], reads)
+                self.assertEqual(1, len(attempts))
                 job_mock.return_value["upload_encoding"] = "jpeg-q95-444-v1"
                 release["rows"] = images
                 release["children"]["B2"] = {"status": "approved"}
@@ -130,11 +149,10 @@ class PublishStorageTests(unittest.TestCase):
                     self.assertEqual(images[1]['candidate_sha256'], publish.file_sha256(Path(images[1]['local_path'])))
                     from core.image_upload import prepare_upload_copy
                     copy = Path(compressed['upload_path']); stamp = copy.stat().st_mtime_ns
-                    self.assertEqual(compressed['upload_sha256'], prepare_upload_copy(job, Path(images[1]['local_path']), images[1]['candidate_sha256'])['upload_sha256'])
+                    self.assertEqual(compressed['upload_sha256'], prepare_upload_copy(job/'images'/'..', Path(images[1]['local_path']), images[1]['candidate_sha256'])['upload_sha256'])
                     self.assertEqual(stamp, copy.stat().st_mtime_ns)
                     self.assertEqual(2, len(publish.current_published_release_rows(job, images)))
                     publish.assert_published_release_complete(job_dir=job, plugin=args["plugin"])
-                    self.assertTrue(publish.published_rows_current(job_dir=job, plugin=args["plugin"], workers=1))
                 # Existing public objects need no upload credential or destination rewrite.
                 with patch.dict(os.environ, {}, clear=True):
                     self.assertEqual(2, len(publish.publish_approved_release(**args)["tasks"]))
@@ -144,6 +162,33 @@ class PublishStorageTests(unittest.TestCase):
                     self.assertEqual({'B1','B2'},{row['child'] for row in publish._load_publish_rows(job,job/'images/_r2_image_urls.csv')})
                     publish.assert_published_release_complete(job_dir=job,plugin=args['plugin'])
                 self.assertEqual(3, len(attempts))  # R2 success, OCI failure, OCI recovery only.
+                extra_path = job / 'images/B1/func_02.png'
+                Image.new('RGB', (1600, 1600), 'gray').save(extra_path)
+                release['rows'].append({**images[0], 'role':'func_02', 'role_prefix':'func',
+                    'local_path':str(extra_path), 'candidate_sha256':publish.file_sha256(extra_path), 'required_slot':False})
+                with patch.dict(os.environ, OCI_ENV, clear=True):
+                    publish.publish_approved_release(**args)
+                self.assertEqual(4, len(attempts))
+                manifest = job / 'images/_r2_image_urls.csv'
+                rows = publish._load_publish_rows(job, manifest)
+                extra_url = next(r['url'] for r in rows if r['role']=='func_02')
+                publish._write_manifest(manifest, [r for r in rows if r['role']!='func_02'], job_path=job)
+                minimum = publish.assert_published_release_complete(job_dir=job, plugin=args['plugin'])
+                self.assertEqual(2, len(minimum))
+                self.assertNotIn(extra_url, [row['url'] for row in minimum])
+                publish._write_manifest(manifest, rows, job_path=job)
+                reads.clear()
+                with patch('core.publish.time.time', return_value=publish.time.time()+61):
+                    with self.assertRaisesRegex(publish.PublishError, 'published role coverage'):
+                        publish.assert_published_release_complete(job_dir=job, plugin=args['plugin'])
+                    with patch.dict(os.environ, OCI_ENV, clear=True):
+                        publish.publish_approved_release(**args)
+                    publish.assert_published_release_complete(job_dir=job, plugin=args['plugin'])
+                    current = publish.current_published_release_rows(job, release['rows'])
+                    self.assertEqual(3, len(current))
+                    self.assertTrue(all(publish.url_record_current(job,r,job_mock.return_value['publication_policy']) for r in current))
+                    self.assertIn(extra_url, reads)
+                self.assertEqual(4, len(attempts))  # Expired verification performs GET only, including extra images.
                 for path in job.rglob("*"):
                     if path.is_file() and path.suffix in {".json", ".csv"}:
                         self.assertNotIn("TEST-SECRET", path.read_text(encoding="utf-8-sig"))
@@ -154,15 +199,18 @@ class PublishStorageTests(unittest.TestCase):
         verify_final_exports(self)
         from core.production import ProductionPipelineError, _assert_production_entry_requirements
 
-        from core.status import input_revision_id
-        import time
+        from tests.audit_delivery_fixture import record_public_get
         policy={'retention_mode':'operator_managed','verification_max_age_seconds':3600,'source':'Explicit operator responsibility'}
         publish.validate_publication_policy(policy)
-        row={'candidate_sha256':'a'*64,'verified_sha256':'a'*64,'verified_at':str(time.time()),
-             'publication_policy_sha256':input_revision_id(policy),'valid_until':''}
-        self.assertTrue(publish.url_record_current(row,policy))
-        self.assertFalse(publish.url_record_current({**row,'valid_until':'1'},policy))
-        self.assertFalse(publish.url_record_current({**row,'verified_at':'1'},policy))
+        with tempfile.TemporaryDirectory() as tmp:
+            job=Path(tmp);row={'candidate_sha256':'a'*64,'object_key':'item/image.png','url':'https://fixture.invalid/item/image.png'}
+            record_public_get(job,row,policy)
+            self.assertTrue(publish.url_record_current(job,row,policy))
+            for corrupt in ({'valid_until':'1'},{'verified_at':'1'},{'verification_receipt_sha256':'0'*64},
+                            {'url':'https://another.invalid/item/image.png'},{'object_key':'image.png'}):
+                self.assertFalse(publish.url_record_current(job,{**row,**corrupt},policy),corrupt)
+            receipt=next((job/'reports/storage_verifications').rglob('*.response'));receipt.write_bytes(b'{}')
+            self.assertFalse(publish.url_record_current(job,row,policy))
         self.assertEqual("oci_par", publish.publish_upload_config(OCI_ENV)["provider"])
         self.assertEqual("r2", publish.publish_upload_config(R2_ENV)["provider"])
         for changed in (

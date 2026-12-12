@@ -3,6 +3,8 @@ from copy import deepcopy
 
 
 def verify_identity_and_variants(test):
+    from tests.production_blocker_fixture import verify_category_dimensions
+    verify_category_dimensions(test)
     from core.category_guard import guess_category_from_raw
     from core.plugin import load_plugin
     from core.template_engine import _build_listing_row_data,compile_template_field_plan,TemplateInfo,FIELD_ALIASES
@@ -28,7 +30,8 @@ def verify_identity_and_variants(test):
 def verify_policy_domains(test):
     from core.plugin import load_plugin,ProductPlugin
     from core.required_role_policy import compiled_image_policy
-    from core.planning_identity import design_context
+    from core.planning_identity import design_context, scoped_design_context, work_design_context
+    from core.image_tasks import _edit_contract
     for category in ('bed_frame','bathroom_cabinet','medicine_cabinet','artificial_tree'):
         plugin=load_plugin(category);original=compiled_image_policy(plugin)
         manifest=deepcopy(plugin.manifest)
@@ -39,6 +42,20 @@ def verify_policy_domains(test):
         manifest['image_generation']['structure_invariants'].append('Preserve an additional source-visible owned component')
         hard=compiled_image_policy(ProductPlugin(category_id=category,root=plugin.root,manifest=manifest))
         test.assertNotEqual(original['policy_id'],hard['policy_id'])
+        occupied = 'Non-sold loose contents on visibly occupied cabinet shelves and cabinet top'
+        for role, environment in [('main','source_setting'), ('scene_02','designed_environment'), ('main','designed_environment')]:
+            edit = _edit_contract(role, {}, original, environment_mode=environment)
+            test.assertEqual(occupied in ' '.join(edit['replace']), role == 'main' and environment == 'source_setting'
+                             and category in {'medicine_cabinet','bathroom_cabinet'})
+        if category == 'bathroom_cabinet':
+            before = design_context(original, {})
+            after = deepcopy(before)
+            after['policy']['replaceable_staging'] = [s for s in after['policy']['replaceable_staging'] if s['target_id'] != 'cabinet.contents']
+            for role in ('','main','scene','func','size'):
+                roles = [role] if role else []
+                test.assertEqual(scoped_design_context(before, roles) != scoped_design_context(after, roles), role == 'main')
+                if role:
+                    test.assertEqual(work_design_context(before,before,role) != work_design_context(after,before,role), role == 'main')
 
 
 def verify_dimension_axes(test):

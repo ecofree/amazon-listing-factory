@@ -23,7 +23,16 @@ def slug(value: str) -> str:
     return safe_path_component(value, fallback="job")
 
 
-def create_job(
+def listing_identity_fields(spec: dict[str, Any]) -> dict[str, str]:
+    return {
+        'seller_id': str(spec.get('seller_id') or '').strip(),
+        'marketplace': str(spec.get('marketplace', 'US')).strip().upper(),
+        'seed_asin': str(spec.get('seed_asin') or '').strip().upper(),
+        'listing_intent': str(spec.get('listing_intent') or 'standard').strip(),
+    }
+
+
+def prepare_job(
     *,
     plugin: ProductPlugin,
     seed_asin: str,
@@ -42,8 +51,6 @@ def create_job(
     gtin_exempt: bool | None = None,
     product_id_type: str = "",
     product_id: str = "",
-    out_root: str | Path = JOBS_ROOT,
-    timestamp: str | None = None,
     design_pack_path: str = "",
     brand_brief_path: str = "",
     business_input_path: str = "",
@@ -51,11 +58,13 @@ def create_job(
     listing_intent: str = "standard",
     max_family_members: int | None = None,
     execution_policy: str = 'progressive',
-    initialization_key: str = '',
-    reserved_path: str | Path | None = None,
-) -> Path:
-    seed_asin = str(seed_asin).strip().upper()
-    marketplace = str(marketplace).strip().upper()
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validate and freeze operator inputs before an order claims its listing."""
+    identity = listing_identity_fields({
+        'seed_asin': seed_asin, 'marketplace': marketplace, 'seller_id': seller_id, 'listing_intent': listing_intent,
+    })
+    seed_asin, marketplace = identity['seed_asin'], identity['marketplace']
+    seller_id, listing_intent = identity['seller_id'], identity['listing_intent']
     if not re.fullmatch(r'[A-Z0-9]{10}', seed_asin):
         raise JobError('seed_asin must contain exactly ten letters/digits')
     if marketplace != 'US':
@@ -73,27 +82,6 @@ def create_job(
     scope={'seed_asin':seed_asin,'brand':brand,'marketplace':marketplace,'category_id':plugin.category_id,'seller_id':seller_id}
     business_input_path=business_input_path or default_business_input(scope)
     business = read_business_input(business_input_path,scope) if business_input_path else None
-    stamp = timestamp or _timestamp_slug()
-    safe_seed = slug(seed_asin)
-    base_name = f"{safe_seed}_{stamp}"
-    root = Path(out_root)
-    root.mkdir(parents=True, exist_ok=True)
-    for counter in range(1, _MAX_JOB_COLLISIONS + 1):
-        job_name = base_name if counter == 1 else f"{base_name}_{counter}"
-        job_dir = root / job_name
-        if reserved_path is not None and (counter != 1 or job_dir.resolve() != Path(reserved_path).resolve()):
-            raise JobError('Reserved initializer path differs from the admitted order')
-        try:
-            job_dir.mkdir(exist_ok=False)
-            break
-        except FileExistsError:
-            if reserved_path is not None:
-                if job_dir.is_symlink() or not job_dir.is_dir() or any(job_dir.iterdir()):
-                    raise JobError('Reserved initializer directory contains unknown content')
-                break  # The ledger owns this empty allocation, not arbitrary existing files.
-            continue
-    else:
-        raise JobError(f"Unable to allocate unique job directory after {_MAX_JOB_COLLISIONS} attempts: {base_name}")
     job = {
         "protocol_version": JOB_PROTOCOL_VERSION,
         "category_id": plugin.category_id,
@@ -119,9 +107,6 @@ def create_job(
         "fulfillment": fulfillment,
         "shipping_template": shipping_template,
         "list_price": list_price,
-        "image_root": str(job_dir / "images"),
-        "r2_prefix": f"amazon-listing/generated/original/{plugin.category_id}/{job_name}",
-        "created_at": utc_now(),
         "upload_encoding": "jpeg-q95-444-v1",
         "plugin_root": str(plugin.root),
     }
@@ -130,6 +115,43 @@ def create_job(
             if job.get(key) is None or job.get(key) == '':
                 job[key] = value
         job['business_input'] = business
+    inputs = {kind: {'path': str(Path(value).resolve()), 'sha256': file_sha256(Path(value))}
+              for kind, value in (('pack_path', design_pack_path), ('brief_path', brand_brief_path)) if value}
+    return job, inputs
+
+
+def create_job(*, plugin: ProductPlugin, out_root: str | Path = JOBS_ROOT,
+               timestamp: str | None = None, initialization_key: str = '',
+               reserved_path: str | Path | None = None, **listing) -> Path:
+    return initialize_prepared_job(prepare_job(plugin=plugin, **listing), out_root=out_root,
+                                  timestamp=timestamp, initialization_key=initialization_key, reserved_path=reserved_path)
+
+
+def initialize_prepared_job(prepared, *, out_root, timestamp=None, initialization_key='', reserved_path=None) -> Path:
+    metadata, inputs = prepared
+    stamp = timestamp or _timestamp_slug()
+    safe_seed = slug(metadata['seed_asin'])
+    base_name = f"{safe_seed}_{stamp}"
+    root = Path(out_root)
+    root.mkdir(parents=True, exist_ok=True)
+    for counter in range(1, _MAX_JOB_COLLISIONS + 1):
+        job_name = base_name if counter == 1 else f"{base_name}_{counter}"
+        job_dir = root / job_name
+        if reserved_path is not None and (counter != 1 or job_dir.resolve() != Path(reserved_path).resolve()):
+            raise JobError('Reserved initializer path differs from the admitted order')
+        try:
+            job_dir.mkdir(exist_ok=False)
+            break
+        except FileExistsError:
+            if reserved_path is not None:
+                if job_dir.is_symlink() or not job_dir.is_dir() or any(job_dir.iterdir()):
+                    raise JobError('Reserved initializer directory contains unknown content')
+                break  # The ledger owns this empty allocation, not arbitrary existing files.
+            continue
+    else:
+        raise JobError(f"Unable to allocate unique job directory after {_MAX_JOB_COLLISIONS} attempts: {base_name}")
+    job = {**metadata, 'created_at': utc_now(), 'image_root': str(job_dir / 'images'),
+           'r2_prefix': f"amazon-listing/generated/original/{metadata['category_id']}/{job_name}"}
     status = {
         "schema_version": 8,
         "job_id": job_name,
@@ -144,8 +166,6 @@ def create_job(
         "tasks": {},
         "task_history": [],
     }
-    inputs = {kind: {'path': str(Path(value).resolve()), 'sha256': file_sha256(Path(value))}
-              for kind, value in (('pack_path', design_pack_path), ('brief_path', brand_brief_path)) if value}
     write_json(job_dir/'initialization.json', {'schema':'job-initialization-v1','key':initialization_key,
                'job':job,'state':status,'inputs':inputs})
     return resume_job_initialization(job_dir, expected_key=initialization_key)
@@ -192,7 +212,8 @@ def load_job(job_dir: str | Path) -> dict[str, Any]:
 
 BUSINESS_FIELDS = {'manufacturer','country','condition','fulfillment','shipping_template','dangerous_goods',
     'batteries_required','batteries_included','contains_battery','is_fragile','package_level','gtin_exempt','publication_policy'}
-SKU_PRODUCT_DECLARATIONS = {'model_number', 'model_name', 'required_product_compliance_certificate'}
+SKU_PRODUCT_DECLARATIONS = {'model_number', 'model_name', 'part_number', 'required_product_compliance_certificate',
+                            'fabric_type', 'is_fragile'}
 SKU_BUSINESS_FIELDS = {'quantity','inventory_available','selling_price','list_price','price_policy','product_id','product_id_type'} | SKU_PRODUCT_DECLARATIONS
 
 
@@ -241,6 +262,31 @@ def read_business_input(path: str | Path, job: dict[str, Any]) -> dict[str, Any]
                 data['source'] += f" | Battery requirement from {Path(standing).name} ({policy_sha}). Submitted profile {digest}."
                 digest = input_revision_id({'submitted':digest,'battery_declaration':policy_sha})
     return {**data,'input_sha256':digest,'authority':'operator_provided'}
+
+
+def product_identifier_key(kind: str, value: str) -> str:
+    """Validate the declared identifier and compare equivalent identifiers as GTIN-14."""
+    kind = kind.strip().upper() if isinstance(kind, str) else ''
+    value = value.strip() if isinstance(value, str) else ''
+    lengths = {'UPC': (12,), 'EAN': (8, 13), 'GTIN': (8, 12, 13, 14), 'ISBN': (10, 13)}
+    if kind not in lengths or len(value) not in lengths[kind]:
+        raise JobError('Product identifier requires a supported type and matching length')
+
+    def check_digit(body: str) -> str:
+        weighted = sum(int(digit) * (3 if i % 2 == 0 else 1) for i, digit in enumerate(reversed(body)))
+        return str(-weighted % 10)
+
+    if kind == 'ISBN' and len(value) == 10:
+        if not re.fullmatch(r'[0-9]{9}[0-9X]', value) or sum(
+            (10 - i) * (10 if digit == 'X' else int(digit)) for i, digit in enumerate(value)
+        ) % 11:
+            raise JobError('ISBN-10 has invalid digits or check digit')
+        body = '978' + value[:9]
+        value = body + check_digit(body)
+    elif (not re.fullmatch(r'[0-9]+', value) or value[-1] != check_digit(value[:-1])
+          or kind == 'ISBN' and not value.startswith(('978', '979'))):
+        raise JobError(f'{kind} has invalid digits, prefix or check digit')
+    return value.zfill(14)
 
 
 def _validate_business_input(data,job):
@@ -294,7 +340,7 @@ def _validate_business_input(data,job):
     if {'product_id','product_id_type'} & set(defaults):
         raise JobError('Product identifiers must be scoped to one SKU, never shared defaults')
     if SKU_PRODUCT_DECLARATIONS & set(defaults):
-        raise JobError('Model and certificate declarations must identify the exact SKU')
+        raise JobError('Product declarations must identify the exact SKU')
     check(values);check(defaults)
     identifiers = set()
     for sku,fields in skus.items():
@@ -303,10 +349,7 @@ def _validate_business_input(data,job):
         check(fields)
         if {'product_id','product_id_type'} & set(fields):
             kind, value = fields.get('product_id_type'), fields.get('product_id', '')
-            lengths = {'UPC': (12,), 'EAN': (13,), 'GTIN': (14,), 'ISBN': (10,13)}
-            if kind not in lengths or len(value) not in lengths[kind] or not re.fullmatch(r'\d+[\dX]?',value):
-                raise JobError('SKU product identifier requires an explicit supported type and matching format')
-            canonical = value.lstrip('0')
+            canonical = product_identifier_key(kind, value)
             if canonical in identifiers:raise JobError('Different SKUs cannot reuse one product identifier')
             identifiers.add(canonical)
 
@@ -315,7 +358,9 @@ def business_for_sku(job,sku, *, submit_ready):
     """Apply explicit scoped defaults, then exact SKU overrides; never invent stock."""
     result=dict(job);business=job.get('business_input')
     if submit_ready:
-        for field in SKU_BUSINESS_FIELDS - {'product_id','product_id_type'}:result[field]=''
+        scoped = (business or {}).get('values', {})
+        for field in SKU_BUSINESS_FIELDS - {'product_id','product_id_type'}:
+            result[field]=scoped.get(field, '')
         if any('product_id' in values for values in (business or {}).get('sku_values',{}).values()):
             result.update(product_id='', product_id_type='')
     if business:
@@ -327,7 +372,7 @@ def business_for_sku(job,sku, *, submit_ready):
 
 def update_business_inputs(job_dir: str | Path, input_path: str | Path, *, expected_job_sha256: str,
                            decision_id: str, reason: str) -> dict[str, Any]:
-    """One locked, idempotent business decision; never changes production state or budgets."""
+    """One locked, idempotent business decision; never changes production state."""
     from .status import job_run_lock, input_revision_id
     if not decision_id.strip() or not reason.strip():raise JobError('A decision ID and reason are required')
     root=Path(job_dir).resolve();path=root/'job.json'
@@ -344,7 +389,7 @@ def update_business_inputs(job_dir: str | Path, input_path: str | Path, *, expec
         job['business_input']=business
         job['business_decisions']=[*decisions,{'id':decision_id,'request':request,'source':business['source'],
             'input_sha256':business['input_sha256'],'before_job_sha256':expected_job_sha256,'reason':reason,'at':utc_now()}]
-        write_json(path,job)
+        write_json(path,job,activation=True)
     return {'status':'applied','job_sha256':file_sha256(path),'requests_sent':0}
 
 

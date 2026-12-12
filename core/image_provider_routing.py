@@ -5,7 +5,7 @@ from typing import Any
 from . import model_router
 from .api_registry import (dedupe_image_provider_names,image_provider_entries,image_provider_physical_identity,
     image_provider_resource_group,image_provider_fallback_only)
-from .image_provider_common import (ImageGenerationError,CandidateCommitError,ImageOutputRejected,ReceiptDispositionRequired,
+from .image_provider_common import (ImageGenerationError,CandidateCommitError,ImageOutputRejected,
     ProviderConfigurationError,ProviderContentError,ProviderQueueUnavailable,ProviderTransportError,
     assert_imagegen_prompt_contract,is_transient_imagegen_error,normalize_provider_error,provider_attempts,
     provider_concurrency_limit,provider_concurrency_slot,provider_failure_class,provider_failure_code,
@@ -32,6 +32,7 @@ def apply_role_provider_policy(task,plugin):
     role=role_key(str(task.get('role') or task.get('role_family') or ''))
     ordered=[name for name in provider_order(plugin) if name in registry and role in registry[name].raw.get('allowed_roles',[])]
     task['category_id']=plugin.category_id
+    task['configured_role_providers']=ordered
     task['providers']=[name for name in ordered if not _global_provider_cooldown_active(name)
                        and not provider_run_circuit_open(provider_runtime_circuit_key(name))]
     return task
@@ -44,6 +45,8 @@ def _global_provider_cooldown_active(provider):
 
 
 def assign_provider_pool(tasks):
+    from urllib.parse import urlsplit
+    hosts={entry.name:urlsplit(entry.url).hostname for entry in image_provider_entries()}
     result,assigned_load=[],{}
     for task in tasks:
         ordered=_order_by_health(task,list(task.get('providers') or []))
@@ -53,7 +56,10 @@ def assign_provider_pool(tasks):
         primary=min(choices,key=lambda name:(assigned_load.get(image_provider_resource_group(name),0)/max(1,provider_concurrency_limit(name)),choices.index(name)),default='')
         if primary:
             group=image_provider_resource_group(primary);assigned_load[group]=assigned_load.get(group,0)+1
-        backup=next((name for name in backups if name!=primary),'');eligible=[n for n in (primary,backup) if n]
+        alternatives=[name for name in backups if name!=primary]
+        backup=next((name for name in alternatives if hosts.get(name) and hosts[name]!=hosts.get(primary)),
+                    next(iter(alternatives),''))
+        eligible=[n for n in (primary,backup) if n]
         result.append({**task,'providers':eligible,'child_provider_reserve':[n for n in ordered if n not in eligible],
             'child_provider_primary':primary,'child_provider_backup':backup,
             'child_provider_lane':str(task.get('child_provider_lane_key') or task.get('child') or 'default'),
@@ -61,7 +67,7 @@ def assign_provider_pool(tasks):
     return result
 
 
-def generate_with_provider_retries(*,provider_name,image_input_paths,prompt,region_map_bytes=None,attempt_observer=None,
+def generate_with_provider_retries(*,provider_name,image_input_paths,prompt,attempt_observer=None,
         total_timeout_seconds=None,request_id='',request_audit=None,response_directory=None):
     """Existing bounded transport attempts; an unknown or a local spending denial stops."""
     circuit=provider_runtime_circuit_key(provider_name)
@@ -69,7 +75,7 @@ def generate_with_provider_retries(*,provider_name,image_input_paths,prompt,regi
     try:total=float(total_timeout_seconds if total_timeout_seconds is not None else os.environ.get('AMAZON_FACTORY_IMAGEGEN_ROLE_DEADLINE_SECONDS') or '480')
     except ValueError:total=480.0
     run_deadline=time.monotonic()+max(0.0,total)
-    if total<=1:raise ImageGenerationError('Image request budget exhausted before provider admission')
+    if total<=1:raise ImageGenerationError('Image request deadline expired before provider admission')
     last=None
     for attempt in range(1,provider_attempts(provider_name)+1):
         attempt_started_at=None
@@ -88,7 +94,7 @@ def generate_with_provider_retries(*,provider_name,image_input_paths,prompt,regi
                     attempt_started_at=time.monotonic()
                     if attempt_observer:attempt_observer(provider_name,attempt,status='started')
                     data=_generate_with_provider_deadline(provider_name=provider_name,image_input_paths=image_input_paths,
-                        prompt=prompt,region_map_bytes=region_map_bytes,timeout_seconds=attempt_timeout,
+                        prompt=prompt,timeout_seconds=attempt_timeout,
                         request_id=request_id,request_audit=request_audit,response_directory=response_directory)
                 if request_audit is not None:request_audit['provider_execution_seconds']=round(time.monotonic()-(attempt_started_at or queued_at),3)
             if attempt_observer:attempt_observer(provider_name,attempt,status='success',duration_seconds=max(0.0,time.monotonic()-attempt_started_at))
@@ -111,7 +117,7 @@ def generate_with_provider_retries(*,provider_name,image_input_paths,prompt,regi
     raise last
 
 
-def _generate_with_provider_deadline(*,provider_name,image_input_paths,prompt,region_map_bytes=None,timeout_seconds=None,
+def _generate_with_provider_deadline(*,provider_name,image_input_paths,prompt,timeout_seconds=None,
         request_id='',request_audit=None,response_directory=None):
     assert_imagegen_prompt_contract(prompt,provider_name)
     if not has_registry_image_provider(provider_name):raise ProviderConfigurationError(provider_name,f'Unsupported registry image provider: {provider_name}')
@@ -120,7 +126,7 @@ def _generate_with_provider_deadline(*,provider_name,image_input_paths,prompt,re
     if response_directory is None or not request_audit or not request_audit.get('response_binding'):
         raise CandidateCommitError('Durable response binding is required before sending')
     receipt=begin_response(response_directory,provider=provider_name,audit=request_audit);result_path=receipt.with_suffix('.bin')
-    process=context.Process(target=_provider_worker,args=(provider_name,image_input_paths,prompt,region_map_bytes,request_id,str(receipt),result_queue),daemon=True)
+    process=context.Process(target=_provider_worker,args=(provider_name,image_input_paths,prompt,request_id,str(receipt),result_queue),daemon=True)
     deadline=time.monotonic()+timeout
     try:
         process.start()
@@ -142,22 +148,25 @@ def _generate_with_provider_deadline(*,provider_name,image_input_paths,prompt,re
             return receipt
         if request_audit is not None:request_audit.update(result.get('request_audit') or {})
         code=str(result.get('failure_code') or '');message=str(result.get('message') or 'Provider subprocess failed')
-        if code=='budget_denied':raise AdmissionDenied(message,result.get('admission_reason_code') or 'admission_denied')
+        if code=='admission_denied':raise AdmissionDenied(message,result.get('admission_reason_code') or 'admission_denied')
         if result.get('local_failure'):raise CandidateCommitError(message)
         if code=='local_contract_mismatch':raise ProviderConfigurationError(provider_name,message)
         if code=='provider_transport_failure':raise ProviderTransportError(provider_name,message,status=str(result.get('status') or 'transport_failure'),ambiguous=bool(result.get('ambiguous')))
         raise ProviderContentError(provider_name,message)
     except Exception as exc:
         _stop_provider_process(process);record=read_json(receipt)
-        if record.get('status')=='output_rejected':raise ReceiptDispositionRequired(f"Generated output rejected without automatic resend: {record.get('output_rejection')}") from exc
+        if not process.is_alive() and record.get('status')=='prepared':
+            if finish_response(receipt,'known_failure',prepared_only=True):
+                raise ProviderTransportError(provider_name,f'Worker failed before transport submission: {exc}') from exc
+            record=read_json(receipt)  # The submission boundary changed while acquiring its mutex.
+        if record.get('status')=='output_rejected':raise ImageOutputRejected(f"Generated output rejected at {receipt.name}: {record.get('output_rejection')}") from exc
         if record.get('status')=='received' or record.get('body_sha256'):
             if request_audit is not None:request_audit.update(record.get('request_audit') or {})
             return receipt
-        if not process.is_alive() and record.get('status')=='prepared':
-            finish_response(receipt,'known_failure')
-            raise ProviderTransportError(provider_name,f'Worker failed before transport submission: {exc}') from exc
-        if record.get('status')=='submitted' and not getattr(exc,'ambiguous',False):
-            raise ProviderTransportError(provider_name,f'Submitted request has no confirmed result: {exc}',ambiguous=True) from exc
+        if record.get('status') in {'prepared','submitted'}:
+            if isinstance(exc, ProviderTransportError) and exc.ambiguous:
+                raise
+            raise ProviderTransportError(provider_name,f'Image attempt has no confirmed outcome: {exc}',ambiguous=True) from exc
         raise
     finally:
         _stop_provider_process(process);result_queue.cancel_join_thread();result_queue.close()
@@ -168,7 +177,7 @@ def _stop_provider_process(process):
     if process.is_alive() and hasattr(process,'kill'):process.kill();process.join(timeout=1)
 
 
-def _provider_worker(provider,image_input_paths,prompt,region_map,request_id,receipt_path,output):
+def _provider_worker(provider,image_input_paths,prompt,request_id,receipt_path,output):
     receipt=Path(receipt_path);record=read_json(receipt)
     audit={**record['request_audit'],'attempt_id':receipt.stem,'receipt_path':str(receipt)}
     remote_complete=False;transport_started=False
@@ -178,13 +187,14 @@ def _provider_worker(provider,image_input_paths,prompt,region_map,request_id,rec
             nonlocal transport_started
             transport_started=True;submit_response(receipt,snapshot);output.put({'event':'request_prepared','request_audit':snapshot})
         data=generate_with_registry_image_provider(provider_name=provider,image_inputs=images,prompt=prompt,
-            region_map_bytes=region_map,request_id=request_id,request_audit=audit,request_observer=prepared,
+            request_id=request_id,request_audit=audit,request_observer=prepared,
             transport_observer=lambda phase,data,snapshot:save_transport_response(receipt,phase,data,snapshot))
         remote_complete=True;save_response(receipt,data,audit);output.put({'ok':True,'request_audit':audit})
     except Exception as exc:
         has_body=any(receipt.with_suffix(suffix).is_file() for suffix in ('.http','.bin'))
         if isinstance(exc,ImageOutputRejected):reject_response_output(receipt,str(exc))
-        elif not remote_complete and not has_body and not getattr(exc,'ambiguous',False):finish_response(receipt,'known_failure')
+        elif not remote_complete and not has_body and not getattr(exc,'ambiguous',False):
+            finish_response(receipt,'known_failure',prepared_only=not transport_started)
         output.put({'ok':False,'failure_code':provider_failure_code(exc),'status':provider_failure_status(exc),
             'message':f'{type(exc).__name__}: {exc}','ambiguous':bool(getattr(exc,'ambiguous',False)),
             'admission_reason_code':getattr(exc,'reason_code',''),

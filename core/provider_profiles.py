@@ -13,12 +13,20 @@ class ProtocolProfile:
     image_input_format: str = "input_image_data_url"
     supports_reasoning: bool = True
     supports_store: bool = True
+    chat_image_max_side: int = 1600
+    chat_image_jpeg_quality: int = 88
 
 
 def profile_from_value(value: Any, *, protocol: str = "") -> ProtocolProfile:
     data = _profile_dict(value)
     defaults = _defaults_for_protocol(protocol)
     merged = {**defaults, **data}
+    chat_image_max_side = merged.get("chat_image_max_side", 1600)
+    if type(chat_image_max_side) is not int or not 512 <= chat_image_max_side <= 1600:
+        raise ValueError('chat_image_max_side must be an integer between 512 and 1600')
+    chat_image_jpeg_quality = merged.get("chat_image_jpeg_quality", 88)
+    if type(chat_image_jpeg_quality) is not int or not 75 <= chat_image_jpeg_quality <= 95:
+        raise ValueError('chat_image_jpeg_quality must be an integer between 75 and 95')
     return ProtocolProfile(
         instructions_mode=_choice(
             merged.get("instructions_mode"),
@@ -42,6 +50,8 @@ def profile_from_value(value: Any, *, protocol: str = "") -> ProtocolProfile:
         ),
         supports_reasoning=_bool(merged.get("supports_reasoning"), True),
         supports_store=_bool(merged.get("supports_store"), True),
+        chat_image_max_side=chat_image_max_side,
+        chat_image_jpeg_quality=chat_image_jpeg_quality,
     )
 
 

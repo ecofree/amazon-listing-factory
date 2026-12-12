@@ -16,13 +16,14 @@ def prepare_upload_copy(job_path: Path, source: Path, source_sha: str) -> dict[s
     if file_sha256(source) != source_sha:
         raise ValueError('Approved original changed before upload encoding')
     encoder = f'pillow-{pillow_version}'
-    folder = job_path / 'images' / 'upload_copies' / source_sha
+    folder = job_path.resolve() / 'images' / 'upload_copies' / source_sha
     target = folder / f'{source.stem}_{UPLOAD_ENCODING}.jpg'
     receipt = target.with_suffix('.json')
     if receipt.exists() and target.exists():
         saved = read_json(receipt)
         if (saved.get('source_sha256') == source_sha and saved.get('upload_encoding') == UPLOAD_ENCODING
-                and saved.get('upload_encoder') == encoder and saved.get('upload_path') == str(target)
+                and saved.get('upload_encoder') == encoder and isinstance(saved.get('upload_path'), str)
+                and Path(saved['upload_path']) == target
                 and saved.get('upload_sha256') == file_sha256(target)):
             return {k: v for k, v in saved.items() if k != 'source_sha256'}
     with Image.open(source) as opened:

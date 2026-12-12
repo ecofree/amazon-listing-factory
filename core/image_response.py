@@ -1,6 +1,7 @@
 """Durable transport receipts, not candidate or job authority."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 import uuid
@@ -12,18 +13,25 @@ from .process_lock import process_file_lock
 from .io import file_sha256, read_json, write_bytes_atomic, write_json
 from .paths import resolve_job_owned_path
 from .status import input_revision_id
-from .image_provider_common import CandidateCommitError, ProviderTransportError, ReceiptDispositionRequired
+from .image_provider_common import CandidateCommitError, ImageOutputRejected, ProviderTransportError, ReceiptDispositionRequired
 from .imagegen_artifacts import IMAGE_RESPONSE_MAX_BYTES, IMAGE_OUTPUT_MAX_BYTES
-from .provider_policy import load_provider_policy
 from .image_reference_context import reference_semantics
 
 RESPONSE_SCHEMA = 'image-response-v1'
 
 
+def image_receipt_status(row: dict[str, Any]) -> str:
+    status = row['status']
+    if (status == 'known_failure' and (row.get('resolution') or {}).get('action') == 'confirmed_not_generated'
+            and row.get('known_not_executed') is not True):
+        return 'submitted'
+    return status
+
+
 def response_binding(task: dict[str, Any]) -> str:
     return input_revision_id({**{key: task.get(key) for key in (
         'logical_task_id', 'task_fingerprint', 'candidate_revision', 'prompt')},
-        'attachments': [{key: row.get(key) for key in ('kind', 'source_id', 'sha256', 'protected_mask')}
+        'attachments': [{key: row[key] for key in ('kind', 'source_id', 'sha256','measurement_panel','detail_panel') if key in row}
                         for row in task.get('generation_references', [])]})
 
 
@@ -33,9 +41,10 @@ def response_directory(task: dict[str, Any]) -> Path:
 
 def _pending_responses(directory: Path, logical_id: str, *, reconcile: bool = True) -> list[tuple[Path, dict[str, Any]]]:
     records = []
-    for path in sorted(directory.parent.glob('*/*.json')):
+    for path in sorted(directory.parent.glob('*/*.json') if logical_id else directory.glob('*.json')):
         try:
             row = read_json(path)
+            if not isinstance(row,dict):raise ValueError('Image receipt must be an object')
         except (OSError, ValueError) as exc:
             if path.parent == directory:
                 raise CandidateCommitError(f'Response receipt cannot be read: {path}: {exc}') from exc
@@ -43,7 +52,9 @@ def _pending_responses(directory: Path, logical_id: str, *, reconcile: bool = Tr
         if path.parent == directory or (logical_id and row.get('request_audit', {}).get('logical_task_id') == logical_id):
             if row.get('schema') != RESPONSE_SCHEMA or row.get('binding') != path.parent.name:
                 raise CandidateCommitError(f'Response receipt identity is invalid: {path}')
-            records.append((path, _reconcile_saved_bytes(path, row) if reconcile else row))
+            current = _reconcile_saved_bytes(path, row) if reconcile else {**row,'status':image_receipt_status(row)}
+            proof = confirmed_provider_failure(path,current)
+            records.append((path, {**current,'status':'known_failure','provider_failure':proof} if proof else current))
     # The submitted replacement is the single durable authority. A crash before
     # this record is written leaves the old authorization active.
     identities = {(path.parent.name, path.name): row for path, row in records}
@@ -73,9 +84,10 @@ def _pending_responses(directory: Path, logical_id: str, *, reconcile: bool = Tr
     return records
 
 
-def _reconcile_saved_bytes(path: Path, row: dict[str, Any]) -> dict[str, Any]:
+def _reconcile_saved_bytes(path: Path, row: dict[str, Any], *, persist=True) -> dict[str, Any]:
     if row.get('schema') != RESPONSE_SCHEMA or row.get('binding') != path.parent.name:
         raise CandidateCommitError(f'Response receipt identity is invalid: {path}')
+    row = {**row, 'status': image_receipt_status(row)}
     if row['status'] not in {'submitted', 'received', 'resend_authorized', 'superseded'}:
         return row
     if (row.get('output_rejection') and row['status'] in {'resend_authorized', 'superseded'}
@@ -87,14 +99,19 @@ def _reconcile_saved_bytes(path: Path, row: dict[str, Any]) -> dict[str, Any]:
                 or row['resolution'].get('evidence_body_sha256') != row.get('body_sha256')):
             raise CandidateCommitError('Disposed unavailable-result evidence changed; replacement is not authorized')
     changed = False
-    for suffix, field in (('.http', 'body'), ('.bin', 'raw')):
+    # Atomically saved image bytes are the completed local result. A leftover
+    # envelope is only needed when the original image has not been decoded.
+    for suffix, field in (('.bin', 'raw'), ('.http', 'body')):
         raw = path.with_suffix(suffix)
         maximum = IMAGE_RESPONSE_MAX_BYTES if suffix == '.http' else IMAGE_OUTPUT_MAX_BYTES
         if raw.is_file() and raw.stat().st_size > maximum:
             row.update(status='output_rejected', output_rejection=f'Saved {suffix} exceeds {maximum} bytes')
-            write_json(path, row)
+            if persist:write_json(path, row)
             return row
-        if not raw.is_file() or row.get(field + '_sha256'):
+        if not raw.is_file():
+            continue
+        if row.get(field + '_sha256'):
+            if suffix == '.bin':break
             continue
         try:
             if suffix == '.bin':
@@ -110,21 +127,10 @@ def _reconcile_saved_bytes(path: Path, row: dict[str, Any]) -> dict[str, Any]:
         row.update({field + '_sha256': file_sha256(raw), field + '_bytes': raw.stat().st_size})
         row['status'] = 'received' if suffix == '.bin' else 'submitted'
         changed = True
-    if changed:
+        if suffix == '.bin':break
+    if changed and persist:
         write_json(path, row)
     return row
-
-
-def _resend_authorizations(records: list[tuple[Path, dict[str, Any]]], active: Path) -> int:
-    bindings = {active.parent.name}
-    while True:
-        ancestors = {row.get('replaces_binding', path.parent.name) for path, row in records
-                     if path.parent.name in bindings and row['status'] != 'prepared' and row.get('replaces')}
-        if ancestors <= bindings:
-            break
-        bindings.update(ancestors)
-    return sum((row.get('resolution') or {}).get('action') == 'approve_one_resend'
-               for path, row in records if path.parent.name in bindings)
 
 
 def _authorization_current(row: dict) -> bool:
@@ -144,6 +150,8 @@ def _check_pending_responses(directory: Path, records: list[tuple[Path, dict[str
                              logical_id: str = '') -> None:
     pending = [(path, row) for path, row in records if row['status'] in {'submitted', 'resend_authorized'}]
     for path, row in records:
+        if provider and row.get('provider_failure') and row['provider']==provider and path.parent==directory:
+            raise ProviderTransportError(provider,'Provider confirmed failure for this binding; use another route')
         if row['status'] == 'output_rejected':
             raise ReceiptDispositionRequired(f'Rejected output requires explicit receipt disposition before another POST: {path}')
         if row['status'] == 'received' or (row['status'] == 'submitted' and row.get('body_sha256')):
@@ -154,12 +162,46 @@ def _check_pending_responses(directory: Path, records: list[tuple[Path, dict[str
         authorized_cross_binding = (bool(logical_id) and len(pending) == 1
             and row.get('request_audit', {}).get('logical_task_id') == logical_id
             and resolution.get('action') == 'approve_one_resend'
-            and resolution.get('duplicate_charge_risk_accepted') is True
-            and 0 < _resend_authorizations(records, path) <= unknown_result_resend_limit())
+            and resolution.get('duplicate_charge_risk_accepted') is True)
         if row['status'] == 'submitted' or (path.parent != directory and row['status'] == 'resend_authorized'
                                             and not authorized_cross_binding):
             raise ProviderTransportError(provider or row['provider'],
                 f'Unresolved request or original-binding resend requires reconciliation before another request: {path}', ambiguous=True)
+
+
+def receipt_work(job, task, prompt, state):
+    """Decide transport eligibility from the same original receipts as the sender."""
+    from .candidate_state import next_candidate_revision
+    runtime = {**task, 'job_dir': str(job), 'prompt': prompt,
+               'candidate_revision': next_candidate_revision(job, task, 0)}
+    directory = response_directory(runtime)
+    records = _pending_responses(directory, task['logical_task_id'], reconcile=False)
+    saved = [(p,r) for p,r in records if r['status'] in {'submitted','received'}
+             and (p.with_suffix('.bin').is_file() or p.with_suffix('.http').is_file())]
+    if saved:
+        path,row = saved[0]
+        if len(saved)==1 and path.parent==directory:
+            suffix='.bin' if path.with_suffix('.bin').is_file() else '.http'
+            verified=_reconcile_saved_bytes(path,row,persist=False)
+            digest=file_sha256(path.with_suffix(suffix))
+            if verified['status']!='output_rejected' and digest==verified.get('raw_sha256' if suffix=='.bin' else 'body_sha256'):
+                return 'recover_local', {'receipt':path.relative_to(job).as_posix(),'evidence':digest}
+        return 'awaiting_receipt', {}
+    try:
+        _check_pending_responses(directory, records, '', task['logical_task_id'])
+    except (ReceiptDispositionRequired, ProviderTransportError, CandidateCommitError):
+        return 'awaiting_receipt', {}
+    for path,row in reversed(records):
+        if path.parent==directory and row.get('provider_failure'):
+            return 'switch_provider', {'receipt':path.relative_to(job).as_posix(),'evidence':input_revision_id(row['provider_failure'])}
+        if row['status']=='resend_authorized' and _authorization_current(row):
+            return 'awaiting_generation', {'receipt':path.relative_to(job).as_posix(),'evidence':row['resolution']['authorization_id']}
+    if (state.get('request_outcome')=='not_sent' and state.get('status')=='blocked'
+            and state.get('next_action')=='repair_input' and state.get('remote_request_allowed') is False):
+        return 'blocked_task', {}
+    if state.get('request_outcome')=='unknown' or state.get('remote_request_allowed') is False:
+        return 'awaiting_receipt', {}
+    return 'awaiting_generation', {}
 
 
 def begin_response(directory: Path, *, provider: str, audit: dict[str, Any]) -> Path:
@@ -171,6 +213,40 @@ def begin_response(directory: Path, *, provider: str, audit: dict[str, Any]) -> 
         write_json(path, {'schema': RESPONSE_SCHEMA, 'binding': audit['response_binding'], 'provider': provider,
                          'status': 'prepared', 'submitted_at': None, 'request_audit': dict(audit)})
         return path
+
+
+def prepared_without_submission(path: Path, row: dict) -> bool:
+    """Under the receipt lock, a clean prepared record precedes every image POST."""
+    return (row.get('schema') == RESPONSE_SCHEMA and row.get('binding') == path.parent.name
+            and row.get('status') == 'prepared' and not row.get('submitted_at')
+            and not any(row.get(field) for field in ('body_sha256', 'raw_sha256', 'http_status', 'transport_phase', 'remote_request_id'))
+            and not any((row.get('request_audit') or {}).get(key) for key in ('transport_phase', 'remote_request_id', 'http_status'))
+            and not any(path.with_suffix(suffix).exists() for suffix in ('.http', '.partial', '.bin')))
+
+
+def unused_admission_matches(previous_path: Path, saved: dict, previous: dict, admission: str,
+                             receipt_path: Path, operation: dict) -> bool:
+    """Caller holds this job's receipt lock. Bind the paid slot to the same edit."""
+    if (previous_path.resolve() == receipt_path.resolve()
+            or previous_path.resolve().parent.parent != receipt_path.resolve().parent.parent):
+        return False
+    if previous['owners'] != operation['owners'] or previous['revision'] != operation['revision']:
+        return False
+    original = previous['receipt_snapshot']
+    current = read_json(receipt_path)
+    initial_audit = original.get('request_audit') or {}
+    current_audit = current.get('request_audit') or {}
+    # The queue wait and attempt counters belong to a worker, not to the edit.
+    # The receipt revision binds the role and the wire contract binds its inputs.
+    if (original.get('provider') != saved.get('provider') or original.get('provider') != current.get('provider')
+            or initial_audit != saved.get('request_audit') or initial_audit.get('request_id') != current_audit.get('request_id')
+            or not previous.get('image_contract') or previous['image_contract'] != operation.get('image_contract')):
+        return False
+    if (saved['status'] == 'known_failure' and saved.get('known_not_executed')
+            and saved.get('unused_admission', admission) == admission):
+        # The worker already fenced this request, or a prior handoff lost its SQL commit.
+        saved = {**saved, 'status':'prepared'}
+    return prepared_without_submission(previous_path, saved) and prepared_without_submission(receipt_path, current)
 
 
 def submit_response(path: Path, audit: dict[str, Any]) -> None:
@@ -246,12 +322,49 @@ def response_submission_metrics(job: Path) -> dict[str, Any]:
             'image_provider_submission_unrecorded_count': unrecorded}
 
 
-def resolve_response(job: Path, receipt: str, *, action: str, reason: str) -> dict[str, Any]:
+def _validate_failure_proof(path, row, proof):
+    audit=row.get('request_audit') or {}
+    ids={audit.get(k) for k in ('remote_request_id','upstream_task_id','client_request_id')}
+    ids.add((audit.get('provider_error') or {}).get('request_id'))
+    ids.discard(None);ids.discard('')
+    if (not isinstance(proof,dict) or proof.get('status')!='failed' or proof.get('output_available') is not False
+            or proof.get('provider')!=row.get('provider') or proof.get('request_id') not in ids
+            or not str(proof.get('source_reference') or '').strip()):
+        raise ValueError('Provider failure evidence requires a matching provider/request ID, final failure, no output and a source reference')
+    return proof
+
+
+def confirmed_provider_failure(path, row):
+    proof_path=path.with_suffix('.provider-failure')
+    if (row.get('status')!='submitted' or not proof_path.is_file()
+            or row.get('body_sha256') or path.with_suffix('.http').exists() or path.with_suffix('.bin').exists()):
+        return {}
+    record=read_json(proof_path)
+    if record['original_sha256']!=file_sha256(path):
+        raise CandidateCommitError('Provider evidence no longer matches its original receipt')
+    return _validate_failure_proof(path,row,record['provider_record'])
+
+
+def resolve_response(job: Path, receipt: str, *, action: str, reason: str, provider_record=None) -> dict[str, Any]:
     """Explicit operator disposition, not an automatic retry or a new controller."""
     path = resolve_job_owned_path(job, receipt)
     root = (job / 'reports' / 'image_responses').resolve()
     if path.suffix != '.json' or path.parent.parent != root:
         raise ValueError('Response receipt must belong to this job image_responses directory')
+    if action=='provider_confirmed_failure':
+        with process_file_lock(root/'.receipt.lock'):
+            row=read_json(path)
+            if (row.get('schema')!=RESPONSE_SCHEMA or row.get('binding')!=path.parent.name
+                    or row.get('status')!='submitted' or not row.get('submitted_at') or not reason.strip()
+                    or path.with_suffix('.http').exists() or path.with_suffix('.bin').exists()):
+                raise ValueError('Only an unresolved submitted receipt without original result bytes may be closed this way')
+            proof=_validate_failure_proof(path,row,provider_record)
+            out=path.with_suffix('.provider-failure')
+            record={'original_sha256':file_sha256(path),'provider_record':proof}
+            if out.exists() and read_json(out)!=record:
+                raise ValueError('A different provider record already exists')
+            if not out.exists():write_json(out,record)
+        return {'receipt':str(path),'status':'provider_confirmed_failure','requests_sent':0}
     unavailable = action == 'approve_unavailable_result_resend'
     if action not in {'confirmed_not_generated', 'approve_one_resend', 'approve_unavailable_result_resend'} or not reason.strip():
         raise ValueError('Receipt resolution requires an explicit action and evidence/reason')
@@ -260,6 +373,8 @@ def resolve_response(job: Path, receipt: str, *, action: str, reason: str) -> di
         row = _reconcile_saved_bytes(path, read_json(path))
         if row.get('schema') != RESPONSE_SCHEMA or row.get('binding') != path.parent.name:
             raise ValueError('Response receipt identity is invalid')
+        if row.get('unused_admission'):
+            raise ValueError('This unsubmitted attempt already belongs to its original admission history')
         rejected = row.get('status') == 'output_rejected'
         if unavailable:
             failure = row.get('download_failure') or {}
@@ -275,16 +390,18 @@ def resolve_response(job: Path, receipt: str, *, action: str, reason: str) -> di
             raise ValueError('Only an unconsumed resend authorization may be explicitly renewed')
         if rejected and action != 'approve_one_resend':
             raise ValueError('Rejected output does not prove no remote generation; only explicit resend authorization is applicable')
-        if not rejected and not renew and not unavailable and (row.get('status') != 'submitted' or row.get('body_sha256')):
+        unsent = action == 'confirmed_not_generated'
+        if unsent and not prepared_without_submission(path, row):
+            raise ValueError('A submitted request cannot be declared unsent by an operator note; recover the original result or authorize one replacement')
+        if not (rejected or renew or unavailable or unsent) and (row.get('status') != 'submitted' or row.get('body_sha256')):
             raise ValueError('Only unresolved submitted or explicitly rejected output can be resolved; valid saved responses must be recovered locally')
         if any(r.get('status') == 'received' or (r.get('status') == 'submitted' and r.get('body_sha256'))
                for p, r in records if not (unavailable and p == path)):
             raise ValueError('A saved result exists; recover it without paying for a replacement')
-        limit = max(1, unknown_result_resend_limit())
-        if action == 'approve_one_resend' and not renew and _resend_authorizations(records, path) >= limit:
-            raise ValueError(f'Unknown-result replacement limit ({limit}) reached for this logical replacement chain')
         if renew:
             row.setdefault('resolution_history', []).append(row['resolution'])
+        if unsent:
+            row['known_not_executed'] = True
         now=datetime.now(timezone.utc)
         row.update(status='resend_authorized' if action == 'approve_one_resend' else 'known_failure',
                    resolution={'action': action, 'reason': reason.strip(), 'authorization_source': 'operator',
@@ -296,30 +413,26 @@ def resolve_response(job: Path, receipt: str, *, action: str, reason: str) -> di
     return {'receipt': str(path), 'status': row['status'], 'resolution': row['resolution'], 'requests_sent': 0}
 
 
-def unknown_result_resend_limit() -> int:
-    policy = load_provider_policy().get('image_generation', {})
-    return min(3, max(0, int((policy.get('unknown_result_policy') or {}).get('max_replacements') or 0)))
-
-
 def authorize_unknown_resend(task: dict[str, Any]) -> bool:
     """Only an unconsumed, current operator grant may allow a replacement."""
     directory = response_directory(task)
     records = _pending_responses(directory, str(task.get('logical_task_id') or ''))
+    return _has_resend_grant(task, directory, records)
+
+
+def _has_resend_grant(task, directory, records):
     if any(row['status'] == 'received' or (row['status'] == 'submitted' and row.get('body_sha256')) for _, row in records):
         return False
     pending = [(path, row) for path, row in records if row['status'] in {'submitted', 'resend_authorized'}]
     if len(pending) != 1:
         return False
     path, row = pending[0]
-    limit = unknown_result_resend_limit()
-    used = _resend_authorizations(records, path)
     if row['status'] == 'resend_authorized':
         if not _authorization_current(row):
             return False
         resolution = row.get('resolution') or {}
-        return path.parent == directory or (0 < used <= limit
-            and resolution.get('action') == 'approve_one_resend'
-            and resolution.get('duplicate_charge_risk_accepted') is True)
+        return path.parent == directory or (row.get('request_audit', {}).get('logical_task_id')==task.get('logical_task_id')
+            and resolution.get('action')=='approve_one_resend' and resolution.get('duplicate_charge_risk_accepted') is True)
     return False
 
 
@@ -345,7 +458,7 @@ def save_transport_response(path: Path, phase: str, data: bytes, audit: dict[str
     write_json(path, {**record, 'request_audit': dict(audit)})
 
 
-def recover_response(task: dict[str, Any], *, check_pending: bool = True) -> dict[str, Any]:
+def recover_response(task: dict[str, Any], *, check_pending: bool = True, dispatch: dict | None = None) -> dict[str, Any]:
     directory = response_directory(task)
     received = []
     for path in sorted(directory.glob('*.json')):
@@ -354,7 +467,7 @@ def recover_response(task: dict[str, Any], *, check_pending: bool = True) -> dic
             if record['schema'] != RESPONSE_SCHEMA or record['binding'] != response_binding(task):
                 raise ValueError('Response binding mismatch')
             if record['status'] == 'output_rejected':
-                raise ReceiptDispositionRequired(f"Rejected generated output retained; explicit disposition required: {path}: {record.get('output_rejection')}")
+                raise ImageOutputRejected(f"Rejected generated output retained at {path.name}: {record.get('output_rejection')}")
             if record['status'] not in {'prepared', 'submitted', 'received', 'known_failure',
                                         'finalized', 'rejected_content', 'resend_authorized', 'superseded'}:
                 raise ValueError('Unknown response disposition')
@@ -375,8 +488,13 @@ def recover_response(task: dict[str, Any], *, check_pending: bool = True) -> dic
     if received:
         return received[0]
     if check_pending:
-        _check_pending_responses(directory, _pending_responses(directory, str(task.get('logical_task_id') or '')), '',
-                                 str(task.get('logical_task_id') or ''))
+        logical_id = str(task.get('logical_task_id') or '')
+        records = _pending_responses(directory, logical_id)
+        _check_pending_responses(directory, records, '', logical_id)
+        if dispatch is not None:
+            dispatch.update(resend=_has_resend_grant(task, directory, records),
+                            failed={row['provider'] for path, row in records
+                                    if path.parent == directory and row.get('provider_failure')})
     return {}
 
 
@@ -385,13 +503,20 @@ def finalized_native_response(job: Path,candidate: dict,*,require_settled_role=F
     if candidate.get('contract_adoption'):
         from .candidate_state import _adoption_original
         candidate=_adoption_original(job,candidate['contract_adoption']['proof']['request']['candidate'])
+    import re
     audit=candidate['request_audit'];prompt_path=resolve_job_owned_path(job,candidate['prompt_path'])
     if file_sha256(prompt_path)!=candidate['request_prompt_fingerprint']:raise CandidateCommitError('Native request prompt changed')
-    task={**candidate,'job_dir':str(job),'prompt':prompt_path.read_text(encoding='utf-8')}
-    binding=response_binding(task)
-    if not audit.get('response_binding') or binding!=audit['response_binding']:
-        raise CandidateCommitError('Native request binding differs from the selected candidate')
-    directory=response_directory(task)
+    binding=audit.get('response_binding')
+    if not isinstance(binding,str) or not re.fullmatch(r'[0-9a-f]{64}',binding):
+        raise CandidateCommitError('Selected candidate has no valid original receipt identity')
+    computed=response_binding({**candidate,'prompt':prompt_path.read_text(encoding='utf-8')})
+    if computed!=binding:
+        # Read only an already committed candidate at its original content-addressed path.
+        from .candidate_state import _manifest_path
+        original=_manifest_path(job,candidate,candidate['candidate_revision'])
+        if not original.is_file() or read_json(original)!=candidate:
+            raise CandidateCommitError('Native request binding differs from the selected candidate')
+    directory=resolve_job_owned_path(job,'reports/image_responses/'+binding)
     if require_settled_role:
         pending=_pending_responses(directory,candidate['logical_task_id'],reconcile=False)
         if any(r['status'] in {'prepared','submitted','received','resend_authorized','output_rejected'} for _,r in pending):
@@ -406,6 +531,10 @@ def finalized_native_response(job: Path,candidate: dict,*,require_settled_role=F
         raise CandidateCommitError('Selected native receipt is missing')
     row=read_json(path);origin=row.get('request_audit',{})
     if (row.get('schema')!=RESPONSE_SCHEMA or row.get('binding')!=binding or row.get('status')!='finalized'
+            or computed!=binding and (origin.get('response_binding')!=binding
+                or origin.get('logical_task_id')!=candidate['logical_task_id']
+                or origin.get('request_fields',{}).get('prompt_sha256')!=candidate['request_prompt_fingerprint']
+                or origin.get('references')!=audit.get('references'))
             or row.get('provider')!=candidate['provider_name'] or not audit.get('request_id')
             or any(origin.get(k)!=audit.get(k) for k in ('request_id','attempt_id','provider','model','endpoint','inputs'))
             or row.get('raw_sha256')!=candidate['native_image']['sha256']):
@@ -420,7 +549,7 @@ def finalized_native_response(job: Path,candidate: dict,*,require_settled_role=F
 def _received_result_material(job,request):
     """Reconstruct only cryptographically proven original transport input, not a canonical plan."""
     from copy import deepcopy
-    from .io import read_jsonl
+    from .image_tasks import read_image_tasks
     from .run_scope import read_run_scope
     from .final_source_intents import read_final_source_intents
     from .imagegen_artifacts import assert_native_image
@@ -430,7 +559,7 @@ def _received_result_material(job,request):
             or not re.fullmatch('[0-9a-f]{64}',str(request['task_fingerprint']))
             or not re.fullmatch(r'(main|scene|func|size)(?:_\d{2,})?',str(request['role']))):
         raise ValueError('Explicit same-child received-result references required')
-    inventory=read_jsonl(job/'reports/image_tasks_v13.jsonl')
+    inventory=read_image_tasks(job,task_keys={(request['child'],request['role'])})['tasks']
     if not any((r.get('child'),r.get('role'))==(request['child'],request['role']) for r in inventory):
         raise ValueError('Local result must belong to the existing role inventory')
     ref=request['receipt'];path=resolve_job_owned_path(job,ref['path'])
@@ -528,32 +657,33 @@ def finalize_received_result(job_dir,request,*,apply=False,proposal_sha256='',de
 def materialize_response(path: Path, *, deadline: float | None = None) -> Path:
     """Decode/download a saved response only under the existing local resource lease."""
     record = read_json(path)
+    if record.get('status') == 'output_rejected':
+        raise ImageOutputRejected(f'Rejected generated output retained at {path.name}')
     if record['status'] == 'submitted' and record.get('body_sha256'):
         from .image_provider_transport import _decode_image_response
         try:
             if file_sha256(path.with_suffix('.http')) != record['body_sha256']:
                 raise CandidateCommitError('Saved response envelope changed')
             if path.with_suffix('.http').stat().st_size > IMAGE_RESPONSE_MAX_BYTES:
-                from .image_provider_common import ImageOutputRejected
                 raise ImageOutputRejected('Saved HTTP response exceeds envelope limit')
             save_response(path, _decode_image_response(path.with_suffix('.http').read_text(encoding='utf-8'), deadline=deadline), record['request_audit'])
+        except (ImageOutputRejected, UnicodeDecodeError) as exc:
+            reason = str(exc) if isinstance(exc, ImageOutputRejected) else 'Image response is not valid UTF-8'
+            reject_response_output(path, reason)
+            raise ImageOutputRejected(reason) from None
         except Exception as exc:
-            from .image_provider_common import ImageOutputRejected
-            if isinstance(exc, ImageOutputRejected):
-                reject_response_output(path, str(exc))
-            else:
-                error, status, seen = exc, None, set()
-                while error is not None and id(error) not in seen:
-                    seen.add(id(error))
-                    status = getattr(error, 'code', None) or getattr(getattr(error, 'response', None), 'status_code', None) or status
-                    error = error.__cause__ or error.__context__
-                with process_file_lock(path.parent.parent / '.receipt.lock'):
-                    current = read_json(path)
-                    if current['status'] == 'submitted' and current.get('body_sha256') == record['body_sha256']:
-                        current['download_failure'] = {'body_sha256': record['body_sha256'], 'http_status': status,
-                            'error_type': type(exc).__name__, 'attempts': int((current.get('download_failure') or {}).get('attempts') or 0) + 1,
-                            'recorded_at': datetime.now(timezone.utc).isoformat()}
-                        write_json(path, current)
+            error, status, seen = exc, None, set()
+            while error is not None and id(error) not in seen:
+                seen.add(id(error))
+                status = getattr(error, 'code', None) or getattr(getattr(error, 'response', None), 'status_code', None) or status
+                error = error.__cause__ or error.__context__
+            with process_file_lock(path.parent.parent / '.receipt.lock'):
+                current = read_json(path)
+                if current['status'] == 'submitted' and current.get('body_sha256') == record['body_sha256']:
+                    current['download_failure'] = {'body_sha256': record['body_sha256'], 'http_status': status,
+                        'error_type': type(exc).__name__, 'attempts': int((current.get('download_failure') or {}).get('attempts') or 0) + 1,
+                        'recorded_at': datetime.now(timezone.utc).isoformat()}
+                    write_json(path, current)
             raise CandidateCommitError(f'Saved response decode/download needs local recovery: {type(exc).__name__}: {exc}') from exc
     return path.with_suffix('.bin')
 
@@ -563,17 +693,32 @@ def reject_response_output(path: Path, reason: str) -> None:
     try:
         with process_file_lock(path.parent.parent / '.receipt.lock'):
             row = read_json(path)
-            write_json(path, {**row, 'status': 'output_rejected', 'output_rejection': reason[:1200]})
+            if row.get('status') != 'output_rejected':
+                write_json(path, {**row, 'status': 'output_rejected', 'output_rejection': reason[:1200]})
     except Exception as exc:
         raise CandidateCommitError(f'Output rejection needs local receipt reconciliation, no resend: {exc}') from exc
 
 
-def finish_response(path: Path, status: str) -> None:
-    record = read_json(path)
-    write_json(path, {**record, 'status': status})
+def finish_response(path: Path, status: str, *, prepared_only: bool = False) -> bool:
+    # Finalization may already hold this mutex. Only a stale sender's failure
+    # can race a pre-submission admission handoff.
+    lock = process_file_lock(path.parent.parent / '.receipt.lock') if status == 'known_failure' else nullcontext()
+    with lock:
+        record = read_json(path)
+        if record.get('unused_admission'):
+            return False  # An earlier handoff already fenced this attempt.
+        if status == 'known_failure':
+            unsent = prepared_without_submission(path, record)
+            if prepared_only and not unsent:
+                return False
+            if unsent:
+                record['known_not_executed'] = True
+        write_json(path, {**record, 'status': status})
     if status in {'finalized', 'rejected_content'} and not record.get('local_finalization'):
-        path.with_suffix('.http').unlink(missing_ok=True)
+        if not record.get('body_sha256'):
+            path.with_suffix('.http').unlink(missing_ok=True)
         path.with_suffix('.partial').unlink(missing_ok=True)
+    return True
 
 
 def settle_candidate_response(job: Path, candidate: dict[str, Any]) -> None:
@@ -592,16 +737,22 @@ def settle_candidate_response(job: Path, candidate: dict[str, Any]) -> None:
         raise CandidateCommitError('Committed candidate bytes changed before receipt settlement')
     directory = response_directory(task)
     with process_file_lock(directory.parent / '.receipt.lock'):
-        matching = [(p, r) for p, r in _pending_responses(directory, str(audit.get('logical_task_id') or ''),reconcile=False)
-                    if p.parent == directory and r['request_audit'].get('request_id') == audit.get('request_id')
-                    and r['request_audit'].get('provider') == audit.get('provider')
-                    and r['status'] in {'submitted', 'received', 'finalized'}]
+        matching = []
+        for path in directory.glob('*.json'):
+            row = read_json(path)
+            if row.get('schema') != RESPONSE_SCHEMA or row.get('binding') != directory.name:
+                raise CandidateCommitError(f'Response receipt identity is invalid: {path}')
+            source = row['request_audit']
+            if (source.get('request_id') == audit.get('request_id') and source.get('provider') == audit.get('provider')
+                    and row['status'] in {'submitted', 'received', 'finalized'}):
+                matching.append((path,row))
         if len(matching) > 1:
             raise CandidateCommitError('Candidate matches more than one receipt')
         for path, row in matching:
             if row['request_audit'].get('model') != audit.get('model') or row['request_audit'].get('endpoint') != audit.get('endpoint'):
                 raise CandidateCommitError('Candidate receipt request identity differs')
-            if row['status'] != 'finalized' or (not row.get('local_finalization') and any(path.with_suffix(s).exists() for s in ('.http', '.partial'))):
+            if row['status'] != 'finalized' or (not row.get('local_finalization') and (
+                    path.with_suffix('.partial').exists() or not row.get('body_sha256') and path.with_suffix('.http').exists())):
                 finish_response(path, 'finalized')
 
 

@@ -11,8 +11,6 @@ from .copy_writer import (
     BULLET_MODEL_MAX_CHARS,
     DESCRIPTION_MAX_CHARS,
     ITEM_HIGHLIGHT_MAX_COUNT,
-    ITEM_HIGHLIGHT_MAX_WORDS,
-    ITEM_HIGHLIGHT_MIN_COUNT,
     ITEM_HIGHLIGHT_SEPARATOR,
     ITEM_HIGHLIGHT_TOTAL_LIMIT_CHARS,
     TITLE_MAX_CHARS,
@@ -28,6 +26,7 @@ from .job import load_job
 from .paths import FACTORY_ROOT
 from .plugin import ProductPlugin
 from .product_family import read_product_family, effective_product_facts, fact_resolutions, fact_statement_issues
+from .source_fetch.apify import SourceEvidenceError, verified_source_products
 from .status import input_revision_id, logical_task_id
 from .template_runtime import child_sku, load_template_env, normalize_template_mode
 
@@ -35,7 +34,7 @@ from .template_runtime import child_sku, load_template_env, normalize_template_m
 COPY_SCHEMA_VERSION = "copy-v1"
 COPY_ARTIFACT = "copy_v1.json"
 COPY_GROUP_POLICY_VERSION = "copy-group-v6-effective-facts"
-COPY_VALIDATION_POLICY_VERSION = "copy-validation-v16-child-bound-parent"
+COPY_VALIDATION_POLICY_VERSION = "copy-validation-v17-schema-outcome"
 PARENT_COPY_KEY = "__parent__"
 COPY_IGNORED_FACT_KEYS = {"fabric_type"}
 
@@ -61,9 +60,12 @@ def run_copy_polish(
     resolved_mode = normalize_template_mode(mode or env.get("AMAZON_FACTORY_TEMPLATE_MODE") or "draft")
     family_path = job_path / "source" / "product_family_v3.json"
     family = read_product_family(family_path)
-    children = _children(family, limit=limit, job_dir=job_path)
-    from .run_scope import execution_children, target_children
-    parent_ready = not family['family'].get('unconfirmed_variant_asins') and {c['asin'] for c in children} == set(target_children(family))
+    from .run_scope import execution_children, read_run_scope, unsettled_order_members
+    scope = read_run_scope(job_path)
+    selected_order = set(scope['selected_children'])
+    children = _children(family, job_path, plugin, selected_order, limit=limit, work_children=work_children)
+    parent_ready = not unsettled_order_members(family, scope) and {c['asin'] for c in children} == selected_order
+    parent_required = bool(family['family']['variation_dimensions'])
     selected=execution_children(job_path,work_children) if work_children else {str(row['asin']) for row in children}
     request_fingerprint = copy_request_fingerprint(
         env,
@@ -77,6 +79,7 @@ def run_copy_polish(
         fingerprint=request_fingerprint,
         children=children,
         job=job,
+        parent_required=parent_required,
     )
     if parent_ready and current is not None:
         return current
@@ -126,19 +129,24 @@ def run_copy_polish(
             previous_failures.get(_task_success(str(member.get("asin") or ""), group_fingerprint)["input_revision_id"])
             for member in members
         ]
-        if prior and all(prior) and not retry_authorized(job_path/'reports/copy_requests', ['copy:' + str(member['asin']) for member in members], include_known_unsent=True):
-            failures.extend(dict(row) for row in prior if row)
-            continue
+        owners = tuple('copy:' + str(member['asin']) for member in members)
+        blocked = all(prior) and not retry_authorized(job_path/'reports/copy_requests', list(owners), include_known_unsent=True)
+        recover_only = blocked and all(_copy_validation_failed(row) for row in prior)
         fragment = _load_fragment(job_path, group_fingerprint)
         if fragment is None and work_children and not selected.intersection(str(member['asin']) for member in members):
-            failures.extend({**_task_failure(str(member['asin']),group_fingerprint,'Copy group deferred to its work unit'),
-                             'task_status':'not_run'} for member in members)
+            failures.extend(prior if blocked else (
+                {**_task_failure(str(member['asin']),group_fingerprint,'Copy group deferred to its work unit'),
+                 'task_status':'not_run'} for member in members))
+            continue
+        if fragment is None and blocked and not recover_only:
+            failures.extend(prior)
             continue
         if fragment is None:
             try:
                 fragment = _rewrite_group(
                     trace_dir=job_path / 'reports' / 'copy_traces' / model_request_fingerprint,
-                    receipt_root=job_path / 'reports/copy_requests', request_owners=tuple('copy:' + str(member['asin']) for member in members), retry_received=retry_blocked,
+                    receipt_root=job_path / 'reports/copy_requests', request_owners=owners,
+                    retry_received=retry_blocked,recover_only=recover_only,
                     env=env,
                     plugin=plugin,
                     job=job,
@@ -151,6 +159,9 @@ def run_copy_polish(
                 )
                 _write_fragment(job_path, group_fingerprint, fragment)
             except (CopyWriterError, CopyPolishError) as exc:
+                if recover_only:
+                    failures.extend(prior)
+                    continue
                 for member in members:
                     asin = str(member.get("asin") or "")
                     failures.append(
@@ -158,7 +169,7 @@ def run_copy_polish(
                             asin,
                             group_fingerprint,
                             str(exc),
-                            retryable=bool(getattr(exc, "retryable", False)),
+                            retryable=bool(getattr(exc, "retryable", False)), exception=exc,
                         )
                     )
                 continue
@@ -177,7 +188,7 @@ def run_copy_polish(
             tasks.append(_task_success(asin, group_fingerprint))
 
     parent_fingerprint = ""
-    if len(child_map) == len(children) and parent_ready:
+    if len(child_map) == len(children) and parent_ready and parent_required:
         parent_source = _parent_source(rows, plugin=plugin)
         parent_facts = _family_common_specific(children)
         parent_facts['_child_facts'] = [_copy_facts(child) for child in children]
@@ -195,16 +206,14 @@ def run_copy_polish(
         prior_parent_failure = previous_failures.get(parent_revision)
         if prior_parent_failure and retry_authorized(job_path/'reports/copy_requests', ['copy:__parent__'], include_known_unsent=True):
             prior_parent_failure = None
-        parent_fragment = None if prior_parent_failure else _load_fragment(job_path, parent_fingerprint, row_type="Parent")
-        if prior_parent_failure:
-            failures.append(dict(prior_parent_failure))
-        if parent_fragment is None:
+        parent_fragment = _load_fragment(job_path, parent_fingerprint, row_type="Parent")
+        recover_only = bool(prior_parent_failure and _copy_validation_failed(prior_parent_failure))
+        if parent_fragment is None and (not prior_parent_failure or recover_only):
             try:
-                if prior_parent_failure:
-                    raise CopyPolishError("terminal copy failure already recorded for this input revision")
                 parent_fragment = _rewrite_group(
                     trace_dir=job_path / 'reports' / 'copy_traces' / parent_model_fingerprint,
-                    receipt_root=job_path / 'reports/copy_requests', request_owners=('copy:__parent__',), retry_received=retry_blocked,
+                    receipt_root=job_path / 'reports/copy_requests', request_owners=('copy:__parent__',),
+                    retry_received=retry_blocked,recover_only=recover_only,
                     env=env, plugin=plugin, job=job, source=parent_source,
                     facts=parent_facts, fingerprint=parent_fingerprint,
                     row_type="Parent",
@@ -214,15 +223,17 @@ def run_copy_polish(
                 _write_fragment(job_path, parent_fingerprint, parent_fragment)
             except (CopyWriterError, CopyPolishError) as exc:
                 parent_fragment = None
-                if not prior_parent_failure:
+                if not recover_only:
                     failures.append(
                         _task_failure(
                             PARENT_COPY_KEY,
                             parent_fingerprint,
                             str(exc),
-                            retryable=bool(getattr(exc, "retryable", False)),
+                            retryable=bool(getattr(exc, "retryable", False)), exception=exc,
                         )
                     )
+        if parent_fragment is None and prior_parent_failure:
+            failures.append(prior_parent_failure)
         parent_reused_from = ""
     else:
         parent_fragment = None
@@ -263,7 +274,7 @@ def run_copy_polish(
         "failures": failures,
     }
     path = job_path / "reports" / COPY_ARTIFACT
-    write_json(path, payload)
+    write_json(path, payload, activation=True)
     return {
         "output_path": str(path),
         "row_count": len(rows),
@@ -290,24 +301,17 @@ def copy_request_fingerprint(
         "validation_policy": COPY_VALIDATION_POLICY_VERSION,
         "category": plugin.category_id,
         "brand": str(job.get("brand") or ""),
-        "groups": [
-            {
-                "key": key,
-                "request": _group_request_fingerprint(
-                    env=env,
-                    plugin=plugin,
-                    job=job,
-                    group_key=key,
-                    source=_group_source(members),
-                    facts=_family_common_specific(members),
-                    row_type="Child",
-                ),
-            }
-            for key, members in _copy_groups([row for row in children if isinstance(row, dict)]).items()
-        ],
+        "groups": [{"key": key, "request": request}
+                   for key, request in copy_group_requests(env,children=children,plugin=plugin,job=job).items()],
         "parent": "validated-child-copy-with-original-fact-constraints",
     }
     return _fingerprint(payload)
+
+
+def copy_group_requests(env, *, children, plugin, job):
+    return {key: _group_request_fingerprint(env=env,plugin=plugin,job=job,group_key=key,
+                source=_group_source(members),facts=_family_common_specific(members),row_type='Child')
+            for key,members in _copy_groups([row for row in children if isinstance(row,dict)]).items()}
 
 
 def copy_artifact_current(
@@ -320,14 +324,19 @@ def copy_artifact_current(
 ) -> bool:
     job_path = Path(job_dir)
     family_path = job_path / "source" / "product_family_v3.json"
-    if not family_path.is_file():
+    if not family_path.is_file() or not (job_path / "reports" / COPY_ARTIFACT).is_file():
         return False
     job = load_job(job_path)
     env = load_template_env(FACTORY_ROOT/'config.env',FACTORY_ROOT/'config.local.env',job.get('config_path',''),config_path)
     family = read_product_family(family_path)
-    children = _children(family, limit=limit, job_dir=job_path)
-    from .run_scope import target_children
-    if family['family'].get('unconfirmed_variant_asins') or {c['asin'] for c in children} != set(target_children(family)):
+    from .run_scope import read_run_scope, unsettled_order_members
+    scope = read_run_scope(job_path)
+    selected_order = set(scope['selected_children'])
+    try:
+        children = _children(family, job_path, plugin, selected_order, limit=limit)
+    except (SourceEvidenceError, CopyPolishError):
+        return False
+    if unsettled_order_members(family, scope) or {c['asin'] for c in children} != selected_order:
         return False
     fingerprint = copy_request_fingerprint(
         env,
@@ -341,6 +350,7 @@ def copy_artifact_current(
         fingerprint=fingerprint,
         children=children,
         job=job,
+        parent_required=bool(family['family']['variation_dimensions']),
     ) is not None
 
 
@@ -351,46 +361,56 @@ def read_copy_artifact(job_dir: str | Path, *, require_complete: bool = True) ->
     data = read_json(path)
     if not isinstance(data, dict) or data.get("schema_version") != COPY_SCHEMA_VERSION:
         raise CopyPolishError("Unsupported CopyV1 artifact")
-    if require_complete and (data.get("failures") or PARENT_COPY_KEY not in (data.get('rows') or {})):
+    if require_complete and data.get('failures'):
+        raise CopyPolishError('CopyV1 has unresolved child or family copy')
+    parent_required = bool(read_product_family(job_dir)['family']['variation_dimensions']) if require_complete else False
+    if require_complete and (data.get("failures") or parent_required and PARENT_COPY_KEY not in (data.get('rows') or {})):
         raise CopyPolishError("CopyV1 has unresolved child or family copy")
-    _validate_artifact_provenance(data)
-    return data
+    return _validate_artifact_provenance(data, require_complete=require_complete)
 
 
-def _validate_artifact_provenance(data: dict[str, Any]) -> None:
-    rows = data.get("rows") if isinstance(data.get("rows"), dict) else {}
-    if PARENT_COPY_KEY in rows and data.get('parent_child_copy_fingerprint') != _fingerprint(_child_copy_payload(rows)):
-        raise CopyPolishError('Parent copy does not bind the current child copy')
-    group_requests = {
-        str(group.get("group_key") or ""): str(group.get("model_request_fingerprint") or "")
-        for group in data.get("groups") or [] if isinstance(group, dict)
-    }
-    for key, row in rows.items():
-        _validate_copy_row(row, row_type="parent" if key == PARENT_COPY_KEY else "child")
-        expected = (
-            str(data.get("parent_model_request_fingerprint") or "")
-            if key == PARENT_COPY_KEY
-            else group_requests.get(str(row.get("copy_group_key") or ""), "")
-        )
-        if not expected or row.get("request_fingerprint") != expected:
-            raise CopyPolishError(f"CopyV1 request provenance mismatch: {key}")
+def _validate_artifact_provenance(data: dict[str, Any], *, require_complete=True) -> dict:
+    rows = data.get("rows")
+    if not isinstance(rows, dict):
+        raise CopyPolishError('CopyV1 rows must be keyed by SKU')
+    groups = {g.get("group_key"): g for g in data.get("groups") or [] if isinstance(g, dict) and isinstance(g.get("group_key"), str)}
+    valid, issues = {}, {}
+    for key, row in sorted(rows.items(), key=lambda item: item[0] == PARENT_COPY_KEY):
+        try:
+            if not isinstance(row, dict):
+                raise CopyPolishError('Copy row must be an object')
+            parent = key == PARENT_COPY_KEY
+            _validate_copy_row(row, row_type="parent" if parent else "child")
+            if parent:
+                if issues or data.get('parent_child_copy_fingerprint') != _fingerprint(_child_copy_payload(valid)):
+                    raise CopyPolishError('Parent copy does not bind the current child copy')
+                expected = data.get("parent_model_request_fingerprint")
+            else:
+                expected = groups.get(row.get("copy_group_key"), {}).get("model_request_fingerprint")
+            if not expected or row.get("request_fingerprint") != expected:
+                raise CopyPolishError('CopyV1 request provenance mismatch')
+            valid[key] = row
+        except (CopyPolishError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            if require_complete:
+                raise CopyPolishError(f'{key}: {exc}') from exc
+            issues[key] = str(exc)
+    return {**data, 'rows': valid, 'row_issues': issues}
 
 
-def _children(family: dict[str, Any], *, limit: int, job_dir: str | Path | None = None) -> list[dict[str, Any]]:
+def _children(family, job_dir, plugin, selected_order, *, limit, work_children=()) -> list[dict[str, Any]]:
     rows = family.get("family", {}).get("children") if isinstance(family.get("family"), dict) else None
     if not isinstance(rows, list) or not rows:
         raise CopyPolishError("ProductFamilyV3 requires at least one child")
-    children = [row for row in rows if isinstance(row, dict) and str(row.get("asin") or "")]
+    children = [row for row in rows if isinstance(row, dict) and row.get('asin') in selected_order]
+    if not children:
+        raise CopyPolishError("RunScopeV5 selected no ProductFamilyV3 children for CopyV1")
     if limit > 0:
-        return children[:limit]
-    if job_dir is not None:
-        from .run_scope import read_run_scope
-
-        selected = set(str(asin) for asin in read_run_scope(job_dir)["selected_children"])
-        scoped = [row for row in children if str(row.get("asin") or "") in selected]
-        if not scoped:
-            raise CopyPolishError("RunScopeV5 selected no ProductFamilyV3 children for CopyV1")
-        return scoped
+        children = children[:limit]
+    if family.get('source', {}).get('type') == 'apify':
+        asins = {row['asin'] for row in children}
+        required = asins.intersection(work_children) if work_children else asins
+        current = verified_source_products(job_dir, family, required, plugin=plugin, optional_children=asins - required)
+        children = [row for row in children if row['asin'] in current]
     return children
 
 
@@ -526,6 +546,7 @@ def _rewrite_group(
     deadline_monotonic: float | None = None,
     trace_dir: Path | None = None,
     receipt_root: Path | None = None, request_owners: tuple[str, ...] = (), retry_received: bool = False,
+    recover_only: bool = False,
 ) -> dict[str, Any]:
     source_copy = _source_copy(source)
     result = rewrite_listing_copy(
@@ -539,6 +560,7 @@ def _rewrite_group(
         product_specific=facts,
         deadline_monotonic=deadline_monotonic,
         trace_dir=trace_dir, receipt_root=receipt_root, request_owners=request_owners, retry_received=retry_received,
+        recover_only=recover_only,
     )
     config = load_copy_writer_config(env)
     if str(result.get("_request_fingerprint") or "") != expected_request_fingerprint:
@@ -553,6 +575,8 @@ def _rewrite_group(
         "model": str(result.get("_model") or config.model or ""),
         "request_fingerprint": str(result.get("_request_fingerprint") or fingerprint),
     }
+    if result.get('_recovered_request'):
+        row['evidence']['recovered_service_receipt']=result['_recovered_request']
     from .copy_measurements import bind_copy_quantity_claims
     texts={**{key:row[key] for key in ('title','description')},
            **{f'{key}.{i}':text for key in ('bullets','item_highlights') for i,text in enumerate(row[key])}}
@@ -574,17 +598,14 @@ def _validate_copy_row(row: dict[str, Any], *, row_type: str = "child") -> None:
         raise CopyPolishError("Copy title must not contain vertical bars")
     if re.search(r"(?:&|\band|\bwith|\bfor|\bof|\||[,;:])\s*$", title, flags=re.I):
         raise CopyPolishError("Copy title ends with an incomplete phrase")
-    optional_parent_highlights = str(row_type or "").strip().casefold() == "parent" and not item_highlights
-    if not optional_parent_highlights and not ITEM_HIGHLIGHT_MIN_COUNT <= len(item_highlights) <= ITEM_HIGHLIGHT_MAX_COUNT:
-        raise CopyPolishError(f"Copy item_highlights must contain {ITEM_HIGHLIGHT_MIN_COUNT}-{ITEM_HIGHLIGHT_MAX_COUNT} phrases")
-    if not optional_parent_highlights and any(not isinstance(value, str) or not 2 <= len(value.split()) <= ITEM_HIGHLIGHT_MAX_WORDS for value in item_highlights):
-        raise CopyPolishError(f"Copy item_highlights must contain 2-{ITEM_HIGHLIGHT_MAX_WORDS} words per phrase")
-    if not optional_parent_highlights and len(ITEM_HIGHLIGHT_SEPARATOR.join(item_highlights)) >= ITEM_HIGHLIGHT_TOTAL_LIMIT_CHARS:
+    if len(item_highlights) > ITEM_HIGHLIGHT_MAX_COUNT or any(not isinstance(value, str) or not value.strip() for value in item_highlights):
+        raise CopyPolishError(f"Copy item_highlights must contain at most {ITEM_HIGHLIGHT_MAX_COUNT} nonempty strings")
+    if len(ITEM_HIGHLIGHT_SEPARATOR.join(item_highlights)) >= ITEM_HIGHLIGHT_TOTAL_LIMIT_CHARS:
         raise CopyPolishError(f"Copy item_highlights joined text must be under {ITEM_HIGHLIGHT_TOTAL_LIMIT_CHARS} characters")
-    if not optional_parent_highlights and len({_normalize_text(value).casefold() for value in item_highlights}) != len(item_highlights):
+    if len({_normalize_text(value).casefold() for value in item_highlights}) != len(item_highlights):
         raise CopyPolishError("Copy item_highlights must be distinct")
-    count_valid = len(bullets) <= 5 if str(row_type).casefold() == 'parent' else len(bullets) == 5
-    if not count_valid or any(not value or len(value) > BULLET_AUDIT_MAX_CHARS for value in bullets):
+    min_bullets = 0 if str(row_type).casefold() == 'parent' else 1
+    if not min_bullets <= len(bullets) <= 5 or any(not value or len(value) > BULLET_AUDIT_MAX_CHARS for value in bullets):
         raise CopyPolishError(f"Copy bullet count/length is invalid for {row_type}")
     if len({_normalize_text(value).casefold() for value in bullets}) != len(bullets):
         raise CopyPolishError("Copy bullets must be distinct")
@@ -673,6 +694,7 @@ def _current_artifact(
     fingerprint: str,
     children: list[dict[str, Any]],
     job: dict[str, Any],
+    parent_required: bool,
 ) -> dict[str, Any] | None:
     path = job_path / "reports" / COPY_ARTIFACT
     if not path.is_file():
@@ -686,7 +708,9 @@ def _current_artifact(
         ):
             return None
         rows = data.get("rows") if isinstance(data.get("rows"), dict) else {}
-        expected = {child_sku(job, child, index) for index, child in enumerate(children, start=1)} | {PARENT_COPY_KEY}
+        expected = {child_sku(job, child, index) for index, child in enumerate(children, start=1)}
+        if parent_required:
+            expected.add(PARENT_COPY_KEY)
         if set(rows) != expected:
             return None
         _validate_artifact_provenance(data)
@@ -710,6 +734,10 @@ def _current_artifact(
         "failures": [],
         "reused": True,
     }
+
+
+def _copy_validation_failed(row):
+    return row.get('task',{}).get('reason_code')=='copy_validation_exhausted'
 
 
 def _previous_blocked_failures(job_path: Path) -> dict[str, dict[str, Any]]:
@@ -755,7 +783,7 @@ def _write_fragment(job_path: Path, fingerprint: str, row: dict[str, Any]) -> No
         "schema_version": COPY_SCHEMA_VERSION,
         "fingerprint": fingerprint,
         "copy": row,
-    })
+    }, activation=True)
 
 
 def _task_success(key: str, fingerprint: str) -> dict[str, str]:
@@ -768,9 +796,13 @@ def _task_success(key: str, fingerprint: str) -> dict[str, str]:
 
 
 def _task_failure(
-    key: str, fingerprint: str, error: str, *, retryable: bool = False
+    key: str, fingerprint: str, error: str, *, retryable: bool = False, exception=None
 ) -> dict[str, Any]:
     task = _task_success(key, fingerprint)
+    if exception is not None:
+        from .status import exception_recovery
+        _,recovery=exception_recovery(exception,'copy');task.update(recovery)
+        if recovery.get('request_outcome')=='unknown':retryable=False
     task["status"] = "retryable" if retryable else "blocked"
     return {
         "task": task,

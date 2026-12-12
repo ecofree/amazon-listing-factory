@@ -9,6 +9,10 @@ from .schema import validate_data
 
 
 MEASUREMENT_FACTS = {'height', 'item_weight', 'weight_capacity', 'load_capacity', 'item_depth'}
+_DIMENSION_AXES = {'length': 'length', 'width': 'width', 'height': 'height', 'depth': 'item_depth'}
+_BED_PART_DIMENSIONS = {'inner_width', 'inner_length', 'mattress_width', 'mattress_length', 'clearance'}
+_BED_SIZE = r'California[ -]+King|Cal[ -]+King|Twin(?:[ -]*(?:XL|Extra[ -]+Long))?|Full(?:[ -]+XL)?|Queen|King'
+_ATTRIBUTE_GROUPS = {'attributes', 'productDetails', 'product_details', 'manufacturerAttributes', 'productOverview'}
 
 
 def physical_fact_field(path: str) -> bool:
@@ -58,17 +62,21 @@ def fact_resolutions(child: dict[str, Any]) -> dict[str, dict[str, Any]]:
         rows['sold_unit_count'] = {'status': 'confirmed', 'value': count}
     if child.get('package_quantity_source') == 'apify_missing_package_quantity':
         rows['package_quantity'] = {'status':'unconfirmed','value':None}
-    for key, row in rows.items():
-        candidates = list(row.get('candidates') or [])
-        for container in [child.get('specs') or {}, *(child.get('product_specific') or {}).values()]:
-            if isinstance(container, dict):
-                for name, value in container.items():
-                    if fact_key(name) == key and value not in (None, '', [], {}):
-                        if key in MEASUREMENT_FACTS and container.get(name + '_unit'):
-                            value = f"{value} {container[name + '_unit']}"
-                        candidates.append(value)
+    if not rows:
+        return rows
+    candidates_by_fact = {key: list(row.get('candidates') or []) for key, row in rows.items()}
+    for container in (child.get('specs') or {}, *(child.get('product_specific') or {}).values()):
+        if not isinstance(container, dict):
+            continue
+        for name, value in container.items():
+            key = fact_key(name)
+            if key in rows and value not in (None, '', [], {}):
+                if key in MEASUREMENT_FACTS and container.get(name + '_unit'):
+                    value = f"{value} {container[name + '_unit']}"
+                candidates_by_fact[key].append(value)
+    for key, candidates in candidates_by_fact.items():
         if candidates:
-            row['candidates'] = list({str(value): value for value in candidates}.values())
+            rows[key]['candidates'] = list({str(value): value for value in candidates}.values())
     return rows
 
 
@@ -83,11 +91,12 @@ def effective_product_facts(child: dict[str, Any], category_id: str = '') -> dic
     normalized = child.get('normalized_facts') or {}
     for source in (normalized.get('variation') or {}, normalized, child.get('variation_values') or {}):
         source = {fact_key(key): value for key, value in source.items()}
-        for key in ('color', 'size', 'style', 'dimensions', 'product_dimensions', 'physical_dimensions',
-                    'length', 'width', 'height', 'item_depth', 'length_unit', 'width_unit', 'height_unit',
-                    'item_depth_unit', 'item_weight', 'item_weight_unit', 'weight'):
+        for key in ('color', 'style'):
             if facts.get(key) in (None, '', [], {}) and source.get(key) not in (None, '', [], {}):
                 facts[key] = source[key]
+    for key in ('physical_dimensions', 'item_weight', 'item_weight_unit', 'weight'):
+        if key not in facts and normalized.get(key) not in (None, '', [], {}):
+            facts[key] = normalized[key]
     for key in ('sold_unit_count', 'package_quantity'):
         value = normalized.get(key, child.get(key))
         if value not in (None, '', [], {}):
@@ -97,7 +106,9 @@ def effective_product_facts(child: dict[str, Any], category_id: str = '') -> dic
         if row['status'] != 'confirmed':
             facts.pop(key + '_unit', None)
             if key == 'dimensions':
-                for derived in ('physical_dimensions', 'product_dimensions', 'length', 'width', 'height', 'item_depth'):
+                for derived in ('physical_dimensions', 'product_dimensions', *_DIMENSION_AXES.values()):
+                    if derived in (normalized.get('resolved_facts') or {}):
+                        continue
                     facts.pop(derived, None)
                     facts.pop(derived + '_unit', None)
         if key == 'sold_unit_count':
@@ -111,6 +122,151 @@ def effective_product_facts(child: dict[str, Any], category_id: str = '') -> dic
                 if quantity:
                     facts[key], facts[key + '_unit'] = quantity
     return facts
+
+
+def _bed_size_names(text: str, *, origin: str) -> list[str]:
+    if origin == 'title':
+        pattern = rf'\b({_BED_SIZE})\b'
+    elif origin == 'source_image':
+        pattern = rf'^\s*(?:(?:applicable\s+)?(?:mattress\s+)?size\s*[:=]\s*)?({_BED_SIZE})(?:\s+(?:size|size\s+bed\s+frame))?\s*$'
+    else:
+        pattern = rf'^\s*({_BED_SIZE})\s*$'
+    sizes = []
+    for match in re.finditer(pattern, text, re.I):
+        if origin == 'title':
+            before, after = text[:match.start()], text[match.end():]
+            # Anchor the size to this product noun within its own title phrase.
+            # Unfamiliar mechanism/material words are valid modifiers.
+            following_sizes = rf'(?:\s*(?:/|&|\bor\b)\s*(?:{_BED_SIZE})\b)*'
+            direct = re.match('^' + following_sizes + r'[\s-]+(?P<description>[^,;:|/()]*?)\b(?:beds?|bedframes?)\b', after, re.I)
+            if direct and re.search(r'\b(?:mattress(?:es)?|sheets?|bedding|pillows?|fits?|for|compatible|with|and|or)\b',direct['description'],re.I):
+                direct = None
+            named = re.search(r'\b(?:beds?|frames?)\b', before, re.I) and (
+                re.search(r'(?:\bframes?|\bbeds?|[,(/|])\s*$', before, re.I)
+                and re.match(r'^\s*(?:[)-]|[,/|]|$)', after))
+            if re.search(r'\b(?:fits?|for|compatible with)\s*$', before, re.I) or not (
+                    direct or named or not before.strip() and not after.strip()):
+                continue
+        name = re.sub(r'[-\s]+', ' ', match[1]).strip().casefold()
+        sizes.append({'twinxl': 'Twin XL', 'twin xl': 'Twin XL', 'twin extra long': 'Twin XL',
+                      'full xl': 'Full XL', 'cal king': 'California King'}.get(name, name.title()))
+    return sizes
+
+
+def _size_decisions(child, category_id, images):
+    """Resolve each named physical field from same-child evidence in source order."""
+    from .copy_measurements import _records
+    from .text_evidence import dimension_axes, normalize_text
+
+    current = fact_resolutions(child)
+    bed = category_id.casefold() == 'bed_frame'
+    title = str(child.get('title') or '')
+    tiers = [{}, {}, {}]
+
+    def add(tier, key, value, field, **proof):
+        if value:
+            tiers[tier].setdefault(key, []).append({
+                'key': key, 'owner': 'product', 'field': field, 'value': str(value), **proof})
+
+    if bed:
+        for name in _bed_size_names(title, origin='title'):
+            add(0, 'size', name, 'title', source='title', quote=title)
+        own_images = []
+        for image in images:
+            image_lines=image['ocr_evidence']['lines']
+            names={name for line in image_lines for name in _bed_size_names(normalize_text(line),origin='source_image')}
+            if len(names)>1:
+                continue  # Shared chart headings describe different products. Panel evidence stays available to the slot.
+            own_images.append(image)
+            for name in names:
+                add(1,'size',name,next(line for line in image_lines if name in _bed_size_names(normalize_text(line),origin='source_image')),
+                    source='source_image',source_index=image['source_index'],source_sha256=image['source_sha256'])
+        labels = r'(?:(?:overall|product|item|assembled|bed(?:\s+frame)?|frame)\s+)?'
+        for tier, line, proof in [(0, clause, {'source': 'title'}) for clause in re.split(r'[,;]|(?<!\d)\.(?!\d)', title)] + [
+            (1, line, {'source': 'source_image', 'source_index': image['source_index'], 'source_sha256': image['source_sha256']})
+            for image in own_images for line in image.get('ocr_evidence', {}).get('lines', [])]:
+            # An unlabelled list of numbers or a scoped clearance/mattress/part label cannot prove an outer axis.
+            normalized = normalize_text(line)
+            try:
+                measures = _records(normalized)
+            except ValueError:
+                continue
+            for record in measures:
+                axis = record['axis']
+                if record['relations']:continue
+                if re.search(r'\b(?:under[ -]+(?:the[ -]+)?bed|floor|ground)\b.*\b(?:clearance|height)\b|\bclearance\b', normalized, re.I):
+                    if axis in ('height','') and len(measures)==1:
+                        add(tier, 'clearance', record['text'], line, **proof)
+                elif axis in ('width','length') and re.search(r'\b(?:inner|inside|interior)\s+'+axis+r'\b',normalized,re.I):
+                    add(tier, 'inner_'+axis, record['text'], line, **proof)
+                elif axis in ('width','length') and record['owner']=='mattress':
+                    add(tier, 'mattress_'+axis, record['text'], line, **proof)
+                elif (axis in _DIMENSION_AXES and record['owner'] == 'product'
+                      and (tier == 0 or re.match(r'^' + labels + r'(?:dimensions?\b|length\b|width\b|height\b|depth\b|\d)', normalized, re.I))
+                      and not re.search(r'\b(headboard|footboard|under[ -]bed|clearance|mattress|slats?|inner|inside|interior)\b', normalized, re.I)):
+                    add(tier, _DIMENSION_AXES[axis], record['text'], line, **proof)
+
+    size_evidence = current.get('size', {}).get('evidence') or []
+    for row in size_evidence:
+        source = row.get('source')
+        value = row.get('value')
+        if source in _ATTRIBUTE_GROUPS:
+            names = _bed_size_names(str(value), origin='attribute') if bed else []
+            add(2, 'size', names[0] if names else value, row['field'], source=source)
+        elif source in {'title', 'title_nominal_size'}:
+            add(0, 'size', value, row['field'], source=source)
+    if not size_evidence:
+        for container in [child.get('specs') or {}, (child.get('product_specific') or {}).get(category_id, {})]:
+            for key, value in container.items():
+                if fact_key(key) == 'size' and value not in (None, '', [], {}):
+                    add(2, 'size', value, key, source='attributes')
+
+    def choose(key):
+        rows = [row for tier in tiers for row in tier.get(key, ())]
+        best = next((tier[key] for tier in tiers if key in tier), [])
+        values = list(dict.fromkeys(row['value'] for row in best))
+        consistent = bool(values) and all(identity_values_equal(values[0], value) for value in values)
+        status = 'confirmed' if consistent else 'conflicted' if values else 'unconfirmed'
+        return {'status': status, 'value': values[0] if consistent else '', 'owner': 'product',
+                'source_priority': best[0]['source'] if best else '', 'evidence': rows,
+                'candidates': list(dict.fromkeys(row['value'] for row in rows))}
+
+    decisions = {'size': choose('size')} if bed or size_evidence or any(tier.get('size') for tier in tiers) else {}
+    if not bed or not any(set(tier) - {'size'} for tier in tiers[:2]):
+        return decisions
+    facts = effective_product_facts(child, category_id)
+    for field in sorted(_BED_PART_DIMENSIONS & (set(tiers[0]) | set(tiers[1]))):
+        if facts.get(field):
+            add(2, field, facts[field], field, source='attributes')
+        decisions[field] = choose(field)
+    if not set(_DIMENSION_AXES.values()).intersection(set(tiers[0])|set(tiers[1])):
+        return decisions
+    # A priority change to one outer axis updates the assembled tuple from the
+    # same decisions. Lower-priority values still need an explicitly named axis.
+    for row in current.get('dimensions', {}).get('evidence', []):
+        if row.get('source') not in _ATTRIBUTE_GROUPS or row.get('scope_conflict'):
+            continue
+        try:
+            measured = dimension_axes(row['value'], source_field=row['field'])
+        except ValueError:
+            continue
+        for axis, value in measured.items():
+            add(2, axis, value, row['field'], source=row['source'])
+    for axis in _DIMENSION_AXES.values():
+        if not tiers[2].get(axis) and facts.get(axis) and not current.get(axis, {}).get('status') in {'conflicted', 'unconfirmed'}:
+            value = facts[axis]
+            if facts.get(axis + '_unit'):
+                value = f"{value} {facts[axis + '_unit']}"
+            add(2, axis, value, axis, source='attributes')
+        if any(axis in tier for tier in tiers):
+            decisions[axis] = choose(axis)
+    axes = [axis for axis in ('length', 'width', 'height', 'item_depth') if axis in decisions]
+    tuple_axes = ('length', 'width', 'height') if 'length' in axes else ('item_depth', 'width', 'height')
+    values = [('D' if axis == 'item_depth' else axis[0].upper(), decisions.get(axis, {}).get('value')) for axis in tuple_axes]
+    full = ' x '.join(f'{value} {symbol}' for symbol, value in values) if all(v for _, v in values) else ''
+    decisions['dimensions'] = {'status': 'confirmed' if full else 'unconfirmed', 'value': full,
+                              'owner': 'product', 'evidence': [row for axis in tuple_axes for row in decisions.get(axis, {}).get('evidence', [])]}
+    return decisions
 
 
 def supports_fact(facts: dict[str, Any], pattern: str, *, claim_context: str = "") -> bool:
@@ -202,6 +358,11 @@ def fact_statement_issues(text: str, resolutions: dict[str, dict[str, Any]], *, 
             from .copy_measurements import _records
             axis = 'depth' if key == 'item_depth' else key
             values = [r['text'] for r in _records(text) if r['owner'] == 'product' and r['axis'] == axis]
+        elif key == 'size' and 'source_priority' in row and any(
+            _bed_size_names(str(candidate), origin='attribute') for candidate in row.get('candidates', [])
+        ):
+            values = [size for token in re.findall(rf'\b(?:{_BED_SIZE})\b', text, re.I)
+                      for size in _bed_size_names(token, origin='attribute')]
         else:
             for value in row.get('candidates') or []:
                 if not isinstance(value, str) or len(value) < 3:
@@ -240,13 +401,16 @@ def _material_claim_owner(before: str, after: str) -> str:
     return 'product'
 
 
-def family_variation_issues(family: dict[str, Any], *, allowed_themes: list[str] | None = None) -> list[str]:
+def family_variation_issues(family: dict[str, Any], *, allowed_themes: list[str] | None = None,
+                            listing_axes: bool = False) -> list[str]:
     """Validate the evidenced relation once, for production admission and templates."""
     dimensions = family.get('variation_dimensions') or []
     theme = str(family.get('variation_theme') or '')
     issues = []
     if family.get('unconfirmed_variant_asins'):
-        issues.append('Source lists disagree on variant membership: ' + ', '.join(family['unconfirmed_variant_asins']))
+        issues.append('Unsettled family membership: ' + ', '.join(family['unconfirmed_variant_asins']))
+    if not dimensions and not theme and len(family.get('children') or []) == 1:
+        return issues
     if not dimensions or not theme:
         return [*issues, 'Source variation dimensions/theme are missing for parent/child output']
     from products.generic_extractors import theme_from_dimensions
@@ -255,8 +419,9 @@ def family_variation_issues(family: dict[str, Any], *, allowed_themes: list[str]
     if allowed_themes is not None and not theme_from_dimensions(dimensions, allowed_themes):
         issues.append(f'Source variation theme {theme} has no approved category template mapping')
     previous = []
+    axes = family_variation_axes(family, listing_axes=listing_axes)
     for child in family.get('children') or []:
-        values = {fact_key(k): str(v).strip() for k,v in (child.get('variation_values') or {}).items()}
+        values = axes[child['asin']]
         current = [values.get(fact_key(d), '') for d in dimensions]
         if 'number_of_items' in dimensions:
             count = fact_resolutions(child).get('sold_unit_count') or {}
@@ -272,16 +437,67 @@ def family_variation_issues(family: dict[str, Any], *, allowed_themes: list[str]
     return issues
 
 
+def family_variation_axes(family, *, listing_axes=False):
+    children = {child['asin']: child for child in family.get('children', [])}
+    axes = {asin: variation_axis_values(child, listing_axes=listing_axes) for asin, child in children.items()}
+    dimensions = [fact_key(axis) for axis in family.get('variation_dimensions', [])]
+    if not listing_axes or 'set_name' not in dimensions:
+        return axes
+
+    # A corrected physical size can merge the source selector's tuples. Use the
+    # existing free-text set axis only when direct attributes prove distinct models.
+    pending = {asin: [values.get(axis, '') for axis in dimensions] for asin, values in axes.items()}
+    while pending:
+        asin, values = pending.popitem()
+        if not all(values):
+            continue
+        matches = [other for other, labels in pending.items()
+                   if all(identity_values_equal(a, b) for a, b in zip(values, labels))]
+        if not matches:
+            continue
+        for other in matches:
+            pending.pop(other)
+        members = [asin, *matches]
+        models = []
+        for member in members:
+            row = fact_resolutions(children[member]).get('model_number', {})
+            number = str(row.get('value') or '').strip()
+            if row.get('status') != 'confirmed' or not any(
+                e.get('source') in _ATTRIBUTE_GROUPS and identity_values_equal(e.get('value', ''), number)
+                for e in row.get('evidence', ())
+            ):
+                break
+            if not number or any(identity_values_equal(number, prior) for prior in models):
+                break
+            models.append(number)
+        if len(models) == len(members):
+            for member, model in zip(members, models, strict=True):
+                axes[member]['set_name'] += ' (' + model + ')'
+    return axes
+
+
+def variation_axis_values(child, *, listing_axes=False):
+    values = {fact_key(k): str(v).strip() for k, v in (child.get('variation_values') or {}).items()}
+    if listing_axes:
+        facts = effective_product_facts(child)
+        for axis in ('color', 'size', 'style'):
+            values.pop(axis, None)
+            if facts.get(axis):
+                values[axis] = str(facts[axis])
+    return values
+
+
 class ProductFamilyError(RuntimeError):
     pass
 
 
-def read_product_family(job_dir: str | Path, *, allow_metadata_stale: bool = False) -> dict[str, Any]:
+def read_product_family(job_dir: str | Path, *, allow_metadata_stale: bool = False,
+                        source_snapshot: bool = False, fact_children: set[str] | None = None) -> dict[str, Any]:
     job_path = Path(job_dir)
     path = job_path if job_path.name == "product_family_v3.json" else job_path / "source" / "product_family_v3.json"
     data = read_json(path)
     try:
-        validate_data(data, "product_family.schema.json", label="ProductFamilyV3")
+        validate_data(data, "product_family.schema.json", label="ProductFamilyV3", parsed_json=True)
     except Exception as exc:
         raise ProductFamilyError(f"Unsupported ProductFamilyV3; preserve this job and explicitly revalidate its sources under the current fact contract; do not relabel old evidence: {exc}") from exc
     policy = str((data.get("source") or {}).get("policy_version") or "")
@@ -328,4 +544,31 @@ def read_product_family(job_dir: str | Path, *, allow_metadata_stale: bool = Fal
         raise ProductFamilyError(
             "ProductFamilyV3 successful and failed child inventory does not match expected_child_count"
         )
+    if not source_snapshot:
+        images = {}
+        if data['category_id'].casefold() == 'bed_frame':
+            from .final_source_intents import FINAL_SOURCE_INTENT_ARTIFACT, read_final_source_intents
+            if (root / 'reports' / FINAL_SOURCE_INTENT_ARTIFACT).is_file():
+                for row in read_final_source_intents(root, children=fact_children, dimension_evidence_only=True):
+                    images.setdefault(row['child'], []).append(row)
+        for child in data['family']['children']:
+            asin = child['asin']
+            if fact_children is None or asin in fact_children:
+                normalized = child.setdefault('normalized_facts', {})
+                decisions = _size_decisions(child, data['category_id'], images.get(asin, ()))
+                if decisions:
+                    prior = normalized.setdefault('resolved_facts', {})
+                    for key, decision in decisions.items():
+                        old = prior.get(key, {})
+                        value = decision['value']
+                        current = old.get('status') == decision['status'] == 'confirmed'
+                        equivalent = current and identity_values_equal(old.get('value'),value) and all(
+                            identity_values_equal(candidate,value) for candidate in decision.get('candidates',[]))
+                        if equivalent:
+                            # Preserve byte-stable consumer inputs after independent
+                            # confirmation of the same value. Provenance is kept on
+                            # the product view, outside copy/role cache identity.
+                            child.setdefault('dimension_evidence',{})[key] = decision['evidence']
+                        else:
+                            prior[key] = decision
     return data

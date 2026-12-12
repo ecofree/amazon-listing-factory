@@ -1,124 +1,67 @@
-# Production Readiness 1.0 — Acceptance Plan
+# 当前生产验收方案（2026-11-16）
 
-**Baseline:** `a74dc61542360ca1ae8ccb30194380d2921cafc9`.  
-**This plan is not an acceptance result.** Live tests require separate operator authorization and a prepared production workspace.
+审计基线：504cc7c2368b149a45b50a4901a01ab4bc2d60ec，分支 codex/model-native-image-refactor。本轮保留工作区修改，不提交、不推送。本文件取代此前 Phase 0 的验收顺序；历史 CI 成功不证明本轮工作区通过。
 
-## 1. Acceptance gates
+执行记录：[本轮清单](../remediation_20261116/execution_checklist.json)。原始结果统一在 test_runs/acceptance/20261116-remediation/。真实环境、生产费用、图像质量、完整订单和长时间运行必须单列。
 
-| Gate | Scope | Pass condition | Evidence |
-|---|---|---|---|
-| A0 Baseline integrity | Git, config, tests, worktree | Exact branch/commit recorded; no historical jobs/ledger mutated | commit SHA, file inventory, hash report |
-| A1 Dependency correctness | All four business areas | Independent work advances; only declared dependencies block | dependency tests + task trace |
-| A2 State/recovery | Job State, receipts, ledger, artifacts | All injected crash points recover deterministically; no duplicate paid POST | request/receipt/ledger traces |
-| A3 Multi-order scheduling | At least 10 synthetic orders, 4 categories, 3 workers initially | No cross-order failure propagation, starvation or budget bypass | dispatch timeline and fairness metrics |
-| A4 Provider isolation | Mocked 429/5xx/timeouts/invalid payload/disabled route | Only dependent tasks pause; fallback only to verified compatible routes | provider fault report |
-| A5 Fact and content integrity | Product facts, copy, variation, image hard facts | No unsupported claims or false fact pass; conflicts remain explicit | fixture evidence and adjudicated real set |
-| A6 Template and delivery | Four category templates, URL and ZIP | Complete valid workbook/package; exact hashes; no silent overwrite | workbook open/field audit/package verification |
-| A7 Long-running operation | 72-hour dispatcher/worker soak | No growing stuck queue, duplicate requests, unbounded resources or unrecovered worker | time series, restart/fault timeline |
-| A8 Live production canary | Authorized real orders | Complete four-category real-family flow, bounded spend, verified package | redacted order evidence and spend reconciliation |
+## 1. 门槛与顺序
 
-## 2. Synthetic test matrix (no paid requests)
+| 批次 | 退出门槛 | 证据要求 |
+|---|---|---|
+| B1 | 事实冲突不被标题覆盖；文字 QA 证据严格；丢失原收据不获得新准入；完整范围保留 | E1 本地行为复现、E2 源码调用链 |
+| B2 | 技术异常/事实结论分开；原决定驱动一次修订；暂停恢复、计时、通知重试与确认语义 | 实际 owner/账本/控制台的隔离 E1；真实通知另验 |
+| B3 | 原 worker 和其仍归属的图片收口子进程受当前租约保护；一致快照和原 schema 显式维护；费用不重置 | S01–S12 对应工程边界；原收据、SHA、决定和预算身份 |
+| B4 | 前三批退出后冻结真实资料、路由、预算；四品类各一完整家族整单交付；独立真实标注 | E3 真实来源、候选、QA、URL、工作簿和不可变包 |
+| B5 | 冻结版本部署和通知接续；目标负载真实 72 小时；所有订单去向和人工介入可追溯 | E4 同一版本连续窗口，不拼接、不空转 |
 
-### Workflow isolation
-- One of four copy groups fails; successful groups remain current and image work proceeds.
-- One child fetch fails; known family denominator is preserved and other children proceed.
-- One of seven image roles fails; six accepted candidates remain untouched.
-- One Prompt is invalid; only that role is repaired.
-- One candidate QA is inconclusive; unrelated approved candidates can publish.
-- One URL fails verification; other verified URLs remain current.
-- One workbook field is blocked; no upstream image/copy regeneration occurs.
+S01–S12 的离线工程子集在真实付费前执行。72 小时不再作为四家族功能试跑的前置条件，避免循环依赖。SAM 位于 brief 内，交付在 template 内；公开阶段仍为 fetch、copy、download、classify、brief、generate、qa、publish、template。
 
-### Request lifecycle and crash recovery
-Inject termination before/after prepare, reserve, send, headers, body, receipt persistence, validation, artifact commit, state update, remote PUT, URL persistence and delivery commit. Assert original request identity retained, no duplicate POST, stale lease rejected and saved bytes locally recoverable.
+## 2. 预先选定的候选业务口径
 
-### Dispatcher and resource management
-- 10+ orders with mixed categories and independent faults.
-- 3 workers initial test, then vary only after measuring.
-- Retry storm, one slow order, human-waiting order, exhausted-budget order.
-- Dispatcher restart, worker kill, lease expiry and machine restart.
-- Disk near threshold and SAM worker termination.
-- Verify waiting orders do not occupy workers and eligible new orders are not starved.
+用户已委托本轮自行选择运行方式；选择本机 Windows、当前账户、原账本、1 个 worker、桌面异常通知、本地控制台。费用和真实卖家资料不由这些技术选择推导。
 
-### Provider fault isolation
-Inject 429 with Retry-After, 500/503, DNS/connect error, timeout before send, timeout after send, malformed JSON/SSE, truncated body, invalid image bytes, 403, disabled provider and incompatible fallback. No live provider calls in this gate.
+后续窗口的候选负载是 24 个不同且资料合格的真实家族，四品类各 6 个，72 小时内每 3 小时到达一个；正式启动前应绑定具体订单及材料。经验无人工整单率目标为至少 95%，即该固定 24 单至少 23 单；不是总体概率下界承诺。四个功能样例不替代该分母。相同来源或重复 ASIN 不当作独立样本扩充数量。
 
-## 3. Real acceptance sequence
+通知首次投递目标 60 秒；控制台 dispatcher 心跳窗口 15 秒，队列有容量而不领取 30 秒则健康失败。订单仍受原单 1800 秒/尝试、7200 秒累计执行约束。人审/外部等待单列，不计为有效执行。当前生产政策 max_attempts=1 没有被自动提高；重试受原政策和原收据控制。
 
-Only after A0–A7 pass and the operator explicitly authorizes real spending:
-1. Verify production workspace is the existing authorized workspace; do not reset or recreate it.
-2. Confirm seller profile, marketplace, category template, business facts, provider routes, budget and spending evidence.
-3. Run one real family per supported category: bed_frame, artificial_tree, bathroom_cabinet, medicine_cabinet.
-4. Inspect every generated candidate required for hard-fact and visual quality; record inconclusive decisions rather than forcing pass.
-5. Verify published object bytes against candidate SHA and check URL accessibility/retention.
-6. Open and validate each generated workbook using the actual supported Excel environment; verify parent-child variation rows and protected workbook structure.
-7. Download the committed listing package and verify archive SHA and every included file SHA.
-8. Reconcile ledger admissions against provider invoices/account usage; NULL reservation is not zero cost.
-9. Run multi-order canary with injected isolated failures and confirm unaffected orders finish.
-10. Start the 72-hour soak only with monitoring, stop controls, budget alerts and an operator available for true human decisions.
+严重身份、结构、售卖数量、颜色、尺寸和授权文字错误的漏放目标为零。实际初始可用率、QA 首过率、合格图误挡、技术转人工、人工决定次数和整套设计单独报告。必须有冻结样本的独立真实标签；没有标签记未验证。初始可用率不纳入修订后的成功。
 
-## 4. Release criteria
+## 3. 当前真实前置条件
 
-A release may be called **engineering-ready for Codex acceptance** when the targeted and prescribed offline suites pass and all unresolved items are documented.
+- 原 runtime/production.sqlite 是 schema 3，407 次准入全部没有金额上界记录；500 次是原调用数上限，不是金额上限。
+- 本轮没有升级、暂停/恢复、清理或重置真实原账本，没有读取历史 jobs 工件来拼接通过结果。
+- 已存在 safeplus 美国站仿真树的业务范围和用户确认的 GTIN 豁免；不扩展为其他品类的豁免或卖家价格/库存事实。
+- 四品类当前可用的卖家价格、库存、适用合规字段、资料有效期尚未取得；原收据费用和供应商结算未逐笔核对。
+- 还没有可验证的本轮总金额上限和服务/模型/输入上界价格依据。可用调用次数不能代替该信息。
+- 真实部署、桌面通知送达、人实际收到通知、Excel 打开检查、真实 SAM/生成保真和持续负载均须另取证。
 
-A release may be called **live-production accepted** only when A0–A8 pass. If any real category, real output quality, provider spend reconciliation, complete package or 72-hour soak is untested, report that limitation plainly.
+这些门槛受阻时完成独立工程工作，记录 blocked；不得发起新的未知结果重试或建立另一账本。四个参考 ASIN 仅是候选输入，不意味着已取得售卖资料或新消费授权。
 
-## 5. Required report
+## 4. 隔离验证和冻结
 
-Include exact commit, files changed, tests and duration, synthetic/live distinction, categories and order count, candidate/QA/release counts, retry/unknown counts, budget admissions and reconciled actual cost, URL checks, workbook/package hashes, queue fairness, resource peaks, restarts and outstanding human decisions.
+编辑时运行具体模块/案例，经 scripts.run_readiness_checks.run_check 复制到无生产配置、无历史 jobs、无 runtime、无继承密钥且拦截外网的工作区。已观察到失败及后续修复的结果全部保留。
 
-## 5. Current repository test entry points
+首次冻结执行的组合入口如下，原始失败结果保留，不是当前通过报告：
 
-After code changes, Codex should run these separately and preserve each exit code/output:
+```powershell
+D:/anaconda/python.exe -B -X utf8 scripts/run_readiness_checks.py --report test_runs/acceptance/20261116-remediation/offline/readiness.json
+```
 
-1. Curated offline production contracts (100-case / 60-second gate): `python -B scripts/run_production_tests.py`.
-2. Targeted unattended process/provider contracts: `python -B -m unittest tests.test_unattended_production_contracts`.
-3. Synthetic 100-order ledger/lease/budget drill: `python -B scripts/check_unattended_acceptance.py`.
+其中默认生产套件为 18 个模块、100 个案例，统一 60 秒墙钟上限；另外的 unattended、OS、remediation 和 100 单账本演练是工程边界证据。不得运行历史 discovery，不得把合成 100 单计入真实自动率。源码或测试变更后，旧冻结失效，保留失败证据并明确标记新的冻结。
 
-The targeted process-crash test uses a real local child process but no external request. These three commands are still engineering/synthetic gates, not live production acceptance. Do not run a paid provider smoke test or live upload without separate operator authorization.
+当前最终默认套件见 offline-4/production-suite.json：100 项，37.360 秒，退出 0。同一生产源码下的专项见 offline-3/readiness.json 的后四项；该原始组合报告整体仍为 failed，不改写为 passed。两次之间只修正了默认测试的两处旧语义断言。verification-index.json 逐项关联这两份原始结果和 freeze-4.json，不伪造一次全部通过的命令。
 
-## 6. Single-command offline engineering gate
+证据等级严格沿用执行包：E1 是真实本地 owner/解析器/账本边界的复现，外部输入或传输可用替身；E2 是仅源码/调用链确认。E3 必须是真实供应商、图像、存储与交付；E4 必须是冻结目标负载的持续运行。
 
-`python -B scripts/run_readiness_checks.py --report test_runs/production_readiness_offline_report.json` runs the curated production suite, targeted unattended process/provider tests, and the synthetic 100-order ledger drill. It returns non-zero if any gate fails and records stdout/stderr/elapsed time. It explicitly reports live provider calls/uploads as zero and marks real image quality, four-category delivery and long-running soak as untested. This command is not production acceptance.
+## 5. 真实结果必须分别报告
 
-## 7. Codex handoff and reporting
+| 验收 | 合格证据 | 不可替代它的结果 |
+|---|---|---|
+| 四品类完整家族 | 每个冻结 child/role、当前 QA、完整正式 XLSM、实际 Excel 打开、URL GET/SHA、ZIP 成员核验、正确家族目录 | 一张图、图片子集、只跑指定阶段 |
+| 真实质量 | 同 child 来源/候选成对标签，严重错误、误放/误挡、人审、整套设计及样本分母 | 模型返回成功、SAM 分割成功、单元测试 |
+| 完整订单自动率 | 全部预先入队订单去向，自动整单分子/合格输入订单分母，人工和取消不隐去 | 图片首过率、合成调度演练、四单外推 |
+| 72 小时 | 同源代码/配置/路由/模板、持续真实到达、原账本、资源与异常时间线 | 短时服务重启、无负载空转、拼接版本 |
 
-See [CODEX_FINAL_ACCEPTANCE.md](CODEX_FINAL_ACCEPTANCE.md) for the exact branch baseline, safe local commands, required four-category/live order sequence, multi-order failure drill, 72-hour soak and mandatory report fields. Codex must not reset/recreate the fixed production ledger or treat this offline report as live acceptance.
+## 6. 报告资格
 
-## 8. Baseline CI note
-
-At baseline `15a9d5c2fe0b173845dfbadaca401da276213aff`, CI was unconfigured. Phase 6 now adds `.github/workflows/production-readiness.yml`, which runs the offline unified gate on pushes and pull requests to this branch. The first workflow run must be inspected before claiming CI passed. It has no live provider credentials and does not perform production acceptance.
-
-## 9. CI workflow
-
-`.github/workflows/production-readiness.yml` runs the offline readiness runner on pushes, pull requests and manual dispatch for this branch. The workflow is intentionally read-only and credential-free; inspect its first run and uploaded JSON report. CI success is only offline engineering evidence.
-
-## 10. Verified offline CI result
-
-Run [43371675918](https://github.com/ecofree/amazon-listing-factory/actions/runs/43371675918) on commit `e555854bfe35e98ee7b3cad6371c4db12574ad3e` completed with conclusion `success`:
-- 100/100 curated production contracts passed (54.847s / 60s hard budget);
-- 5/5 targeted unattended process/provider contracts passed;
-- 100/100 synthetic ledger families passed across four terminal outcomes.
-
-This does not close A3 actual multi-order dispatcher fault drill, A5 real-output adjudication, A6 four-category real workbook/package delivery, A7 72-hour soak or A8 live production canary. No paid calls or live uploads occurred.
-
-## 11. Synthetic batch dispatcher integration result
-
-Run [43372803029](https://github.com/ecofree/amazon-listing-factory/actions/runs/43372803029) on `f618b4d0fa9b151a477b0d4184c3801b9dbc6915` passed. In addition to the 100-case curated suite, 5 targeted process/provider cases and 100 synthetic ledger orders, the curated root-cause test exercised the real `production_batch.run_batch` loop with a temporary ledger and fake worker process adapter: 8 orders, 3 concurrent worker slots, one isolated exception, seven completed orders, oldest due retry first. This does not replace actual subprocess crash/Windows process-tree tests.
-
-## 12. Real child-process dispatcher drill
-
-Run [43373829371](https://github.com/ecofree/amazon-listing-factory/actions/runs/43373829371) on `7ced838bf54b6ed63dcaa8aa48a759ba0d4290f5` passed. The `run_batch` integration test launched eight real local Python child processes via a synthetic worker command, measured peak concurrency of three, verified FIFO retry eligibility, isolated one non-zero child exit, completed seven unrelated orders, and drained with zero active child processes. The worker command was synthetic; the actual production `_worker` body, provider calls, process-kill during an in-flight paid request and Windows process-tree termination were not exercised.
-
-## 9. Windows process validation
-
-The workflow now includes a `windows-latest` job for targeted process-crash/provider tests and the synthetic ledger drill, including descendant process-tree termination. Require this job to pass as well as the Ubuntu curated suite. It does not replace full local Windows testing of SAM, Blender, Excel, provider integrations, or the production workspace.
-
-## 10. Expanded dispatcher acceptance
-
-The current synthetic dispatcher fixture now uses 12 orders, 3 worker slots, two independent synthetic worker failures (copy-stage and image-stage), ten completed orders, exactly-once launch checks, and a no-queued/running/retry drain assertion. This is still a synthetic worker command, not the production worker body. The extension must pass the current Ubuntu CI before it is treated as verified.
-
-## 13. OS-level dispatcher and human-review crash acceptance
-
-Run [43402323893](https://github.com/ecofree/amazon-listing-factory/actions/runs/43402323893) on `0ab5e9f355b586849f134009a07f4a1a29a79feb` passed on Ubuntu and Windows. It verifies a real OS dispatcher kill with a surviving worker, replacement dispatcher adoption without duplicate launch, an actual HumanReviewV5 owner write followed by process death before ledger wake, fresh-process replay/reconciliation with one durable wake, and two independent OS dispatcher processes competing for the same resumed order with exactly one worker launch. See [OS-level recovery report](OS_LEVEL_DISPATCHER_AND_REVIEW_CRASH_20261113.md).
-
-The worker stage command remains synthetic. This does not prove actual production `_worker` execution across all stages, universal artifact-writer fencing, live provider request recovery, four-category quality/delivery, or 72-hour operation. The Ubuntu curated suite remains at 100/100 and 55.505 seconds against its 60-second ceiling; maintain runtime headroom.
+ENGINEERING_INCOMPLETE、ENGINEERING_CLOSED_LIVE_BLOCKED、LIVE_VALIDATION_FAILED、PILOT_READY、UNATTENDED_QUALIFIED 严格按原执行包第 10/12/13 节判断。四类功能、质量、自动率和持续服务之间不互相替代。当前准确结论以本轮执行报告为准。

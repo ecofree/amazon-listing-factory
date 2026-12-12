@@ -10,13 +10,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable
 
-from .category_guard import assert_family_matches_plugin
+from .delivery_package import FINAL_DELIVERY_STATES
+from .category_guard import CategoryMismatchError, assert_family_matches_plugin
 from .io import file_sha256, load_env, read_json, write_json
 from .model_call_health import reset_provider_run_circuits
 from .plugin import ProductPlugin
 from .product_family import read_product_family
 from .progress_trace import record_progress
-from .release_manifest import approved_release_rows, build_release_manifest, release_submit_ready
+from .release_manifest import approved_release_rows, build_release_manifest, release_submit_ready, RELEASE_ARTIFACT
 from .source_fetch.apify import FamilySelectionExceeded
 from .status import (
     add_error,
@@ -37,18 +38,19 @@ from .status import (
 
 PRODUCTION_STAGES = (
     "fetch",
-    "copy",
     "download",
     "classify",
+    "copy",
     "brief",
     "generate",
-    "qa",
     "publish",
     "template",
 )
 
 class ProductionPipelineError(RuntimeError):
-    pass
+    def __init__(self,message,*,stage='',reason_code='',request_outcome=''):
+        super().__init__(message)
+        self.stage,self.reason_code,self.request_outcome=stage,reason_code,request_outcome
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,7 @@ class JobRunRequest:
     workers: int = 0
     limit: int = 0
     child_ids: tuple[str, ...] = ()
+    image_roles: tuple[str, ...] = ()
     generation_tasks: tuple[dict[str, str], ...] | None = None
     planning_tasks: tuple[dict[str, str], ...] | None = None
     all_generation_tasks: bool = False
@@ -73,9 +76,10 @@ class JobRunRequest:
     execution_policy: str = 'strict'
     work_children: tuple[str, ...] = ()
     work_roles: tuple[str, ...] = ()
+    work_slots: tuple[tuple[str, str], ...] = ()
     required_only: bool = False
     scheduled_unit: bool = False
-    source_work_limit: int = 0
+    first_ready_source: bool = False
     deadline_monotonic: float | None = None
 
 
@@ -88,68 +92,159 @@ def run_job(request: JobRunRequest, stages: Iterable[str] | None = None) -> dict
         with frozen_execution_environment(FACTORY_ROOT/'config.env',FACTORY_ROOT/'config.local.env',
                                           job.get('config_path',''),request.config_path):
             try:
+                reset_provider_run_circuits()
                 return _run_job_locked(request, stages)
             except FamilySelectionExceeded as exc:
                 result = _finish(request, status='partial_success', timings={}, started=time.monotonic(), release={})
                 result['selection_excluded'] = str(exc)
-                write_json(request.job_dir / 'reports/production_summary_v3.json', result)
+                write_json(request.job_dir / 'reports/production_summary_v3.json', result, activation=True)
                 return result
 
 
-def _run_work_units(request: JobRunRequest, ledger) -> dict[str, Any]:
+def _run_work_units(request: JobRunRequest) -> dict[str, Any]:
     """The same controller/stage owners, ordered by a useful child unit, never a smaller goal."""
     from .run_scope import ensure_run_scope,read_run_scope
-    from .io import temporary_environ
-    from .batch_ledger import AdmissionDenied
     from .category_guard import CategoryMismatchError,_assert_family_identity
+    from .publish import export_family_folder, local_delivery_current
     from .job import load_job
     started=time.monotonic();timings={};units=[]
     try:duration=max(60.0,float(os.environ.get('AMAZON_FACTORY_JOB_DEADLINE_SECONDS') or '7200'))
     except ValueError:duration=7200.0
     base=replace(request,scheduled_unit=True,deadline_monotonic=min(request.deadline_monotonic or float('inf'),started+duration))
-    from .source_fetch.apify import family_current
-    if not family_current(request.job_dir, request.plugin, require_complete=False):
-        _run_job_locked(replace(base,source_work_limit=1,all_generation_tasks=False),['fetch'])
-    ensure_run_scope(job_dir=request.job_dir,production=True)
-    family=read_product_family(request.job_dir);_assert_family_identity(family,request.plugin)
     mark_interrupted_running(request.job_dir,reason='Prior invocation ended without an active worker; continue original work units')
+    from .source_fetch.apify import SourceEvidenceError, family_current
+    if not family_current(request.job_dir, request.plugin, require_complete=False, source_children=()):
+        _run_job_locked(replace(base,first_ready_source=not request.child_ids,all_generation_tasks=False),['fetch'])
+    ensure_run_scope(job_dir=request.job_dir,production=True,child_ids=request.child_ids,image_roles=request.image_roles)
+    family=read_product_family(request.job_dir,source_snapshot=True);_assert_family_identity(family,request.plugin)
     begin_run(request.job_dir)
     goal=list(read_run_scope(request.job_dir)['selected_children'])
+    # Verified saved facts supersede a failed fetch that never reached the provider.
+    saved_tasks=load_status(request.job_dir).get('tasks',{})
+    local_fetches=[child for child in goal if saved_tasks.get(logical_task_id('fetch',child=child),{}).get('request_outcome')=='not_sent'
+                   and child in family['source']['raw_sha256']]
+    if local_fetches and family_current(request.job_dir,request.plugin,require_complete=False,source_children=local_fetches):
+        record_task_successes(request.job_dir,owner_stage='fetch',attempt_id=uuid.uuid4().hex,tasks=[{
+            'logical_task_id':logical_task_id('fetch',child=child),
+            'input_revision_id':input_revision_id([family['source']['request_identity'],child]),
+        } for child in local_fetches])
+        record_progress(request.job_dir,'fetch_tasks_reconciled',children=local_fetches,requests_sent=0)
     release=build_release_manifest(job_dir=request.job_dir,plugin=request.plugin)
-    weights={'approved':8,'awaiting_review':6,'awaiting_qa':4,'awaiting_generation':1}
+    weights={'approved':8,'awaiting_generation':1}
     scores={child:sum(weights.get(row.get('final_decision'),0) for row in release.get('rows',[]) if row['child']==child and row.get('required_slot')) for child in goal}
     ordered=sorted(goal,key=lambda child:(-scores[child],goal.index(child)))
-    key,lease=os.environ['FACTORY_BATCH_JOB'],os.environ['FACTORY_BATCH_LEASE']
-    def execute(child,stages,required,roles=()):
+    def run_unit(children,stages,required,*,roles=(),slots=()):
         if time.monotonic()>=base.deadline_monotonic:return
-        unit=child+(':required' if required else ':additional')
-        from .publish import current_published_release_rows,url_record_current
-        current=build_release_manifest(job_dir=request.job_dir,plugin=request.plugin,work_children=(child,))
-        rows=[r for r in current.get('rows',[]) if r['child']==child and bool(r.get('required_slot'))==required
-              and (not roles or r['role'] in roles) and r.get('candidate_sha256')]
-        approved=approved_release_rows({'rows':rows})
-        published={(r['child'],r['role']):r for r in current_published_release_rows(request.job_dir,approved)} if approved else {}
-        policy=load_job(request.job_dir).get('publication_policy')
-        # Reserve only the next action backed by existing pixels, never future images/uploads.
-        estimates={'qa':sum(r['final_decision']=='awaiting_qa' for r in rows),
-            'publish':sum(2 if (r['child'],r['role']) not in published else
-                          int(not url_record_current(published[(r['child'],r['role'])],policy)) for r in approved)}
-        hold=ledger.reserve_completion(key=key,lease=lease,unit=unit,stages={s:n for s,n in estimates.items() if s in stages and n})
-        record_progress(request.job_dir,'work_unit_started',child=child,required=required,closing_capacity=hold,goal_children=goal)
+        scope={'child':children[0]} if len(children)==1 else {'children':list(children)}
+        record_progress(request.job_dir,'work_unit_started',**scope,required=required,goal_children=goal)
         tick=time.monotonic();result={}
         try:
-            with temporary_environ({'FACTORY_WORK_UNIT':unit}):
-                result=_run_job_locked(replace(base,work_children=(child,),work_roles=tuple(roles),required_only=required,all_generation_tasks='generate' in stages),stages)
-        except CategoryMismatchError as exc:
+            result=_run_job_locked(replace(base,work_children=children,work_roles=tuple(roles),work_slots=tuple(slots),
+                required_only=required,all_generation_tasks='generate' in stages),stages)
+        except (CategoryMismatchError, SourceEvidenceError) as exc:
             result={'workflow_status':'partial_success','error':str(exc)}
-            record_progress(request.job_dir,'work_unit_category_wait',child=child,error=str(exc))
-        finally:
-            try:ledger.release_completion(key=key,lease=lease,unit=unit)
-            except AdmissionDenied:pass  # A stale worker cannot release another lease's capacity.
-        elapsed=round(time.monotonic()-tick,3);units.append({'child':child,'required':required,'seconds':elapsed,'status':result.get('workflow_status'),
-            'required_image_roles_ready':result.get('required_image_roles_ready',False),'capacity_shortfall_calls':hold['shortfall_calls']})
+            record_progress(request.job_dir,'work_unit_source_wait',**scope,error=str(exc))
+        elapsed=round(time.monotonic()-tick,3);units.append({**scope,'required':required,'seconds':elapsed,'status':result.get('workflow_status'),
+            'error':result.get('error',''),'stage_times':result.get('timings',{}),
+            'required_image_roles_ready':result.get('required_image_roles_ready',False)})
+        for stage,seconds in result.get('timings',{}).items():timings[stage]=round(timings.get(stage,0)+seconds,3)
         record_progress(request.job_dir,'work_unit_finished',**units[-1])
-    for child in ordered:execute(child,[stage for stage in PRODUCTION_STAGES if stage!='template'],True)
+        return True
+
+    def execute(child,stages,required,roles=(),*,current=None):
+        if time.monotonic()>=base.deadline_monotonic:return
+        from .publish import current_published_release_rows
+        if current is None:
+            current=build_release_manifest(job_dir=request.job_dir,plugin=request.plugin,work_children=(child,))
+        rows=[r for r in current.get('rows',[]) if r['child']==child and bool(r.get('required_slot'))==required
+              and (not roles or r['role'] in roles)]
+        approved=approved_release_rows({'rows':rows})
+        stages = list(stages)
+        scope = {child}
+        if 'fetch' in stages and child in {row['asin'] for row in read_product_family(request.job_dir,source_snapshot=True)['family']['children']}:
+            stages.remove('fetch')
+        if 'download' in stages and 'fetch' not in stages:
+            from .asset_manager import download_artifacts_current, read_download_manifest
+            if download_artifacts_current(request.job_dir, children=scope)[0]:
+                sources = [r for r in read_download_manifest(request.job_dir)['rows'] if r['child'] == child]
+                if sources and all(r.get('status') == 'ok' for r in sources):
+                    stages.remove('download')
+        if 'classify' in stages and not {'fetch','download'}.intersection(stages):
+            from .final_source_intents import final_source_intents_current, read_final_source_intents
+            if final_source_intents_current(request.job_dir, request.plugin, children=scope)[0] and all(
+                row['status'] == 'success' and not (
+                    row.get('ocr_evidence', {}).get('job_id') and not row.get('ocr_evidence', {}).get('available'))
+                for row in read_final_source_intents(request.job_dir, children=scope)
+            ):
+                stages.remove('classify')
+        if 'copy' in stages and not {'fetch', 'download', 'classify'}.intersection(stages):
+            from .copy_polish import copy_artifact_current
+            if copy_artifact_current(job_dir=request.job_dir, plugin=request.plugin, config_path=request.config_path, mode='submit_ready'):
+                stages.remove('copy')
+        if 'brief' in stages and not current.get('rows') and not {'fetch','download','classify'}.intersection(stages):
+            from .planning_journal import PlanningJournal,journal_path
+            from .planning_identity import journal_scope
+            path=journal_path(request.job_dir,child)
+            if path.is_file():
+                try:
+                    journal=PlanningJournal(path,child=child,scope_key=journal_scope(request.job_dir,child),initialize=False)
+                    journal.reconcile_requests(request.job_dir,roles=())
+                    plan_state=journal.read()
+                    if journal.pending_request_ids(plan_state,kind='plan') or journal.authorization_issues(plan_state,kind='plan'):
+                        stages.remove('brief')
+                except (OSError,ValueError,KeyError):
+                    pass  # The brief stage owns malformed evidence and records the affected child.
+        if rows and not {'fetch','download','classify'}.intersection(stages):
+            decisions = {r['final_decision'] for r in rows}
+            if 'brief' in stages and 'blocked_task' not in decisions:
+                from .visual_design_kit import production_gallery_current
+                if production_gallery_current(request.job_dir,request.plugin,child):
+                    stages.remove('brief')
+            if 'publish' in stages and 'brief' not in stages:
+                verified = current_published_release_rows(request.job_dir, approved, verified=True, finalized_only=True)
+                if len(verified) == len(approved) and all(row.get('final_export_path') for row in verified):
+                    stages.remove('publish')
+        if not stages:
+            return
+        return run_unit((child,),stages,required,roles=roles)
+
+    dispatched = set()
+    folder = export_family_folder(request.job_dir, family['family'])
+    def generate_ready(manifest, required):
+        slots = []
+        changes_candidates = False
+        state = load_status(request.job_dir).get('tasks', {})
+        for row in manifest.get('rows', []):
+            child, role = slot = (row['child'], row['role'])
+            if child not in goal or slot in dispatched or bool(row.get('required_slot')) != required or row.get('formation_status') == 'blocked':
+                continue
+            delivery = state.get(logical_task_id('generate',child=child,role=role), {})
+            if row['final_decision'] in {'awaiting_generation','recover_local','switch_provider'} or (row.get('candidate_sha256')
+                    and not local_delivery_current(request.job_dir, folder, row, delivery)):
+                slots.append(slot)
+                changes_candidates |= not bool(row.get('candidate_sha256'))
+        if slots and run_unit(tuple(dict.fromkeys(c for c, _ in slots)), ['generate'], required, slots=slots):
+            dispatched.update(slots)
+            return changes_candidates
+
+    def snapshot():
+        return build_release_manifest(job_dir=request.job_dir,plugin=request.plugin)
+
+    if generate_ready(release, True):
+        release = snapshot()
+    formed = False
+    for child in ordered:
+        if execute(child,['fetch','download','classify','brief'],True,current=release):
+            formed = True
+            child_release = build_release_manifest(job_dir=request.job_dir,plugin=request.plugin,work_children=(child,))
+            generate_ready(child_release, True)
+    if formed:
+        release = snapshot()
+    for child in ordered:
+        execute(child,['publish'],True,current=release)
+    for child in ordered:
+        execute(child,['copy'],True,current=release)
+
     def listing_inputs(manifest):
         if not release_submit_ready(manifest):return None
         from .copy_polish import copy_artifact_current
@@ -157,51 +252,65 @@ def _run_work_units(request: JobRunRequest, ledger) -> dict[str, Any]:
         from .publish import current_published_release_rows,url_record_current,_required_rows_from_published
         from .template_engine import _published_image_plan
         from .template_contract import template_input_fingerprint
-        from .template_runtime import resolve_template_path
+        from .template_runtime import resolve_template_path, template_output_path
         from .paths import FACTORY_ROOT
         from .release_manifest import release_order_complete
         job=load_job(request.job_dir)
         approved=approved_release_rows(manifest)
-        current=[r for r in current_published_release_rows(request.job_dir,approved) if url_record_current(r,job.get('publication_policy'))]
+        current=current_published_release_rows(request.job_dir,approved,verified=True,finalized_only=True)
         if _required_rows_from_published(manifest,approved,{(r['child'],r['role']) for r in current})[1]:return None
         images,_=_published_image_plan(request.job_dir,plugin=request.plugin,current_rows=current)
         try:
             master=resolve_template_path(request.plugin,job,factory_root=FACTORY_ROOT)
             workbook=template_input_fingerprint(job_path=request.job_dir,template_path=master,
-                output_path=request.job_dir/'template'/f"filled_{request.plugin.product_type}_{job.get('seed_asin','')}.xlsm",
+                output_path=template_output_path(request.job_dir, request.plugin.product_type, job['seed_asin'], mode='submit_ready'),
                 mode='submit_ready',write_excel=request.write_excel,job=job,plugin_config=request.plugin.merged_config(),image_bindings=images)
         except (ValueError,OSError) as exc:
             workbook=('unavailable',str(exc))
         archive=(release_order_complete(manifest),[(r['child'],r['role'],r['candidate_sha256'],r['url']) for r in current])
         return workbook,archive
-    release=build_release_manifest(job_dir=request.job_dir,plugin=request.plugin)
     listing_result=None
     initial_inputs=listing_inputs(release)
     if initial_inputs is not None:
-        # Produce the useful listing before spending on the additional gallery.
         listing_result=_run_job_locked(replace(base,all_generation_tasks=False),['template'])
+    planned = False
     for child in ordered:
-        extra=[r['role'] for r in release.get('rows',[]) if r['child']==child and not r.get('required_slot')
-               and r.get('final_decision')!='approved']
-        if extra:execute(child,['brief','generate','qa','publish'],False,extra)
-    release=build_release_manifest(job_dir=request.job_dir,plugin=request.plugin)
-    final_inputs=listing_inputs(release)
+        extra=[r['role'] for r in release.get('rows',[]) if r['child']==child
+               and not r.get('required_slot') and r['final_decision']=='blocked_task']
+        if extra:
+            planned = execute(child,['brief'],False,extra,current=release) or planned
+    if planned:
+        release = snapshot()
+    extra_generated=generate_ready(release, False)
+    if extra_generated:
+        release = snapshot()
+    extra_published=False
+    for child in ordered:
+        approved=[r['role'] for r in release.get('rows',()) if r['child']==child
+                  and not r.get('required_slot') and r['final_decision']=='approved']
+        if approved:
+            extra_published=execute(child,['publish'],False,approved,current=release) or extra_published
+    final_inputs=listing_inputs(release) if planned or extra_generated or extra_published else initial_inputs
     if final_inputs is not None:
+        from .template_runtime import FINAL_TEMPLATE_STATES
         needs_template=(listing_result is None or initial_inputs[0]!=final_inputs[0]
-                        or listing_result.get('template_status')=='submit_ready' and initial_inputs[1]!=final_inputs[1])
+                        or listing_result.get('template_status') in FINAL_TEMPLATE_STATES and initial_inputs[1]!=final_inputs[1])
         if needs_template:
             result=_run_job_locked(replace(base,all_generation_tasks=False),['template'])
         elif any(not unit['required'] for unit in units):
             result=_finish(request,status=listing_result['workflow_status'],timings=listing_result.get('stage_times',{}),
-                           started=started,release=release,error=listing_result.get('error',''))
+                           started=started,release=release,error=listing_result.get('error',''),
+                           delivery_status=listing_result.get('delivery_status',''))
         else:
             result=listing_result
+    elif listing_result and listing_result.get('delivery_status') in FINAL_DELIVERY_STATES:
+        result=listing_result
     else:
-        result=_finish(request,status='awaiting_review' if release.get('status')=='awaiting_review' else 'partial_success',
-                       timings=timings,started=started,release=release)
-    result['work_units']={'goal_children':goal,'units':units,'goal_reduced':False,'budget_increased':False,
+        result = _run_job_locked(replace(base, all_generation_tasks=False, template_mode='draft'), ['template'])
+    result['stage_times']={**timings,**result.get('stage_times',result.get('timings',{}))}
+    result['work_units']={'goal_children':goal,'units':units,'goal_reduced':False,
                           'requested_stages':list(PRODUCTION_STAGES),'total_seconds':round(time.monotonic()-started,3)}
-    write_json(request.job_dir/'reports/production_summary_v3.json',result)
+    write_json(request.job_dir/'reports/production_summary_v3.json',result, activation=True)
     return result
 
 
@@ -224,8 +333,8 @@ def _run_job_locked(request: JobRunRequest, stages: Iterable[str] | None = None)
         preflight_planning_tasks(request.job_dir,request.plugin,request.planning_tasks)
     if request.production and not request.upload and _production_upload_required(selected):
         raise ProductionPipelineError("Production requires --upload")
-    if request.production and (request.limit or request.child_ids):
-        raise ProductionPipelineError('Production requires the full family, not --limit or --children')
+    if request.production and request.limit:
+        raise ProductionPipelineError('Production requires explicit child IDs instead of --limit')
     load_status(request.job_dir)
     generation_permission, generation_preview = None, None
     if 'generate' in selected:
@@ -260,19 +369,19 @@ def _run_job_locked(request: JobRunRequest, stages: Iterable[str] | None = None)
                 raise ProductionPipelineError(f'Production requires a current batch worker: {exc}') from exc
         _assert_production_entry_requirements(request, selected)
         if not request.dry_run and request.execution_policy=='progressive' and selected==list(PRODUCTION_STAGES) and not request.scheduled_unit:
-            return _run_work_units(request,ledger)
+            return _run_work_units(request)
     if request.work_children:
         if not request.scheduled_unit:raise ProductionPipelineError('Work-unit selection belongs to the original full-goal scheduler')
         from .run_scope import execution_children
         execution_children(request.job_dir,request.work_children)
     if request.work_roles and (not request.scheduled_unit or not request.work_children or request.required_only):
         raise ProductionPipelineError('Additional role selection belongs to its original scheduled child unit')
-    if set(selected) & {'classify','brief','generate','qa','publish','template'}:
-        if not request.dry_run:
-            from .image_tasks import resume_image_contract_projection
-            resume_image_contract_projection(request.job_dir,request.plugin)
-        from .visual_design_kit import require_current_plan_contract
-        require_current_plan_contract(request.job_dir)
+    if request.work_slots and (not request.scheduled_unit or selected!=['generate'] or request.work_roles
+                               or any(child not in request.work_children for child,_ in request.work_slots)):
+        raise ProductionPipelineError('Generation slots must belong to the scheduled children and generation stage')
+    if not request.dry_run and set(selected) & {'brief','generate'}:
+        from .image_tasks import resume_image_contract_projection
+        resume_image_contract_projection(request.job_dir,request.plugin)
     if request.dry_run:
         return {
             "schema_version": 3,
@@ -283,7 +392,6 @@ def _run_job_locked(request: JobRunRequest, stages: Iterable[str] | None = None)
             "stages": selected,
             'generation_invocation':generation_preview,
         }
-    reset_provider_run_circuits()
     if request.brand_brief_path:
         from .design_reference_library import update_brand_design_brief
         update_brand_design_brief(request.job_dir, brief_path=request.brand_brief_path)
@@ -291,7 +399,7 @@ def _run_job_locked(request: JobRunRequest, stages: Iterable[str] | None = None)
         from .run_scope import ensure_run_scope
 
         ensure_run_scope(
-            job_dir=request.job_dir, limit=request.limit, production=request.production, child_ids=request.child_ids,
+            job_dir=request.job_dir, limit=request.limit, production=request.production, child_ids=request.child_ids, image_roles=request.image_roles,
         )
     if not request.scheduled_unit:
         mark_interrupted_running(request.job_dir,
@@ -309,78 +417,106 @@ def _run_job_locked(request: JobRunRequest, stages: Iterable[str] | None = None)
     ))
     timings: dict[str, float] = {}
     release: dict[str, Any] = {}
-    submit_ready_template = request.production or str(request.template_mode or "").strip().lower() == "submit_ready"
+    from .template_runtime import normalize_template_mode
+    template_mode = normalize_template_mode(request.template_mode or ("submit_ready" if request.production else "draft"))
+    submit_ready_template = template_mode == "submit_ready"
     draft_template_requested = "template" in selected and not submit_ready_template
-    if request.resume and selected and (
-        selected[0] == "publish" or (selected[0] == "template" and submit_ready_template)
-    ):
-        release = release or _release_if_available(request)
-        terminal = _release_terminal_before_publish(release)
-        if terminal and not draft_template_requested:
-            return _finish(request, status=terminal, timings=timings, started=started, release=release)
+    can_write_draft = "template" in selected and (draft_template_requested or
+                      request.production and request.execution_policy == "progressive")
     if generation_permission is not None:
         from .status import record_generation_scope
         record_generation_scope(request.job_dir, generation_permission, allow_expansion=request.all_generation_tasks)
     if not request.scheduled_unit:begin_run(request.job_dir)
+    admitted_children=request.work_children
     current_stage = "run"
-    static_template_checked = not (request.production and 'template' in selected and request.execution_policy == 'strict')
     listing_claims_bound = not request.production
     attempt_id = ""
     stage_revision = ""
     stage_started = started
     run_had_failures = False
+    image_source_failed = False
     try:
         for stage in selected:
+            if image_source_failed and stage in {'classify','brief','generate','publish'}:
+                continue
             if time.monotonic() >= request.deadline_monotonic:
                 raise ProductionPipelineError(f"Production job deadline exhausted after {job_deadline_seconds:.0f} seconds")
             if not listing_claims_bound and stage != 'fetch':
                 from .template_runtime import child_sku,parent_sku
                 from .job import load_job
-                family=read_product_family(request.job_dir)['family'];metadata=load_job(request.job_dir)
-                skus=[child_sku(metadata,c,i) for i,c in enumerate(family['children'],1)]
+                family=read_product_family(request.job_dir,source_snapshot=True)['family'];metadata=load_job(request.job_dir)
+                from .run_scope import scoped_child_set
+                members=[c for c in family['children'] if c['asin'] in scoped_child_set(request.job_dir)]
+                skus=[child_sku(metadata,c,i) for i,c in enumerate(members,1)]
                 ledger.bind_listings(os.environ['FACTORY_BATCH_JOB'],os.environ['FACTORY_BATCH_LEASE'],
-                    asins=[c['asin'] for c in family['children']] + ([family['parent_asin']] if family['parent_asin'] else []),
+                    asins=[c['asin'] for c in members] + ([family['parent_asin']] if family['parent_asin'] else []),
                     skus=[*skus,parent_sku(metadata,family['parent_asin'],skus)])
                 listing_claims_bound=True
-            if not static_template_checked and stage != 'fetch':
-                from .template_engine import preflight_template_inputs
-                current_stage = 'template'
-                attempt_id = uuid.uuid4().hex
-                stage_revision = ''
-                stage_started = time.monotonic()
-                preflight = preflight_template_inputs(job_dir=request.job_dir, plugin=request.plugin,
-                    config_path=request.config_path, phase='source')
-                stage_revision = input_revision_id(preflight)
-                write_json(request.job_dir/'reports/template_preflight_source.json',preflight)
-                if preflight['status'] != 'ready':
-                    raise ProductionPipelineError('Template source preflight blocked: '+ '; '.join(
-                        r['message'] for r in preflight['audit'] if r['severity']=='error'))
-                static_template_checked = True
             current_stage = stage
             stage_started = time.monotonic()
-            # Attribute revision-preflight failures to the stage being entered.
-            # A stale revision must never be recorded against the preceding stage.
             stage_revision = ""
-            stage_revision = _stage_input_revision(stage, request)
             attempt_id = uuid.uuid4().hex
+            if stage == "template" and submit_ready_template:
+                release = build_release_manifest(job_dir=request.job_dir, plugin=request.plugin)
+                ready = release_submit_ready(release)
+                if ready and request.production:
+                    from .template_engine import preflight_template_inputs, TemplateEngineError
+                    try:
+                        preflight = preflight_template_inputs(job_dir=request.job_dir, plugin=request.plugin,
+                            config_path=request.config_path, phase='source',
+                            allow_descriptive_blanks=request.execution_policy=='progressive')
+                    except TemplateEngineError as exc:
+                        preflight = {'status':'blocked', 'phase':'source', 'job_sha256':file_sha256(request.job_dir/'job.json'),
+                            'audit':[{'severity':'error','field':'template_contract','message':str(exc)}]}
+                    write_json(request.job_dir/'reports/template_preflight_source.json',preflight,activation=True)
+                    ready = preflight['status'] == 'ready'
+                    if not ready and not can_write_draft:
+                        error = 'Template source preflight blocked: ' + '; '.join(r['message'] for r in preflight['audit'] if r['severity']=='error')
+                        raise ProductionPipelineError(error,stage='template',reason_code='template_needs_evidence',request_outcome='not_sent')
+                if not ready:
+                    if not can_write_draft:
+                        timings[stage] = round(time.monotonic() - stage_started, 3)
+                        return _finish(request, status="partial_success", timings=timings, started=started, release=release)
+                    request = replace(request, template_mode="draft")
+                    submit_ready_template = False
+                    draft_template_requested = True
+            if stage=='brief' and not request.work_roles and not request.planning_tasks:
+                from .final_source_intents import FINAL_SOURCE_INTENT_ARTIFACT, reconcile_ocr_results
+                from .run_scope import read_run_scope
+                if (request.job_dir/'reports'/FINAL_SOURCE_INTENT_ARTIFACT).is_file():
+                    children=request.work_children or read_run_scope(request.job_dir)['selected_children']
+                    reconcile_ocr_results(request.job_dir,request.plugin,settings=os.environ,queue=None,before_plan=children)
+            stage_revision = _stage_input_revision(stage, request)
             record_progress(request.job_dir, "stage_started", stage=stage, attempt_id=attempt_id, input_revision=stage_revision)
             if stage == "publish":
                 release = build_release_manifest(job_dir=request.job_dir, plugin=request.plugin,work_children=request.work_children)
                 terminal = _release_terminal_before_publish(release)
                 if terminal:
-                    if draft_template_requested:
+                    timings[stage] = round(time.monotonic() - stage_started, 3)
+                    record_progress(request.job_dir, "stage_finished", stage=stage, attempt_id=attempt_id,
+                                    seconds=timings[stage], status='no_approved_candidate', failures=0)
+                    if can_write_draft:
+                        run_had_failures = run_had_failures or submit_ready_template
                         continue
                     return _finish(request, status=terminal, timings=timings, started=started, release=release)
-            if stage == "template":
-                if submit_ready_template:
-                    release = build_release_manifest(job_dir=request.job_dir, plugin=request.plugin)
-                    if not release_submit_ready(release):
-                        return _finish(request, status="partial_success", timings=timings, started=started, release=release)
             start_stage(request.job_dir, stage, attempt_id=attempt_id, input_revision=stage_revision)
             try:
-                from .io import temporary_environ
-                with temporary_environ({'FACTORY_WORK_STAGE':stage} if request.work_children else {}):
-                    result = _run_stage(stage, request=request, attempt_id=attempt_id)
+                image_stage=stage in {'fetch','download','classify','brief','generate'}
+                unit=replace(request,work_children=admitted_children) if image_stage and admitted_children!=request.work_children else request
+                try:
+                    result = _run_stage(stage, request=unit, attempt_id=attempt_id, **({"release":release} if stage in {"publish","template"} and release else {}))
+                except CategoryMismatchError as exc:
+                    if request.execution_policy!='progressive' or not image_stage or not exc.matched_children:
+                        raise
+                    admitted_children=exc.matched_children
+                    # Fetch has already persisted all original responses. Every later stage
+                    # uses the same verified subset, while the original goal stays intact.
+                    result=read_product_family(request.job_dir) if stage=='fetch' else _run_stage(
+                        stage,request=replace(request,work_children=admitted_children),attempt_id=attempt_id)
+                    result={**result,'failures':[*result.get('failures',[]),*[
+                        {'task':{'logical_task_id':logical_task_id(stage,child=asin),'child':asin,
+                                 'input_revision_id':input_revision_id([stage_revision,asin,issue])},
+                         'task_status':'blocked','error':issue} for asin,issue in exc.child_issues.items()]]}
             except Exception as exc:
                 from .publish import PublishBatchError
                 from .copy_polish import CopyPolishError
@@ -390,18 +526,21 @@ def _run_job_locked(request: JobRunRequest, stages: Iterable[str] | None = None)
                 if request.execution_policy == 'progressive' and (
                     stage == 'copy' and isinstance(exc, (CopyPolishError, CopyWriterError))
                     or stage == 'template' and isinstance(exc, TemplateEngineError)
-                    or request.work_children and stage=='publish' and isinstance(exc,PublishError) and not isinstance(exc,PublishBatchError)
+                    or (request.work_children or can_write_draft) and stage=='publish'
+                    and isinstance(exc,PublishError) and not isinstance(exc,PublishBatchError)
                 ):
-                    failure = {'task':{'logical_task_id':logical_task_id(stage),'input_revision_id':stage_revision},
-                               'task_status':'blocked','error':str(exc),'failure_owner':stage}
+                    from .status import exception_recovery
+                    disposition,recovery=exception_recovery(exc,stage)
+                    failure = {'task':{'logical_task_id':logical_task_id(stage),'input_revision_id':stage_revision,**recovery},
+                               'task_status':disposition,'error':str(exc),'failure_owner':stage}
                     record_task_failures(request.job_dir, owner_stage=stage, attempt_id=attempt_id, failures=[failure])
                     artifact=('template_plan',request.job_dir/'template/plan.json') if isinstance(exc,TemplateAuditError) else None
                     mark_stage(request.job_dir, stage, attempt_id=attempt_id, input_revision=stage_revision, has_failures=True,artifact=artifact)
                     timings[stage] = round(time.monotonic() - stage_started, 3)
                     run_had_failures = True
-                    if stage in {'template','publish'}:
+                    if stage == 'template' or stage == 'publish' and not can_write_draft:
                         return _finish(request, status='partial_success', timings=timings, started=started, release=release,error=str(exc))
-                    continue  # Copy failure is not an image-branch dependency.
+                    continue
                 if stage != "publish" or not isinstance(exc, PublishBatchError):
                     raise
                 record_task_successes(
@@ -428,6 +567,9 @@ def _run_job_locked(request: JobRunRequest, stages: Iterable[str] | None = None)
                     has_failures=True,
                 )
                 timings[stage] = round(time.monotonic() - stage_started, 3)
+                if can_write_draft:
+                    run_had_failures = True
+                    continue
                 return _finish(
                     request,
                     status="partial_success",
@@ -436,9 +578,9 @@ def _run_job_locked(request: JobRunRequest, stages: Iterable[str] | None = None)
                     release=release,
                 )
             successes = _successful_task_records(result, stage=stage)
-            failures = _task_failures(result)
+            failures = _task_failures(result,children=request.work_children or request.child_ids)
             task_status_recorded = bool(isinstance(result, dict) and result.get("task_status_recorded"))
-            if not failures and stage not in {"generate", "qa", "publish"}:
+            if not failures and stage not in {"generate", "publish"}:
                 successes.append({
                     "logical_task_id": logical_task_id(stage),
                     "input_revision_id": stage_revision,
@@ -447,7 +589,7 @@ def _run_job_locked(request: JobRunRequest, stages: Iterable[str] | None = None)
             if task_status_recorded:
                 stage_successes = [row for row in successes if str(row.get("logical_task_id") or "") == logical_task_id(stage)]
                 if not failures and not stage_successes:
-                    # Generation/QA/publish record their child tasks inside the
+                    # Generation and publish record their child tasks inside the
                     # stage implementation. The stage task still needs the
                     # same terminal success record so an older interrupted
                     # stage cannot remain the active blocker after recovery.
@@ -462,23 +604,23 @@ def _run_job_locked(request: JobRunRequest, stages: Iterable[str] | None = None)
                 record_task_successes(request.job_dir, owner_stage=stage, attempt_id=attempt_id, tasks=successes)
                 record_task_failures(request.job_dir, owner_stage=stage, attempt_id=attempt_id, failures=failures)
             run_had_failures = run_had_failures or bool(failures)
-            if request.work_children and not failures and not (isinstance(result,dict) and result.get('blocked_by')):
-                ledger.release_completion(key=os.environ['FACTORY_BATCH_JOB'],lease=os.environ['FACTORY_BATCH_LEASE'],
-                    unit=os.environ['FACTORY_WORK_UNIT'],stage=stage)
-            artifact = _stage_artifact(stage, request.job_dir)
+            artifact = None if failures and not _stage_has_usable_output(stage,result) else _stage_artifact(stage, request.job_dir)
             mark_stage(
                 request.job_dir,
                 stage,
-                artifact=artifact if artifact[1].is_file() else None,
+                artifact=artifact if artifact and artifact[1].is_file() else None,
                 attempt_id=attempt_id,
                 input_revision=stage_revision,
                 has_failures=bool(failures) or bool(stage == 'generate' and result.get('blocked_by')),
             )
             timings[stage] = round(time.monotonic() - stage_started, 3)
             record_progress(request.job_dir, "stage_finished", stage=stage, attempt_id=attempt_id, seconds=timings[stage], failures=len(failures))
-            if stage=='fetch' and request.work_children and not set(request.work_children).intersection(c['asin'] for c in read_product_family(request.job_dir)['family']['children']):
+            if stage=='fetch' and request.work_children and not set(request.work_children).intersection(c['asin'] for c in read_product_family(request.job_dir,source_snapshot=True)['family']['children']):
                 return _finish(request,status='partial_success',timings=timings,started=started,release=release)
             if failures and stage in {"download", "classify", "brief"} and not _stage_has_usable_output(stage, result):
+                if stage in {'download','classify'} and request.production and request.execution_policy=='progressive' and 'copy' in selected:
+                    image_source_failed = True
+                    continue
                 return _finish(
                     request,
                     status="failed",
@@ -486,38 +628,21 @@ def _run_job_locked(request: JobRunRequest, stages: Iterable[str] | None = None)
                     started=started,
                     release=release,
                 )
-            # Copy and image production are independent branches. Copy failures
-            # remain task-level blockers and are enforced by submit-ready
-            # template creation, but must not discard usable image work.
-            if stage == "qa" and not draft_template_requested:
-                release = build_release_manifest(job_dir=request.job_dir, plugin=request.plugin,work_children=request.work_children)
-                approved = approved_release_rows(release)
-                if release.get("status") == "awaiting_review" and (
-                    "publish" not in selected or not approved
-                ):
-                    return _finish(request, status="awaiting_review", timings=timings, started=started, release=release)
-                if release.get("status") != "success" and (
-                    "publish" not in selected or not approved
-                ):
-                    return _finish(request, status="partial_success", timings=timings, started=started, release=release)
             if stage == "publish":
-                release = build_release_manifest(job_dir=request.job_dir, plugin=request.plugin,work_children=request.work_children)
                 release_incomplete = not release_submit_ready(release)
                 run_had_failures = run_had_failures or release_incomplete
                 if release_incomplete and "template" not in selected:
                     return _finish(request, status="partial_success", timings=timings, started=started, release=release)
-        if not release and any(stage in {"qa", "publish", "template"} for stage in selected):
+        if not release and any(stage in {"publish", "template"} for stage in selected):
             release = _release_if_available(request)
-        completed_family = bool(
-            selected
-            and selected[-1] == "template"
-            and release_submit_ready(release)
-        )
-        if completed_family and submit_ready_template:
+        template_requested = selected[-1:] == ["template"]
+        delivery_status = ""
+        if template_requested and submit_ready_template and release_submit_ready(release):
             from .delivery_package import commit_delivery
             package_task={'logical_task_id':logical_task_id('template',child='delivery'),'input_revision_id':stage_revision}
             try:
-                commit_delivery(request.job_dir, request.plugin, config_path=request.config_path)
+                package = commit_delivery(request.job_dir, request.plugin, config_path=request.config_path)
+                delivery_status = package['context']['delivery']['completion']
             except (OSError,ValueError) as exc:
                 record_task_failures(request.job_dir,owner_stage='template',attempt_id=attempt_id,failures=[{
                     'task':package_task,'failure_owner':'delivery','task_status':'retryable' if isinstance(exc,OSError) else 'blocked',
@@ -526,22 +651,17 @@ def _run_job_locked(request: JobRunRequest, stages: Iterable[str] | None = None)
                                error='Archive pending; current images and workbook retained: '+str(exc))
             record_task_successes(request.job_dir,owner_stage='template',attempt_id=attempt_id,tasks=[{**package_task,'status':'success'}])
         # The summary projects this invocation separately from release readiness.
-        if completed_family:
-            final_status = _completed_family_status(release, run_had_failures=run_had_failures)
-        elif run_had_failures and not release:
-            final_status = "partial_success"
-        elif release.get("status") == "awaiting_review":
-            final_status = "awaiting_review"
-        elif run_had_failures or release.get("status") == "partial_success":
-            final_status = "partial_success"
-        else:
-            final_status = "success"
+        final_status = "partial_success" if delivery_status not in FINAL_DELIVERY_STATES and (
+            run_had_failures or release.get("status") == "partial_success"
+            or template_requested and (request.production or submit_ready_template)
+        ) else "success"
         return _finish(
             request,
             status=final_status,
             timings=timings,
             started=started,
             release=release,
+            delivery_status=delivery_status,
         )
     except FamilySelectionExceeded:
         if current_stage == 'fetch' and attempt_id:
@@ -584,6 +704,9 @@ def _run_job_locked(request: JobRunRequest, stages: Iterable[str] | None = None)
             pass
         record_progress(request.job_dir, "stage_failed", stage=current_stage, attempt_id=attempt_id, seconds=round(time.monotonic() - stage_started, 3), error=f"{type(exc).__name__}: {exc}")
         details = _error_details(exc)
+        from .status import exception_recovery
+        disposition,recovery=exception_recovery(exc,current_stage)
+        details.update(recovery)
         failure_statuses = [
             failure_task_status(row)
             for row in details.get("failures", [])
@@ -592,7 +715,7 @@ def _run_job_locked(request: JobRunRequest, stages: Iterable[str] | None = None)
         stage_task_status = (
             "retryable"
             if "retryable" in failure_statuses
-            else failure_task_status({"failure_owner": current_stage, "error": f"{type(exc).__name__}: {exc}"})
+            else disposition
         )
         add_error(
             request.job_dir,
@@ -614,7 +737,7 @@ def _run_job_locked(request: JobRunRequest, stages: Iterable[str] | None = None)
         raise
 
 
-def _run_stage(stage: str, *, request: JobRunRequest, attempt_id: str = "") -> Any:
+def _run_stage(stage: str, *, request: JobRunRequest, attempt_id: str = "", release=None) -> Any:
     job = request.job_dir
     plugin = request.plugin
     if stage not in PRODUCTION_STAGES:
@@ -627,17 +750,19 @@ def _run_stage(stage: str, *, request: JobRunRequest, attempt_id: str = "") -> A
 
         if request.resume and _fetch_current(job, plugin):
             ensure_run_scope(
-                job_dir=job, limit=request.limit, production=request.production, child_ids=request.child_ids,
+                job_dir=job, limit=request.limit, production=request.production, child_ids=request.child_ids, image_roles=request.image_roles,
             )
             return {"reused": True, "output_path": str(job / "source" / "product_family_v3.json")}
         source_children=request.work_children or request.child_ids
         result = fetch_family(job_dir=job, plugin=plugin, config_path=request.config_path,
-            limit_children=request.source_work_limit or (0 if request.production else request.limit),
+            limit_children=0 if request.production else request.limit,first_ready=request.first_ready_source,
             work_children=source_children,revalidate=not request.resume and not source_children,deadline_monotonic=request.deadline_monotonic)
         ensure_run_scope(
-            job_dir=job, limit=request.limit, production=request.production, child_ids=request.child_ids,
+            job_dir=job, limit=request.limit, production=request.production, child_ids=request.child_ids, image_roles=request.image_roles,
         )
-        if not request.work_children or set(request.work_children).intersection(c['asin'] for c in result['family']['children']):
+        # The initial scheduled family fetch persists sources. Each child unit verifies its own identity before use.
+        if (request.work_children and set(request.work_children).intersection(c['asin'] for c in result['family']['children'])
+                or not request.scheduled_unit and not request.work_children):
             assert_family_matches_plugin(job, plugin,work_children=request.work_children)
         return result
     if stage == "copy":
@@ -774,23 +899,13 @@ def _run_stage(stage: str, *, request: JobRunRequest, attempt_id: str = "") -> A
             deadline_monotonic=request.deadline_monotonic,
             task_selection=request.generation_tasks,
             all_generation_tasks=request.all_generation_tasks,work_children=request.work_children,required_only=request.required_only,work_roles=request.work_roles,
-        )
-    if stage == "qa":
-        from .image_qa import run_image_qa
-
-        return run_image_qa(
-            job_dir=job,work_children=request.work_children,required_only=request.required_only,
-            deadline_monotonic=request.deadline_monotonic,
-            plugin=plugin,
-            config_path=request.config_path,
-            workers=request.workers,
-            limit=0,
+            work_slots=request.work_slots,
         )
     if stage == "publish":
         from .publish import publish_approved_release
 
         return publish_approved_release(
-            job_dir=job,work_children=request.work_children,required_only=request.required_only,
+            job_dir=job,release=release,work_children=request.work_children,required_only=request.required_only,work_roles=request.work_roles,
             deadline_monotonic=request.deadline_monotonic,
             plugin=plugin,
             config_path=request.config_path,
@@ -801,18 +916,14 @@ def _run_stage(stage: str, *, request: JobRunRequest, attempt_id: str = "") -> A
         from .template_engine import build_template_plan
 
         return build_template_plan(
-            job_dir=job,
+            job_dir=job,release=release,
             plugin=plugin,
             config_path=request.config_path,
             write_excel=True if request.production else request.write_excel,
-            template_mode="submit_ready" if request.production else request.template_mode,
+            template_mode=request.template_mode or ("submit_ready" if request.production else ""),
+            allow_descriptive_blanks=request.production and request.execution_policy == 'progressive',
         )
     raise AssertionError(stage)
-
-
-def _completed_family_status(release: dict[str, Any], *, run_had_failures: bool) -> str:
-    from .release_manifest import release_order_complete
-    return "success" if release_order_complete(release) and not run_had_failures else "partial_success"
 
 
 def _selected_stages(stages: Iterable[str] | None) -> list[str]:
@@ -850,7 +961,7 @@ def _release_terminal_before_publish(release: dict[str, Any]) -> str:
         return ""
     if approved_release_rows(release):
         return ""
-    return "awaiting_review" if release.get("status") == "awaiting_review" else "partial_success"
+    return "partial_success"
 
 
 def _successful_task_records(result: Any, *, stage: str) -> list[dict[str, Any]]:
@@ -875,8 +986,17 @@ def _successful_task_records(result: Any, *, stage: str) -> list[dict[str, Any]]
     return successes
 
 
-def _task_failures(result: Any) -> list[dict[str, Any]]:
-    return [row for row in (result.get("failures") if isinstance(result, dict) else []) or [] if isinstance(row, dict)]
+def _task_failures(result: Any, *, children=()) -> list[dict[str, Any]]:
+    if not isinstance(result,dict):return []
+    failures=[row for row in result.get('failures') or [] if isinstance(row,dict)]
+    source=result.get('source') or {}
+    for row in source.get('child_fetch_errors') or []:
+        asin=row['asin']
+        if row.get('status')=='deferred' or children and asin not in children:continue
+        task={'logical_task_id':logical_task_id('fetch',child=asin),'input_revision_id':input_revision_id([source['request_identity'],asin]),
+              **(row.get('recovery') or {})}
+        failures.append({'task':task,'task_status':row.get('task_status','blocked'),'error':row['error']})
+    return failures
 
 
 def _stage_has_usable_output(stage: str, result: Any) -> bool:
@@ -938,8 +1058,9 @@ def _stage_input_revision(stage: str, request: JobRunRequest) -> str:
         "category_id": request.plugin.category_id,
         'work_children':list(request.work_children),'required_only':request.required_only,
     }
-    if request.work_roles and stage in {'brief','generate'}:payload['work_roles']=list(request.work_roles)
-    template_mode = "submit_ready" if request.production else request.template_mode
+    if request.work_roles and stage in {'brief','generate','publish'}:payload['work_roles']=list(request.work_roles)
+    if request.work_slots and stage=='generate':payload['work_slots']=request.work_slots
+    template_mode = request.template_mode or ("submit_ready" if request.production else "")
     if stage != "fetch":
         from .run_scope import scope_input_revision
 
@@ -965,7 +1086,7 @@ def _stage_input_revision(stage: str, request: JobRunRequest) -> str:
     elif stage == "download":
         from .run_scope import scoped_family_children
 
-        family = read_product_family(job)
+        family = read_product_family(job,source_snapshot=True)
         payload["inventory"] = [
             {
                 "child": str(child["asin"]),
@@ -1038,15 +1159,8 @@ def _stage_input_revision(stage: str, request: JobRunRequest) -> str:
         payload["image_prompts"] = _file_identity(job / "reports" / IMAGE_PROMPT_ARTIFACT)
         payload["policy"] = image_generation_policy_versions(request.plugin)
         payload['execution_scope'] = generation_scope(request.generation_tasks)
-    elif stage == "qa":
-        from .image_tasks import IMAGE_TASK_ARTIFACT
-        from .qa_evidence import QA_POLICY_VERSION
-        payload["image_tasks"] = _file_identity(job / "reports" / IMAGE_TASK_ARTIFACT)
-        payload["qa_policy"] = QA_POLICY_VERSION
-        from .vision_gemini_client import gemini_scope_execution_revision
-        payload["qa_model"] = gemini_scope_execution_revision("vision_qa")
     elif stage == "publish":
-        payload["release"] = _file_identity(job / "reports" / "release_manifest_v6.json")
+        payload["release"] = _file_identity(job / "reports" / RELEASE_ARTIFACT)
         payload["upload"] = request.upload
         payload["r2_prefix"] = job_data.get("r2_prefix")
     elif stage == "template":
@@ -1054,7 +1168,7 @@ def _stage_input_revision(stage: str, request: JobRunRequest) -> str:
         payload["template_mode"] = template_mode
         payload["family"] = _file_identity(job / "source" / "product_family_v3.json")
         payload["copy"] = _file_identity(job / "reports" / "copy_v1.json")
-        payload["release"] = _file_identity(job / "reports" / "release_manifest_v6.json")
+        payload["release"] = _file_identity(job / "reports" / RELEASE_ARTIFACT)
         payload["publish"] = _file_identity(job / "images" / "_r2_image_urls.csv")
         payload["job"] = job_data
     return input_revision_id(payload)
@@ -1073,7 +1187,6 @@ def _stage_artifact(stage: str, job: Path) -> tuple[str, Path]:
         "classify": ("final_source_intents_v2", job / "reports" / "final_source_intents_v2.jsonl"),
         "brief": ("image_prompts_v2", job / "reports" / IMAGE_PROMPT_ARTIFACT),
         "generate": ("imagegen_results_v3", job / "reports" / "imagegen_results_v3.json"),
-        "qa": ("qa_evidence_v5", job / "reports" / "qa_evidence_v5.jsonl"),
         "publish": ("r2_urls", job / "images" / "_r2_image_urls.csv"),
         "template": ("template_plan", job / "template" / "plan.json"),
     }
@@ -1096,17 +1209,15 @@ def _assert_plugin_supported(plugin: ProductPlugin) -> None:
 
 def _assert_production_entry_requirements(request: JobRunRequest, selected_stages: Iterable[str]) -> None:
     from .copy_writer import load_copy_writer_config
-    from .image_provider_routing import provider_order
     from .job import load_job
-    from .model_router import validate_routes
     from .paths import FACTORY_ROOT
-    from .template_runtime import load_template_env, resolve_template_path, template_job_with_defaults
+    from .template_runtime import load_template_env, normalize_template_mode, resolve_template_path, template_job_with_defaults
 
     if request.execution_policy not in {'strict', 'progressive'}:
         raise ProductionPipelineError('execution_policy must be strict or progressive')
     if request.execution_policy == 'progressive':
         # The same stage owners enforce prerequisites at the consuming boundary,
-        # after cache/local-result reuse; budgets/leases are enforced independently.
+        # The worker lease is checked independently of cache and local-result reuse.
         return
     stages = set(selected_stages)
     job = load_job(request.job_dir)
@@ -1117,10 +1228,10 @@ def _assert_production_entry_requirements(request: JobRunRequest, selected_stage
         str(job.get("config_path") or ""),
     )
     job = template_job_with_defaults(job, env=env)
-    if "template" in stages:
+    if "template" in stages and normalize_template_mode(request.template_mode or 'submit_ready') == 'submit_ready':
         from .template_engine import _assert_submit_ready_job_contract, TemplateEngineError
         family_path = request.job_dir / 'source' / 'product_family_v3.json'
-        child_count = len(read_product_family(request.job_dir)['family']['children']) if family_path.is_file() else None
+        child_count = len(read_product_family(request.job_dir,source_snapshot=True)['family']['children']) if family_path.is_file() else None
         try:
             _assert_submit_ready_job_contract(job, mode='submit_ready', child_count=child_count)
         except TemplateEngineError as exc:
@@ -1136,38 +1247,20 @@ def _assert_production_entry_requirements(request: JobRunRequest, selected_stage
         preflight = preflight_template_inputs(job_dir=request.job_dir,plugin=request.plugin,
             config_path=request.config_path,phase='business')
         if not request.dry_run:
-            write_json(request.job_dir/'reports/template_preflight_business.json',preflight)
+            write_json(request.job_dir/'reports/template_preflight_business.json',preflight, activation=True)
         if preflight['status'] != 'ready':
             raise ProductionPipelineError('Template business preflight blocked: '+ '; '.join(
                 r['message'] for r in preflight['audit'] if r['severity']=='error'))
     if "copy" in stages:
         copy_config = load_copy_writer_config(env)
         if not copy_config.enabled or not copy_config.api_key or not copy_config.model or not copy_config.base_url:
-            raise ProductionPipelineError("Production copy provider is disabled or incomplete")
-    scopes = ['visual_planning'] if stages & {'classify', 'brief'} else []
-    if 'qa' in stages:
-        scopes.append('vision_qa')
-    if scopes:
-        route_errors, _ = validate_routes(require_smoke=False, required_scopes=tuple(scopes))
-        if route_errors:
-            raise ProductionPipelineError("Production model routing is invalid before new requests: " + "; ".join(str(row.get("error") or "") for row in route_errors))
-    if "generate" in stages and not request.dry_run:
-        # Candidate currentness can finish local transactions; previews must not call it.
-        reusable = False
-        if request.resume:
-            try:
-                from .image_generation import generation_artifacts_current
-                reusable = generation_artifacts_current(request.job_dir, request.plugin)
-            except Exception:
-                reusable = False
-        if not reusable and not provider_order(request.plugin):
-            raise ProductionPipelineError(f"Production has no image provider allowed for {request.plugin.category_id}")
+            raise ProductionPipelineError("Production copy provider is disabled or incomplete",stage='copy',reason_code='configuration_failure',request_outcome='not_sent')
     if "publish" in stages and request.upload:
         from .publish import PublishError, publish_upload_config
         try:
             publish_upload_config({**env, **{k: v for k, v in os.environ.items() if v.strip()}})
         except PublishError as exc:
-            raise ProductionPipelineError(f"Production upload configuration is invalid: {exc}") from exc
+            raise ProductionPipelineError(f"Production upload configuration is invalid: {exc}",stage='publish',reason_code='configuration_failure',request_outcome='not_sent') from exc
 
 
 def _finish(
@@ -1178,17 +1271,29 @@ def _finish(
     started: float,
     release: dict[str, Any],
     error: str = '',
+    delivery_status: str = '',
 ) -> dict[str, Any]:
+    state = load_status(request.job_dir)
+    from datetime import datetime
+    invocation_start=time.time()-(time.monotonic()-started)
+    current_errors=[]
+    for task in (state.get('tasks') or {}).values():
+        try:current=datetime.fromisoformat(task.get('updated_at','')).timestamp()>=invocation_start
+        except (ValueError,TypeError):current=False
+        if current and task.get('status') in {'blocked','retryable','review'} and task.get('error'):
+            current_errors.append(str(task['error']))
+    error=' | '.join(dict.fromkeys(([error] if error else [])+current_errors))
     if request.scheduled_unit and request.work_children:
         # Per-unit progress is not a second whole-family status snapshot. The
         # outer invocation performs the expensive full inventory exactly once.
         return {'workflow_status':status,'error':error,'timings':timings,
                 'required_image_roles_ready':release.get('status')=='success' and (release.get('production_task_completion') or {}).get('status')=='success'}
-    summary = _write_summary(request, status=status, timings=timings, started=started, release=release, error=error)
+    summary = _write_summary(request, status=status, timings=timings, started=started, release=release,
+                             error=error, delivery_status=delivery_status)
     actual = finish_run_state(request.job_dir, str(summary["workflow_status"]))
     if actual != summary["workflow_status"]:
         summary["workflow_status"] = actual
-        write_json(request.job_dir / "reports" / "production_summary_v3.json", summary)
+        write_json(request.job_dir / "reports" / "production_summary_v3.json", summary, activation=True)
     return summary
 
 
@@ -1200,10 +1305,11 @@ def _write_summary(
     started: float,
     release: dict[str, Any],
     error: str = "",
+    delivery_status: str = "",
 ) -> dict[str, Any]:
     state = load_status(request.job_dir)
     # A stage-only resume (for example brief/copy) may not carry the release
-    # object in memory even though current image and QA artifacts already
+    # object in memory even though current image artifacts already
     # exist.  Summaries must project the current artifacts, not the last
     # invocation's local argument, otherwise candidate_count can regress to 0.
     effective_release = release
@@ -1225,7 +1331,7 @@ def _write_summary(
             roles = {(row["child"], row["role"]) for row in tasks}
             if roles == {(row.get("child"), row.get("role")) for row in release_rows}:
                 for row in tasks:
-                    for stage in ("brief", "generate", "qa", "publish"):
+                    for stage in ("brief", "generate", "publish"):
                         key = logical_task_id(stage, child=row["child"], role=row["role"])
                         current_image_tasks[key] = {row["input_revision_id"]} if stage == "generate" else None
                 if image_prompts_current(request.job_dir, request.plugin):
@@ -1242,40 +1348,57 @@ def _write_summary(
     except Exception:
         current_image_tasks = {}
     task_status_counts: dict[str, int] = {}
+    image_delivery = []
+    candidates = {(r['child'], r['role']): r for r in release_rows
+                  if r.get('child') and r.get('role') and r.get('candidate_sha256')}
+    folder = None
     for row in (state.get("tasks") or {}).values():
         if not isinstance(row, dict):
             continue
         owner = str(row.get("owner_stage") or "")
+        if owner not in PRODUCTION_STAGES:
+            continue
         key = str(row.get("logical_task_id") or "")
-        if current_image_tasks and owner in {"brief", "generate", "qa", "publish"} and key != logical_task_id(owner):
+        task_status = str(row.get("status") or "unknown")
+        if (owner == 'generate' and task_status == 'success' and key.count(':') == 2
+                and row.get('candidate_sha256') and (row.get('local_delivery_path') or row.get('local_export_error'))):
+            _, child, role = key.split(':', 2)
+            candidate = candidates.get((child, role), {})
+            if candidate.get('candidate_sha256') == row['candidate_sha256']:
+                from .publish import export_family_folder, local_delivery_current
+                if folder is None:
+                    try:
+                        folder = export_family_folder(request.job_dir, read_product_family(request.job_dir, source_snapshot=True)['family'])
+                    except (OSError, ValueError, KeyError, RuntimeError):
+                        folder = ''
+                entry = {'child': child, 'role': role, 'candidate_sha256': row['candidate_sha256']}
+                if folder and local_delivery_current(request.job_dir, folder, candidate, row):
+                    entry['local_delivery_path'] = row['local_delivery_path']
+                else:
+                    entry['local_export_error'] = row.get('local_export_error') or 'Local export path or content differs from the bound candidate'
+                image_delivery.append(entry)
+        if current_image_tasks and owner in {"brief", "generate", "publish"} and key != logical_task_id(owner):
             if key not in current_image_tasks:
                 continue
             revisions = current_image_tasks[key]
             if revisions is not None and row.get("input_revision_id") not in revisions:
                 continue
-        task_status = str(row.get("status") or "unknown")
         task_status_counts[task_status] = task_status_counts.get(task_status, 0) + 1
     active_failure_count = sum(
         task_status_counts.get(name, 0)
         for name in ("blocked", "retryable", "review")
     )
-    qa_decision_counts: dict[str, int] = {}
-    for row in release_rows:
-        if not str(row.get("candidate_sha256") or ""):
-            continue
-        decision = str(row.get("automatic_decision") or "")
-        if decision:
-            qa_decision_counts[decision] = qa_decision_counts.get(decision, 0) + 1
     candidate_count = sum(bool(row.get("candidate_sha256")) for row in release_rows)
-    template_status = _current_template_status(request.job_dir, state)
+    template_status = _current_template_status(request, state, effective_release or None)
     publish_stage = (state.get("stages") or {}).get("publish")
     publish_ran = (
         isinstance(publish_stage, dict)
         and str(publish_stage.get("status") or "") in {"success", "partial_success", "failed"}
     )
     publish_mode = _publish_mode(request.job_dir, publish_ran=publish_ran)
-    source_scope = _source_scope_counts(request)
-    missing_candidate_count = max(0, len(release_rows) - candidate_count)
+    source_scope = _source_scope_counts(request, None if effective_release.get('execution_view') else effective_release.get('source_inventory_coverage'))
+    required_progress = effective_release.get('production_task_completion', {}).get('required', {})
+    missing_candidate_count = len(release_rows) - candidate_count + required_progress.get('not_formed_count', 0)
     stage_rows = state.get("stages") if isinstance(state.get("stages"), dict) else {}
     image_started = bool(release_rows) or any(name in stage_rows for name in ('brief', 'generate'))
     missing_children, image_scope_error = [], ''
@@ -1288,7 +1411,8 @@ def _write_summary(
             image_scope_error = str(exc)[:300]
     image_completion_status = (
         'not_run' if not image_started else 'incomplete'
-        if missing_candidate_count or missing_children or image_scope_error or not release_rows else 'success'
+        if missing_candidate_count or missing_children or image_scope_error or not release_rows
+        or (release.get('production_task_completion') or {}).get('frozen_inventory_complete') is False else 'success'
     )
     completed_stages = [
         stage for stage in PRODUCTION_STAGES
@@ -1300,22 +1424,24 @@ def _write_summary(
         if stage not in completed_stages:
             break
         completed_through_stage = stage
-    downstream_ran = any(stage in timings for stage in ('qa', 'publish', 'template'))
+    downstream_ran = any(stage in timings for stage in ('publish', 'template'))
+    formal_template_ran = request.production and 'template' in timings
     workflow_status = (
         "partial_success"
         if (
-            status == "success"
+            status == "success" and delivery_status not in FINAL_DELIVERY_STATES
             and (
                 active_failure_count
                 or (image_started and image_completion_status == 'incomplete')
                 or ('generate' in timings and source_scope['source_unresolved_count'])
                 or (downstream_ran and str(effective_release.get("status") or "") in {"failed", "partial_success"})
                 or ('template' in timings and 'template' not in completed_stages)
+                or (formal_template_ran and delivery_status not in FINAL_DELIVERY_STATES)
             )
         )
         or (
-            'template' in timings and template_status in {"draft_with_blockers", "submit_ready_blocked"}
-            and status not in {"failed", "awaiting_review"}
+            'template' in timings and template_status in {"draft_with_blockers", "submit_ready_blocked", "stale", "missing", "invalid"}
+            and status != "failed"
         )
         else status
     )
@@ -1328,7 +1454,8 @@ def _write_summary(
         artifact = request.job_dir / 'reports/imagegen_results_v3.json'
         stage_record = stage_rows.get('generate') or {}
         if artifact.is_file() and file_sha256(artifact) == (stage_record.get('artifact') or {}).get('sha256'):
-            execution = read_json(artifact).get('execution') or {}
+            generated = read_json(artifact)
+            execution = generated.get('execution') or {}
             if (execution.get('attempt_id') == stage_record.get('attempt_id')
                     and execution.get('selection_sha256') == expected_scope['selection_sha256']):
                 generation_invocation = execution
@@ -1350,6 +1477,7 @@ def _write_summary(
         "duration_seconds": round(time.monotonic() - started, 3),
         "invocation_duration_seconds": round(time.monotonic() - started, 3),
         'generation_invocation':generation_invocation,
+        'image_delivery':image_delivery,
         "stage_times": timings,
         **cumulative,
         "release_status": str(effective_release.get("status") or "not_run"),
@@ -1360,26 +1488,28 @@ def _write_summary(
         "planned_image_scope_error": image_scope_error if image_started else '',
         "publish_mode": publish_mode,
         "template_status": template_status,
+        "delivery_status": delivery_status or ("incomplete" if formal_template_ran else "not_run"),
         "workflow_reason": ('selected_generation_completed_whole_job_incomplete' if not error and image_completion_status=='incomplete'
                             and (generation_invocation or {}).get('mode')=='selected' and generation_invocation.get('status')=='success' else 'selected_stages_completed_downstream_not_requested'
                             if not error and workflow_status == 'success' and completed_stages and not downstream_ran
+                            else 'formal_delivery_incomplete' if formal_template_ran and not error
+                            and workflow_status == 'partial_success' and delivery_status not in FINAL_DELIVERY_STATES
                             else _summary_status_reason(workflow_status, effective_release, error)),
         "candidate_count": candidate_count,
-        "qa_decision_counts": qa_decision_counts,
         **source_scope,
         "task_status_counts": task_status_counts,
         "task_scope_status": task_scope_status,
         "active_task_failure_count": active_failure_count,
         "error": error,
     }
-    write_json(request.job_dir / "reports" / "production_summary_v3.json", summary)
+    write_json(request.job_dir / "reports" / "production_summary_v3.json", summary, activation=True)
     return summary
 
 
 def image_pipeline_boundaries(rows: list[dict], *, assets=()) -> dict[str, int]:
     """Independent dimensions, NOT additive phases or permission for another POST."""
     counts=dict(planning_blocked=0,candidate_ready=0,stored_candidate=0,received_only=0,remote_unknown=0,request_unresolved=0,
-                operator_disposition=0,local_recovery=0,generation_pending=0,awaiting_qa=0,approved=0)
+                operator_disposition=0,local_recovery=0,generation_pending=0,approved=0)
     inventory={(r['child'],r['role']):r for r in assets}
     current={(r.get('child'),r.get('role')):r for r in rows}
     for key in set(inventory)|set(current):
@@ -1388,11 +1518,12 @@ def image_pipeline_boundaries(rows: list[dict], *, assets=()) -> dict[str, int]:
         received=bool(asset.get('native_files') or recovery.get('next_action')=='finalize_saved_response')
         unknown=bool(asset.get('remote_unknown_requests') or row.get('request_outcome')=='unknown' or recovery.get('reason_code')=='remote_result_unknown')
         flags=dict(planning_blocked=row.get('formation_status')=='blocked',candidate_ready=bool(row.get('candidate_sha256')),
-            stored_candidate=stored,received_only=received and not stored,remote_unknown=unknown,
-            request_unresolved=bool(asset.get('unresolved_requests') or unknown),
-            operator_disposition=row.get('task_state')=='review',local_recovery=received and not stored,
-            generation_pending=row.get('formation_status')=='ready' and not (stored or received or unknown or asset.get('request_records') or row.get('task_state')=='review'),
-            awaiting_qa=row.get('final_decision') in {'awaiting_qa','awaiting_review'},approved=row.get('final_decision')=='approved')
+            stored_candidate=stored,received_only=received and not stored,remote_unknown=unknown and not row.get('candidate_sha256'),
+            request_unresolved=not row.get('candidate_sha256') and bool(asset.get('unresolved_requests') or unknown),
+            operator_disposition=row.get('task_state')=='review',local_recovery=(received or row.get('final_decision')=='recover_local') and not stored,
+            generation_pending=row.get('formation_status')=='ready' and row.get('final_decision','awaiting_generation')=='awaiting_generation'
+                and not (stored or received or unknown or asset.get('unresolved_requests') or row.get('task_state')=='review'),
+            approved=row.get('final_decision')=='approved')
         for name,value in flags.items():counts[name]+=int(value)
     return counts
 
@@ -1466,8 +1597,7 @@ def _run_environment(request: JobRunRequest, selected: list[str]) -> dict[str, A
                    for folder in ('core', 'products', 'schemas')
                    for path in sorted((FACTORY_ROOT / folder).rglob('*'))
                    if path.is_file() and path.suffix in {'.py', '.json', '.yaml', '.yml'}}
-        for path in [*FACTORY_ROOT.glob('*.py'), FACTORY_ROOT / 'scripts/factory.py',
-                     FACTORY_ROOT / 'scripts/sam31_region_worker.py']:
+        for path in [*FACTORY_ROOT.glob('*.py'), FACTORY_ROOT / 'scripts/factory.py']:
             if path.is_file():
                 sources[path.relative_to(FACTORY_ROOT).as_posix()] = file_sha256(path)
         result['source_files'] = sources
@@ -1491,10 +1621,8 @@ def _run_environment(request: JobRunRequest, selected: list[str]) -> dict[str, A
         result['configured_limits'] = {key: os.environ[key] for key in keys if key in os.environ}
         from .image_generation import image_generation_policy_versions, _generation_execution_revision
         from .image_provider_routing import provider_order
-        from .product_region import region_runtime_binding
         result['image_policies'] = image_generation_policy_versions(request.plugin)
         result['generation_execution_revision'] = _generation_execution_revision(provider_order(request.plugin))
-        result['sam_runtime'] = region_runtime_binding()
         result['packages'] = {}
         for package in ('Pillow', 'numpy', 'requests', 'psutil', 'jsonschema'):
             try:
@@ -1522,41 +1650,49 @@ def _publish_mode(job_dir: Path, *, publish_ran: bool) -> str:
     return "local_export_only"
 
 
-def _source_scope_counts(request: JobRunRequest) -> dict[str, Any]:
+def _source_scope_counts(request: JobRunRequest, coverage=None) -> dict[str, Any]:
     try:
         from .image_tasks import read_image_tasks
         from .release_manifest import source_inventory_coverage
         task_error = ''
-        try:
-            tasks = read_image_tasks(request.job_dir, category_id=request.plugin.category_id).get("tasks") or []
-        except Exception as exc:
-            tasks, task_error = [], str(exc)[:300]
-        coverage = source_inventory_coverage(job_path=request.job_dir, plugin=request.plugin, tasks=tasks)
+        if coverage is None:
+            try:
+                tasks = read_image_tasks(request.job_dir, category_id=request.plugin.category_id).get("tasks") or []
+            except Exception as exc:
+                tasks, task_error = [], str(exc)[:300]
+            coverage = source_inventory_coverage(job_path=request.job_dir, plugin=request.plugin, tasks=tasks)
         if coverage['authority_errors']:
             raise ValueError('; '.join(coverage['authority_errors']))
         return {'source_scope_status': 'classified_tasks_unavailable' if task_error else 'current',
                 'source_task_error': task_error, 'source_input_count': coverage['source_count'],
                 'source_excluded_count': coverage['excluded_count'],
                 'source_unresolved_count': coverage['unresolved_count'],
-                'classified_not_selected_count': sum(row['status'] == 'classified_not_selected' for row in coverage['rows'])}
+                'source_outside_selection_count': sum(row['status'] == 'outside_slot_selection' for row in coverage['rows'])}
     except Exception as exc:
         return {'source_scope_status': 'unavailable', 'source_scope_error': str(exc)[:300],
                 'source_input_count': None, 'source_excluded_count': None,
-                'source_unresolved_count': None, 'classified_not_selected_count': None}
+                'source_unresolved_count': None, 'source_outside_selection_count': None}
 
 
-def _current_template_status(job_dir: Path, state: dict[str, Any]) -> str:
+def _current_template_status(request: JobRunRequest, state: dict[str, Any], release=None) -> str:
     stage = (state.get("stages") or {}).get("template")
     if not isinstance(stage, dict) or stage.get("status") not in {"success", "partial_success"}:
         return "not_run"
-    path = Path(job_dir) / "template" / "plan.json"
+    path = request.job_dir / "template" / "plan.json"
     if not path.is_file():
         return "missing"
     try:
         plan = read_json(path)
-    except Exception:
+        label = str(plan.get('artifact_state') or 'invalid') if isinstance(plan, dict) else 'invalid'
+        from .template_runtime import FINAL_TEMPLATE_STATES
+        if label in FINAL_TEMPLATE_STATES:
+            from .template_contract import template_plan_current
+            if not template_plan_current(job_dir=request.job_dir, plugin=request.plugin, config_path=request.config_path,
+                                         mode='submit_ready', write_excel=True,release=release):
+                return 'stale'
+        return label
+    except (OSError, ValueError, KeyError, RuntimeError, TypeError):
         return "invalid"
-    return str(plan.get("artifact_state") or "invalid") if isinstance(plan, dict) else "invalid"
 
 
 def _summary_status_reason(status: str, release: dict[str, Any], error: str) -> str:
@@ -1570,14 +1706,10 @@ def _summary_status_reason(status: str, release: dict[str, Any], error: str) -> 
     }
     if decisions & {"blocked_task", "blocked_candidate"}:
         return "image_tasks_or_candidates_blocked"
-    if decisions & {"blocked_auto", "rejected_human"}:
-        return "qa_or_human_review_rejected_candidates"
     if int(completion.get("terminal_nonapproved_count") or 0):
         return "release_has_terminal_nonapproved_tasks"
     if completion.get("active_tasks"):
-        return "awaiting_human_review"
+        return "image_generation_incomplete"
     if status == "partial_success":
         return "selected_stages_completed_with_task_failures"
-    if status == "awaiting_review":
-        return "awaiting_human_review"
     return "completed" if status == "success" else status

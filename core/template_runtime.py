@@ -8,6 +8,8 @@ from typing import Any
 
 from .io import environment_values as load_template_env
 
+FINAL_TEMPLATE_STATES = frozenset({'submit_ready', 'delivery_with_warnings'})
+
 
 def normalize_template_mode(value: str) -> str:
     text = str(value or "").strip().lower().replace("-", "_")
@@ -22,6 +24,11 @@ def template_mode(env: dict[str, str], explicit: str = "") -> str:
     return normalize_template_mode(
         explicit or env.get("AMAZON_FACTORY_TEMPLATE_MODE") or env.get("TEMPLATE_MODE") or "draft"
     )
+
+
+def template_output_path(job: Path, product_type: str, seed_asin: str, *, mode: str) -> Path:
+    prefix = "draft" if mode == "draft" else "filled"
+    return job / "template" / f"{prefix}_{product_type}_{seed_asin}.xlsm"
 
 
 def resolve_template_path(

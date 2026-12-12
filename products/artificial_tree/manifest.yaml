@@ -83,6 +83,7 @@ extractors:
       - Product Dimensions
       - Item Dimensions
       - Item Dimensions L x W x H
+      - Item Dimensions D x W x H
     pot_material:
       - Pot Material
       - Planter Material
@@ -105,6 +106,9 @@ category_match:
     - artificial plant
     - faux tree
     - faux plant
+    - faux silk plant
+    - artificial shrub
+    - fake evergreen shrub
     - fake tree
     - fake plant
     - artificial olive tree
@@ -157,7 +161,7 @@ image_generation:
     - Preserve the child-specific lit or unlit state. For an unlit tree, omit applied lights when removing the person or separate string would imply built-in lights. Independent room lighting and evidenced pre-lit variants remain valid.
     - Distinguish sold tree quantity from branch tips, lights and assembly sections; repeated detail or installation views are not extra sold trees.
     - Retain visible tree-to-support attachment and accessory proportions; a ground spike is not a floor-standing foot.
-    - Lighting, branch density, flocking and assembly claims require their own evidence. Absent optional attributes do not block unrelated images; use no bed-frame structure or bedding rules for trees.
+    - Lighting, branch density, flocking and assembly claims require their own evidence. Omit an unverified claim and continue the supported images.
   main_image_policy: white_background
   template_image_role_order: [main, scene, func, size]
   structure_invariants:
@@ -169,27 +173,27 @@ image_generation:
   replaceable_staging:
     - target_id: room.wall
       physical_scope: Non-sold room wall surfaces
-      roles: [main, scene, func, size]
+      roles: [scene, func, size]
       environment_modes: [designed_environment]
       non_sold_required: true
     - target_id: room.floor
       physical_scope: Non-sold room floor or rug surfaces
-      roles: [main, scene, func, size]
+      roles: [scene, func, size]
       environment_modes: [designed_environment]
       non_sold_required: true
     - target_id: landscape.ground
       physical_scope: Non-sold ground or landscape background; excludes the sold support or stake
-      roles: [main, scene, func, size]
+      roles: [scene, func, size]
       environment_modes: [designed_environment]
       non_sold_required: true
     - target_id: decor.furniture
       physical_scope: Independent non-sold furniture
-      roles: [main, scene, func, size]
+      roles: [scene, func, size]
       environment_modes: [designed_environment]
       non_sold_required: true
     - target_id: decor.loose_props
       physical_scope: Independent non-sold decorative props and wall decor
-      roles: [main, scene, func, size]
+      roles: [scene, func, size]
       environment_modes: [designed_environment]
       non_sold_required: true
   forbidden_additions:
@@ -215,6 +219,4 @@ image_generation:
     scene:
       - Preserve the evidenced sold support and installation; a separate non-sold decorative container may be restyled without implying it is included or concealing a required support demonstration
     size:
-      - Preserve confirmed height and width dimensions
-    func:
-      - Show only source-supported branch, material, or installation features
+      - Preserve the measured spans of the pictured product, part and state

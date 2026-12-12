@@ -74,17 +74,19 @@ def record_provider_run_result(provider: str, status: str, *, threshold: int = 2
     with _RUN_CIRCUIT_LOCK:
         if normalized == "success":
             _RUN_TRANSIENT_FAILURES.pop(key, None)
+            _RUN_PROBE_USED.discard(key)
             if key in _RUN_RETRY_AT:
                 _RUN_OPEN_CIRCUITS.discard(key)
                 _RUN_RETRY_AT.pop(key, None)
             return key in _RUN_OPEN_CIRCUITS
-        if normalized not in {"timeout_failure", "transport_failure"}:
+        if normalized not in {"timeout_failure", "transport_failure", "payment_failure"}:
             return key in _RUN_OPEN_CIRCUITS
         failures = int(_RUN_TRANSIENT_FAILURES.get(key) or 0) + 1
         _RUN_TRANSIENT_FAILURES[key] = failures
-        if failures >= max(1, int(threshold)):
+        if failures >= (1 if normalized == 'payment_failure' else max(1, int(threshold))):
             _RUN_OPEN_CIRCUITS.add(key)
-            _RUN_RETRY_AT.setdefault(key, time.monotonic() + 180.0)
+            _RUN_RETRY_AT[key] = time.monotonic() + 180.0
+            _RUN_PROBE_USED.discard(key)
         return key in _RUN_OPEN_CIRCUITS
 
 
@@ -98,6 +100,7 @@ def record_model_call_event(
     error: str = "",
     configuration_revision: str = "",
     attempt_id: str = "",
+    retry_at: float = 0,
 ) -> None:
     """Record model endpoint health in one project-level 30-day ledger."""
 
@@ -142,6 +145,8 @@ def record_model_call_event(
             entry[f"{statuses_key(status)}"] = int(entry.get(statuses_key(status)) or 0) + 1
         if error:
             entry["last_error"] = str(error)[:500]
+        if retry_at and retry_at>=entry.get('retry_at',0):
+            entry.update(retry_at=retry_at,refusal_id=attempt_id)
         events = entry.get("recent_events")
         if not isinstance(events, list):
             events = []
@@ -183,15 +188,15 @@ def model_provider_cooldown_active(*, scope: str, provider: str, model: str, now
         return False
     if status in {"auth_failure", "configuration_failure", "model_not_found", "request_failure"}:
         default, env_key = 3600.0, "AMAZON_FACTORY_PROVIDER_CONFIG_COOLDOWN_SECONDS"
-    elif status in {"timeout_failure", "transport_failure", "rate_limit_failure"}:
+    elif status in {"timeout_failure", "transport_failure", "rate_limit_failure", "payment_failure"}:
         recent = entry.get("recent_events") if isinstance(entry.get("recent_events"), list) else []
         consecutive_transient = 0
         for event in reversed(recent):
             event_status = str(event.get("status") or "") if isinstance(event, dict) else ""
-            if event_status not in {"timeout_failure", "transport_failure", "rate_limit_failure"}:
+            if event_status not in {"timeout_failure", "transport_failure", "rate_limit_failure", "payment_failure"}:
                 break
             consecutive_transient += 1
-        if consecutive_transient < 2:
+        if consecutive_transient < (1 if status == 'payment_failure' else 2):
             return False
         default, env_key = 180.0, "AMAZON_FACTORY_PROVIDER_TRANSIENT_COOLDOWN_SECONDS"
     else:
@@ -216,8 +221,24 @@ def model_health_scores(*,scope,providers):
         except (KeyError,ValueError):age=float('inf')
         if age>(3600 if status in {'configuration_failure','auth_failure','model_not_found'} else 180):
             result[provider]=0.0;continue
-        result[provider]=-5.0 if status in {'configuration_failure','auth_failure','model_not_found'} else -1.0 if status in {'timeout_failure','transport_failure','rate_limit_failure'} else 0.0
+        result[provider]=-5.0 if status in {'configuration_failure','auth_failure','model_not_found'} else -1.0 if status in {'timeout_failure','transport_failure','rate_limit_failure','payment_failure'} else 0.0
     return result
+
+
+def _image_gateway_wait_until(row):
+    return max(row.get('retry_at', 0), row.get('probe_until', 0))
+
+
+def current_image_gateway_waits(keys):
+    if not keys:
+        return {}
+    try:
+        entries = read_json(model_call_health_ledger_path()).get('entries', {})
+    except FileNotFoundError:
+        entries = {}
+    except (OSError, ValueError):
+        return {}  # Keep the last known delay if the live ledger is temporarily unreadable.
+    return {key: _image_gateway_wait_until(entries.get(key, {})) for key in keys}
 
 
 @contextmanager
@@ -240,9 +261,11 @@ def image_gateway_attempt(endpoint: str):
     with _LOCK, process_file_lock(path.with_suffix('.lock')):
         data=ledger(); row=data.setdefault('entries',{}).setdefault(key,{})
         now=time.time()
-        if row.get('retry_at',0)>now or row.get('probe_until',0)>now:
+        retry_at = _image_gateway_wait_until(row)
+        if retry_at > now:
             exc = ProviderQueueUnavailable('image_gateway', 'Shared image gateway is cooling down or has an active half-open probe')
-            exc.retry_at = max(row.get('retry_at', 0), row.get('probe_until', 0))
+            exc.retry_at = retry_at
+            exc.retry_routes = ((key, retry_at),)
             raise exc
         if row.get('failures_in_sequence',0)>=2:
             row.update(probe_token=token,probe_until=now+600)
@@ -272,7 +295,7 @@ def model_status_from_exception(exc: Exception, detail: str = "") -> str:
     text = f"{type(exc).__name__}: {exc} {detail}".lower()
     code = exc.code if isinstance(exc, urllib.error.HTTPError) else 0
     if code == 402:
-        return "configuration_failure"
+        return "payment_failure"
     if code == 404 or "model_not_found" in text or "model not found" in text:
         return "model_not_found"
     if "401" in text or "403" in text or "unauthorized" in text or "forbidden" in text:
@@ -299,6 +322,6 @@ def _attempt_statuses() -> set[str]:
 def _failure_statuses() -> set[str]:
     return {
         "auth_failure", "configuration_failure", "model_not_found", "request_failure",
-        "rate_limit_failure", "timeout_failure", "transport_failure", "content_failure",
+        "rate_limit_failure", "timeout_failure", "transport_failure", "payment_failure", "content_failure",
         "validation_failure",
     }

@@ -48,9 +48,10 @@ def runtime_presence(job_dir: str | Path, state: dict) -> dict:
         with job_run_lock(job_dir):active=False
     except JobLockError:active=True
     from datetime import datetime,timezone
+    from .release_manifest import RELEASE_ARTIFACT
     reports=Path(job_dir)/'reports'
-    times={name:(reports/name).stat().st_mtime for name in ('production_summary_v3.json','release_manifest_v6.json',
-        'image_tasks_v13.jsonl','visual_design_kits_v20.jsonl') if (reports/name).is_file()}
+    times={name:(reports/name).stat().st_mtime for name in ('production_summary_v3.json',RELEASE_ARTIFACT,
+        'image_tasks_v13.jsonl','visual_design_kits_v21.jsonl') if (reports/name).is_file()}
     candidate_time=max((p.stat().st_mtime for p in (reports/'candidate_manifests').glob('*/*/*/candidate*.json')),default=0)
     if candidate_time:times['latest_candidate_manifest']=candidate_time
     return {'runtime_observed_at':utc_now(),'production_lock_held':active,
@@ -81,7 +82,7 @@ def load_status(job_dir: str | Path) -> dict[str, Any]:
             "Historical jobs are evidence only and are not migrated."
         )
     try:
-        validate_data(data, "job_state.schema.json", label=str(path))
+        validate_data(data, "job_state.schema.json", label=str(path), parsed_json=True)
     except SchemaValidationError as exc:
         raise JobStateError(f"Invalid current job state in {path}; create a new job: {exc}") from exc
     return data
@@ -121,7 +122,7 @@ def mark_interrupted_running(job_dir: str | Path, *, reason: str) -> list[str]:
                 "created_at": now,
             })
             validate_data(data, "job_state.schema.json", label="recovered job state")
-            write_json(status_path(job_dir), data)
+            write_json(status_path(job_dir), data, activation=True)
     return sorted(set(interrupted))
 
 
@@ -163,7 +164,7 @@ def record_generation_scope(job_dir: str | Path, scope: dict[str, Any], *, allow
             data['generation_execution_scope'] = scope
             data['updated_at'] = utc_now()
             validate_data(data, 'job_state.schema.json', label='generation execution scope')
-            write_json(status_path(job_dir), data)
+            write_json(status_path(job_dir), data, activation=True)
 
 
 def begin_run(job_dir: str | Path) -> None:
@@ -173,7 +174,7 @@ def begin_run(job_dir: str | Path) -> None:
         data["status"] = "running"
         data.pop("status_reason", None)
         data["updated_at"] = now
-        write_json(status_path(job_dir), data)
+        write_json(status_path(job_dir), data, activation=True)
 
 
 def finish_run_state(
@@ -202,7 +203,7 @@ def finish_run_state(
             data["status_reason"] = reason
         else:
             data.pop("status_reason", None)
-        write_json(status_path(job_dir), data)
+        write_json(status_path(job_dir), data, activation=True)
         return actual
 
 
@@ -222,7 +223,7 @@ def start_stage(job_dir: str | Path, stage: str, *, attempt_id: str, input_revis
         data["stage"] = stage
         data["status"] = "running"
         data["updated_at"] = now
-        write_json(status_path(job_dir), data)
+        write_json(status_path(job_dir), data, activation=True)
 
 
 def mark_stage(
@@ -261,7 +262,7 @@ def mark_stage(
         data.setdefault("stages", {})[stage] = record
         data["stage"] = stage
         data["updated_at"] = now
-        write_json(status_path(job_dir), data)
+        write_json(status_path(job_dir), data, activation=True)
 
 
 def record_task_successes(
@@ -291,7 +292,7 @@ def record_task_successes(
             )
             _resolve_task_errors(data, logical_id=logical_id, successful_revision_id=revision_id, now=now)
         data["updated_at"] = now
-        write_json(status_path(job_dir), data)
+        write_json(status_path(job_dir), data, activation=True)
 
 
 def record_task_failures(
@@ -335,7 +336,7 @@ def record_task_failures(
                 now=now,
             )
         data["updated_at"] = now
-        write_json(status_path(job_dir), data)
+        write_json(status_path(job_dir), data, activation=True)
 
 
 def add_error(
@@ -407,6 +408,7 @@ def add_error(
                 attempt_id=attempt_id,
                 now=now,
                 error=message,
+                metadata=_task_runtime_metadata(payload),
             )
             _append_active_error(
                 data,
@@ -428,7 +430,7 @@ def add_error(
         data["stage"] = stage
         data["status"] = "failed"
         data["updated_at"] = now
-        write_json(status_path(job_dir), data)
+        write_json(status_path(job_dir), data, activation=True)
 
 
 def add_warning(job_dir: str | Path, stage: str, message: str) -> None:
@@ -436,7 +438,7 @@ def add_warning(job_dir: str | Path, stage: str, message: str) -> None:
         data = load_status(job_dir)
         data.setdefault("warnings", []).append({"stage": stage, "message": message, "at": utc_now()})
         data["updated_at"] = utc_now()
-        write_json(status_path(job_dir), data)
+        write_json(status_path(job_dir), data, activation=True)
 
 
 def _required_task_identity(row: dict[str, Any]) -> tuple[str, str]:
@@ -458,29 +460,87 @@ def task_record_current(job_dir: str | Path, logical_id: str, revision_id: str) 
 
 
 def _task_runtime_metadata(row: dict[str, Any]) -> dict[str, Any]:
-    # Paths, prompt traces, provider identity, and attempt diagnostics belong
-    # to CandidateManifestV5. Job state only tracks task recovery semantics.
+    # The candidate manifest owns image provenance. Task state records delivery and recovery.
     allowed = {
-        "transport_attempt", "provider_attempts", "candidate_revision",
-        "candidate_sha256", "execution_revision",
-        "request_outcome", "request_audit", "reason_code", "next_action", "resume_condition", "remote_request_allowed",
+        "transport_attempt", "provider_attempts", "candidate_revision", "storage_receipt_dir",
+        "candidate_sha256", "execution_revision", "local_delivery_path", "local_export_error",
+        "receipt_id", "receipt_key", "retry_at", "request_outcome", "request_audit", "reason_code", "next_action", "resume_condition", "remote_request_allowed",
     }
     return {key: row[key] for key in allowed if key in row}
 
 
 def failure_task_status(failure: dict[str, Any]) -> str:
+    if (failure.get('task') or {}).get('request_outcome')=='unknown':return 'blocked'
     explicit = str(failure.get("task_status") or "").strip()
     if explicit in {"retryable", "blocked", "review"}:
         return explicit
-    owner = str(failure.get("failure_owner") or "").strip()
-    if owner in {"brief", "classification", "generation_preflight", "qa"}:
-        return "blocked"
-    error = str(failure.get("error") or "").lower()
-    transient = (
-        "timeout", "timed out", "429", "rate limit", "connection", "network",
-        "temporarily unavailable", "not accessible", "502", "503", "504", "server error",
-    )
-    return "retryable" if any(token in error for token in transient) else "blocked"
+    return 'blocked'  # Error wording never proves permission to repeat a side effect.
+
+
+def exception_recovery(exc,stage):
+    """Project typed owner evidence into the existing JobState; never grant a POST."""
+    from .service_response import ServiceOutcomeUnknown,RequestNotSent,request_rejection
+    from .batch_ledger import AdmissionDenied
+    from .service_response import known_unsent
+    from .image_provider_common import ProviderConfigurationError,ProviderQueueUnavailable
+    from .vision_errors import VisionRequestError
+    if getattr(exc,'reason_code','')=='planning_recovery_exhausted':
+        return 'blocked',{'reason_code':'planning_recovery_exhausted','next_action':'inspect_planning_disposition',
+            'resume_condition':'original_response_or_explicit_resolution','remote_request_allowed':False}
+    if getattr(exc,'reason_code','')=='planning_response_pending':
+        if detail:=getattr(exc,'response_error',None):
+            return 'blocked',{'reason_code':'planning_funding_response','next_action':detail['next_action'],
+                'resume_condition':'verified_supplier_disposition','remote_request_allowed':False,'request_outcome':'unknown'}
+        return 'blocked',{'reason_code':'planning_receipt_unresolved','next_action':'recover_original_response',
+            'resume_condition':'original_response_or_explicit_resolution','remote_request_allowed':False,'request_outcome':'unknown'}
+    if getattr(exc,'reason_code','')=='copy_validation_exhausted' and getattr(exc,'request_outcome','')=='response_received':
+        return 'blocked',{'reason_code':'copy_validation_exhausted','next_action':'inspect_copy_validation',
+            'resume_condition':'validated_input_or_owner_evidence_changed','remote_request_allowed':False,
+            'request_outcome':'received'}
+    def unsent(error):return known_unsent(error) or getattr(error,'request_outcome','')=='not_sent' or isinstance(error,VisionRequestError) and error.metadata.get('physical_request_count')==0
+    refusal=request_rejection(exc)
+    if refusal is not None:
+        if refusal.code in {401,403}:
+            return 'retryable',{'reason_code':'configuration_failure','next_action':'restore_service_credentials',
+                'resume_condition':'affected_configuration_or_capacity','remote_request_allowed':True,'request_outcome':'rejected'}
+        return ('blocked' if refusal.exhausted else 'retryable'),{
+            'reason_code':'provider_retry_exhausted' if refusal.exhausted else 'provider_cooldown',
+            'next_action':'inspect_original_refusals' if refusal.exhausted else 'resume_original_owner',
+            'resume_condition':'provider_cooldown_expired','remote_request_allowed':not refusal.exhausted,
+            'request_outcome':'rejected','retry_at':refusal.retry_at,'receipt_id':refusal.receipt_id}
+    cause=exc;seen=set()
+    while (cause.__cause__ or cause.__context__) and id(cause) not in seen and not (
+            isinstance(cause,(ServiceOutcomeUnknown,RequestNotSent,AdmissionDenied,ProviderConfigurationError,ProviderQueueUnavailable)) or unsent(cause)):
+        seen.add(id(cause));cause=cause.__cause__ or cause.__context__
+    from .publish import PublicationVerificationError
+    if isinstance(cause,PublicationVerificationError) or (isinstance(cause,ServiceOutcomeUnknown) and
+            getattr(cause,'details',{}).get('reason_code')=='publication_verification_pending'):
+        return cause.status,cause.details
+    status='blocked';reason=stage+'_needs_evidence';action='inspect_original_stage_evidence';wake='validated_input_or_owner_evidence_changed';allowed=False
+    extra={}
+    if isinstance(cause,ServiceOutcomeUnknown):
+        reason='remote_result_unknown';action='recover_original_response';wake='original_response_or_explicit_resolution';extra['request_outcome']='unknown'
+        if cause.receipt_id:extra['receipt_id']=cause.receipt_id
+        if cause.expected_key:extra['receipt_key']=cause.expected_key
+    elif isinstance(cause,(RequestNotSent,AdmissionDenied,ProviderConfigurationError,ProviderQueueUnavailable)) or unsent(cause):
+        kind=getattr(cause,'failure_kind','')
+        if isinstance(cause,ProviderConfigurationError):kind='configuration_failure'
+        status='retryable';reason=getattr(cause,'reason_code',None) or (kind if kind in {'configuration_failure','provider_cooldown'} else 'known_unsent')
+        action='restore_original_owner_prerequisite';wake='affected_configuration_or_capacity';allowed=True;extra['request_outcome']='not_sent'
+    elif isinstance(cause,(FileNotFoundError,PermissionError)):
+        status='retryable';reason='local_commit_pending';action='recover_saved_artifact';wake='local_resource_or_io_recovered'
+    return status,{'reason_code':reason,'next_action':action,'resume_condition':wake,'remote_request_allowed':allowed,**extra}
+
+
+def automatic_retry_allowed(task):
+    """A failed prerequisite needs a changed fact, not another timer tick."""
+    return (task.get('status') == 'retryable' and task.get('request_outcome') != 'unknown'
+        and (task.get('reason_code') != 'provider_cooldown' or task.get('request_outcome') == 'rejected')
+        and not str(task.get('reason_code') or '').startswith('configuration_')
+        and task.get('reason_code') not in {'configuration_failure','execution_source_changed',
+            'receipt_invalid','workspace_unavailable','admission_denied',
+            'copy_needs_evidence','copy_validation_exhausted','local_commit_pending',
+            'planning_receipt_unresolved'})
 
 
 def _write_task(
@@ -526,7 +586,13 @@ def _write_task(
     if previous.get("input_revision_id") != revision_id or status == "success":
         runtime.pop("request_outcome", None)
         runtime.pop("request_audit", None)
+    for field in ('retry_at','receipt_id','receipt_key','storage_receipt_dir','local_delivery_path','local_export_error'):
+        runtime.pop(field,None)
     runtime.update(metadata or {})
+    if status in {'retryable','blocked','review'} and 'reason_code' not in runtime:
+        runtime.update(reason_code=owner_stage+('_owner_retry' if status=='retryable' else '_needs_evidence'),
+                       next_action='resume_original_owner' if status=='retryable' else 'inspect_bound_evidence',
+                       resume_condition='bounded_backoff_or_owner_evidence' if status=='retryable' else 'validated_input_or_decision')
     if status == 'success':
         for field in ('reason_code','next_action','resume_condition','remote_request_allowed'):
             runtime.pop(field, None)

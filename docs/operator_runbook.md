@@ -10,7 +10,7 @@ Use [unattended_batches.md](unattended_batches.md) for the current batch manifes
 
 Complete progressive production advances one child’s required image roles and copy through the original stage owners before spreading paid work across the family. Near-complete required assets take priority. The complete RunScope and additional gallery remain outstanding until their own contracts pass. Explicit strict preflight and stage-specific maintenance are unchanged.
 
-The same schema-3 BatchLedger earmarks unused request/money capacity for confirmation, QA and required publication. Shortfalls are reported, not converted into extra credit. Releasing an earmark never refunds an admission or resolves an unknown request. Cached/local work remains possible at zero remaining paid calls; absent business facts still block the formal workbook. This update does not initialize or migrate the current workspace ledger.
+The same schema-3 BatchLedger earmarks unused request/money capacity for confirmation and required publication. Shortfalls are reported, not converted into extra credit. Releasing an earmark never refunds an admission or resolves an unknown request. Cached/local work remains possible at zero remaining paid calls; absent business facts still block the formal workbook. This update does not initialize or migrate the current workspace ledger.
 
 ## Recovery and Bounded Verification
 
@@ -68,7 +68,7 @@ The same schema-3 BatchLedger earmarks unused request/money capacity for confirm
   approve_unavailable_result_resend --reason ...`. It grants at most one replacement
   within the original chain limit and sends no request itself. The envelope is retained;
   late valid native bytes still take priority. Never apply this to a valid local `.bin`.
-- Fetch/copy/OCR unknown POSTs retain a `service-response-v1` receipt. Restore saved
+- Fetch and copy unknown POSTs retain a `service-response-v1` receipt. Restore saved
   results or remote run IDs first; resume does not automatically POST again. Explicit
   maintenance uses `factory.py resolve-service-response --job <job> --receipt <path>
   --action <action> --reason <evidence>`; actions are `recover_saved_response`,
@@ -93,7 +93,7 @@ The same schema-3 BatchLedger earmarks unused request/money capacity for confirm
   changes and runs combining generate with other stages.
 - After a limited invocation (including an interrupted/failed one), continue with
   `--generation-tasks` or explicitly return to full current scope using
-  `--stages generate --resume --all-generation-tasks`. A later copy/classify/QA run
+  `--stages generate --resume --all-generation-tasks`. A later copy/classify run
   does not erase the limited-scope reminder. Jobs never run with a selection retain
   normal parameter-free generation. Python callers omit the filter with `None`;
   `[]`, `()` and empty strings are invalid, not aliases for all tasks.
@@ -104,7 +104,7 @@ The same schema-3 BatchLedger earmarks unused request/money capacity for confirm
 - Confirmed upscale-artifact recovery (no paid request; not for arbitrary global resizing):
   `python scripts/factory.py revise --job <job> --child <ASIN> --role <role> --mode publication_reprocess --upscale-artifact-confirmed --candidate-sha256 <exact-parent-sha> --reason <observed-artifact>`.
   The confirmation is an operator assertion about this exact candidate, not an automatic
-  detector or a QA/release approval. Compare the native response with the model-upscaled
+  detector or a publishing approval. Compare the native response with the model-upscaled
   output first; do not use a generation/content defect or a GPU failure as that assertion.
   The selected task/prompt must be current and its native paid response finalized,
   present and SHA-bound. Unresolved image requests for that role block local derivation;
@@ -124,13 +124,13 @@ The same schema-3 BatchLedger earmarks unused request/money capacity for confirm
   The command fixes `-j 1:1:1`; the existing `host_gpu_auto` exclusive slot is shared
   with SAM (the resource-key name does not enable automatic GPU selection).
   EXE/MODEL_DIR overrides remain available; absent bundled assets fail explicitly.
-- QA, generation completeness and release are independent outcomes. A generate-only
-  test cannot claim QA or image quality passed.
+- Generation completeness and publishing eligibility are independent outcomes. A generate-only
+  test demonstrates local delivery only.
 
 ## Defaults
 
 - Image generation uses the configured provider pool. Each task is assigned at most one primary and one backup physical provider.
-- `FinalSourceIntentV2` uses child-gallery observations and deterministic role arbitration. Main comes from the validated gallery appearance choice, not a fixed source index. Valid source observations survive an unresolved gallery choice; annotation-only supplements cannot change that choice.
+- `FinalSourceIntentV2` records one local purpose per source. The first gallery photo can anchor main when local evidence supports it. A SHA-bound review can designate another main source. The bed-frame lifestyle main policy applies during visual planning.
 - If `-Config` is omitted, the wrapper uses `D:\Amazon_pics\amazon_listing_factory\config.local.env` when it exists.
 - If `AMAZON_FACTORY_PYTHON` is unset, the wrapper uses `D:\anaconda\python.exe`. If it is unavailable, the wrapper fails fast instead of falling back to launcher stubs.
 - Category templates are resolved from each plugin manifest, for example `templates/CABINET.xlsm` or `templates/ARTIFICIAL_TREE.xlsm`, unless `-Template` is provided.
@@ -138,7 +138,7 @@ The same schema-3 BatchLedger earmarks unused request/money capacity for confirm
 - Gemini keys are sent with `x-goog-api-key` by default. Set `VISION_GEMINI_KEY_IN_QUERY=true` only for gateways that require URL query keys.
 - Production copy uses the OpenAI-compatible provider path. The retired NotebookLM transport is not part of the runtime or supported configuration.
 - Copy generation makes one group request and permits at most one validation repair; invalid output has no deterministic fallback.
-- The sole QA stage uses local integrity signals and source-bound model observations, including external background for white mains. It never regenerates; missing necessary observations remain inconclusive and confirmed hard-fact failures cannot be overridden.
+- Valid generated images are delivered to the local family/child folder immediately. Public publishing uses an explicit human decision bound to the candidate and the same-child references.
 - A partial family may upload approved child/role images and exits with code `4`. Missing roles, blocked children, omitted child rows, local-only template URLs, and unresolved release errors prevent a `submit_ready` family template; they do not discard or retransmit approved sibling images.
 
 ### Image storage: OCI and Cloudflare R2
@@ -167,8 +167,8 @@ Then add only token env names in the registry file and put the real token values
 
 Automatic routing:
 
-- Enabled visual-planning routes -> source-gallery observation, then one child-level `VisualDesignKitV20` planner with bounded SAM-tool continuation. These are different responsibilities, not independent judges voting on the same plan.
-- All usable sources receive visual evidence/role observation; program code freezes the inventory and arbitrates main/size. OCR supplements only necessary text gaps. Valid full-product appearance no longer requires nonempty functional features.
+- Classification uses the child gallery order, local pixels and text read by PaddleOCR-VL-1.6. The adapter reads every structured text block, including footers outside Markdown. A failed text request is recorded against its source. Inconclusive sources are listed as `review_required`; other classified references can proceed.
+- Enabled visual-planning routes run the child-level `VisualDesignKitV20` planner with the classified originals and bounded SAM-tool continuation.
 - `gpt-image-2*` -> image generation provider pool.
 
 Run validation after adding entries:
@@ -180,8 +180,8 @@ Run validation after adding entries:
 Validation reports missing token env names without printing secret values. Malformed
 registry JSON is an error, never an empty successful configuration. Full validation
 requires image_generation and visual_planning; production preflight checks
-only scopes needed by the selected stages, before intended paid work. Candidate
-QA performs local integrity checks followed by one source-bound hard-fact model call per candidate. Its durable response is reused on resume. Current factual passes release automatically; uncertain product, text, dimension or background evidence enters the existing human queue. Missing evidence never becomes a pass. QA does not judge aesthetics, plan images, or regenerate them. A current human rejection remains effective.
+only scopes needed by the selected stages, before intended paid work.
+Generation delivers each valid candidate without a second model call. Public publishing uses the existing human authority. It checks the applicable background policy, same-child identity, structure, sold quantity, color, text and measurements.
 
 ## Image Rules
 
@@ -225,7 +225,7 @@ Run selected stages for debugging through the same controller:
 & $env:AMAZON_FACTORY_PYTHON D:\Amazon_pics\amazon_listing_factory\scripts\factory.py run `
   --job D:\Amazon_pics\amazon_listing_factory\jobs\JOB_ID `
   --category bed_frame `
-  --stages fetch,copy,download,classify,brief,generate,qa
+  --stages fetch,copy,download,classify,brief,generate
 ```
 
 After reviewing all automatic-pass candidates, resume production:
@@ -262,7 +262,7 @@ Current production outputs are:
 
 ```text
 jobs\<job_id>\reports\production_summary_v3.json
-jobs\<job_id>\reports\release_manifest_v6.json
+jobs\<job_id>\reports\release_manifest_v7.json
 jobs\<job_id>\reports\candidate_manifests\<child>\<role>\<task_fingerprint>\candidate<N>.json
 jobs\<job_id>\template\plan.json
 ```

@@ -28,6 +28,7 @@ from .image_provider_common import (
     assert_imagegen_prompt_contract,
 )
 from .url_safety import request_public_url
+from .service_response import FUNDING_RECOVERY_ACTIONS, provider_request_id
 from .image_provider_common import CandidateCommitError, ImageOutputRejected
 from .imagegen_artifacts import (IMAGE_OUTPUT_MAX_BYTES, IMAGE_RESPONSE_MAX_BYTES,
                                 IMAGE_OUTPUT_MAX_DIMENSION, IMAGE_OUTPUT_MAX_PIXELS, _is_invalid_image_encoding)
@@ -131,23 +132,43 @@ def _registry_image_provider_specs() -> dict[str, ImageProviderSpec]:
     return specs
 
 
+def _panel_bytes(data, box):
+    from PIL import Image
+    with Image.open(io.BytesIO(data)) as original:
+        w,h=original.size
+        left,top,right,bottom=box
+        if not (0<=left<right<=1000 and 0<=top<bottom<=1000):
+            raise ValueError('Invalid measured-product panel')
+        pixels=(left*w//1000,top*h//1000,(right*w+999)//1000,(bottom*h+999)//1000)
+        with original.crop(pixels) as panel:
+            stream=io.BytesIO()
+            panel.save(stream,format='PNG')
+            return stream.getvalue()
+
+
 def generate_with_registry_image_provider(
     *, provider_name: str, image_inputs: list[bytes], prompt: str,
-    region_map_bytes: bytes | None = None, request_id: str = "", request_audit: dict[str, Any] | None = None,
+    request_id: str = "", request_audit: dict[str, Any] | None = None,
     request_observer: Any | None = None,
     transport_observer: Any | None = None,
 ) -> bytes:
     if not image_inputs:
         raise ProviderConfigurationError(provider_name, "image provider requires at least one reference image")
     spec = _image_provider_spec(provider_name)
-    count = len(image_inputs) + int(region_map_bytes is not None)
+    count = len(image_inputs)
     if count > 1 and not api_registry.image_provider_supports_multiple_references(provider_name, count):
         raise ProviderConfigurationError(provider_name, "Route does not support the required reference set")
     profile = spec.protocol_profile or {} if spec else {}
-    originals = image_inputs + ([region_map_bytes] if region_map_bytes is not None else [])
-    original_sizes = [_input_size(data) for data in originals]
-    originals = [hashlib.sha256(data).hexdigest() for data in originals]
-    image_inputs = _prepare_edit_inputs(image_inputs, region_map_bytes)
+    original_sizes = [_input_size(data) for data in image_inputs]
+    originals = [hashlib.sha256(data).hexdigest() for data in image_inputs]
+    refs = (request_audit or {}).get('references') or [{} for _ in image_inputs]
+    if len(refs)!=count:raise ProviderConfigurationError(provider_name, 'Attachment audit count differs from image inputs')
+    crops=[{k:ref[k] for k in ('measurement_panel','detail_panel') if k in ref} for ref in refs]
+    if any(crop and (len(crop)!=1 or not ref.get('source_id') or ref.get('sha256')!=original)
+           for crop,ref,original in zip(crops,refs,originals)):
+        raise ProviderConfigurationError(provider_name,'Crop source differs from the actual input bytes')
+    image_inputs = [_bounded_image_data_url_bytes(_panel_bytes(data,next(iter(crop.values()))) if crop else data)
+                    for data,crop in zip(image_inputs,crops)]
     if request_audit is not None:
         from urllib.parse import urlsplit
         endpoint = urlsplit(_provider_url(spec) if spec else "")
@@ -157,12 +178,12 @@ def generate_with_registry_image_provider(
             "endpoint": {"scheme": endpoint.scheme, "host": endpoint.hostname, "port": endpoint.port, "path": endpoint.path},
             "request_size": str(profile.get("request_size") or ""), "quality": str(profile.get("quality") or "low"),
             "output_contract": str(profile.get("output_contract") or ""),
-            "region_map_attachment": count if region_map_bytes is not None else None,
-            "region_guidance_mode": "opaque_reference" if region_map_bytes is not None else "none",
             'original_sizes': original_sizes, 'sent_sizes': [_input_size(data) for data in image_inputs],
-            "inputs": [{"original_sha256": original, "sent_sha256": hashlib.sha256(data).hexdigest(),
-                        "sent_bytes": len(data), "transform": "unchanged" if original == hashlib.sha256(data).hexdigest() else "bounded_image_encoding"}
-                       for original, data in zip(originals, image_inputs)],
+            "inputs": [{**({'source_id':ref['source_id']} if ref.get('source_id') else {}),
+                        "original_sha256": original, "sent_sha256": hashlib.sha256(data).hexdigest(),
+                        "sent_bytes": len(data), "transform": next(iter(crop)) if crop else
+                        "unchanged" if original == hashlib.sha256(data).hexdigest() else "bounded_image_encoding",
+                        **crop} for original, data, ref, crop in zip(originals, image_inputs, refs, crops)],
         })
     if spec and spec.api_type == "openai_images_edit":
         return _generate_with_openai_images_edit(
@@ -222,6 +243,8 @@ def _generate_with_openai_images_edit(
     from .io import read_json
     from .image_response import RESPONSE_SCHEMA
     receipt=Path(request_audit['receipt_path'])
+    request_audit['client_request_id']=receipt.stem
+    request.add_header('X-Client-Request-Id',receipt.stem)
     prepared=read_json(receipt)
     if (prepared.get('schema')!=RESPONSE_SCHEMA or prepared.get('binding')!=receipt.parent.name
             or prepared.get('provider')!=provider_name or prepared.get('status')!='prepared'
@@ -229,7 +252,12 @@ def _generate_with_openai_images_edit(
             or request_audit.get('response_binding')!=prepared.get('binding')):
         raise ProviderConfigurationError(provider_name,'Image request is not bound to a prepared receipt')
     from .batch_ledger import admit_paid_request
-    request_audit['admission_id'] = admit_paid_request('image',receipt.stem,receipt_path=receipt)
+    # The multipart boundary is random. Bind the effective endpoint, edit fields
+    # and actual image bytes to the reservation that may be resumed after a crash.
+    from .status import input_revision_id
+    contract = input_revision_id({'endpoint': url, 'fields': request_audit['request_fields'],
+                                  'images': [hashlib.sha256(data).hexdigest() for data in image_inputs]})
+    request_audit['admission_id'] = admit_paid_request('image', receipt.stem, receipt_path=receipt, image_contract=contract)
     request_audit['transport_phase'] = 'submission_call_started'
     request_observer(dict(request_audit))
     submitted=read_json(receipt)
@@ -238,7 +266,7 @@ def _generate_with_openai_images_edit(
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             if request_audit is not None:
-                request_audit["remote_request_id"] = str(response.headers.get("x-request-id") or "")[:200]
+                request_audit.update(_response_identifiers(response.headers))
                 request_audit['transport_phase'] = 'response_headers_received'
             if transport_observer:
                 transport_observer('headers', b'', request_audit or {})
@@ -258,8 +286,8 @@ def _generate_with_openai_images_edit(
                 transport_observer('body', raw, request_audit or {})
     except urllib.error.HTTPError as exc:
         if request_audit is not None:
-            request_audit['remote_request_id'] = str(exc.headers.get('x-request-id') or '')[:200] if exc.headers else ''
-            request_audit['http_status'] = exc.code
+            request_audit.update(_response_identifiers(exc.headers or {}))
+            request_audit.update(http_status=exc.code, transport_phase='response_headers_received')
         if transport_observer:
             transport_observer('headers', b'', request_audit or {})
         try:
@@ -289,6 +317,13 @@ def _generate_with_openai_images_edit(
     return _decode_image_response(text)
 
 
+def _response_identifiers(headers):
+    fields={'remote_request_id':('x-request-id','request-id','x-requestid'),
+            'upstream_task_id':('x-task-id','x-job-id'),'edge_trace_id':('cf-ray',)}
+    return {key:str(next((headers.get(name) for name in names if headers.get(name)),''))[:200]
+            for key,names in fields.items()}
+
+
 def _image_error_text(value: Any, api_key: str = '', limit: int = 500) -> str:
     text = str(value) if isinstance(value, (str, int, float)) else ''
     if api_key:
@@ -307,23 +342,28 @@ def _raise_image_rejection(provider_name: str, text: str, status: int, *, reques
             'data', 'images', 'output', 'result', 'choices', 'content', 'image', 'url', 'b64_json'))
         code = (error.get('code') or error.get('type')) if isinstance(error, dict) and not has_result else ''
     except ValueError:
-        payload, error, code = None, None, ''
+        payload, error, has_result, code = None, None, False, ''
     code = code if isinstance(code, str) else ''
+    funding_action = FUNDING_RECOVERY_ACTIONS.get(code, '')
     if request_audit is not None and (error or status >= 400):
         message = error.get('message') if isinstance(error, dict) else error if isinstance(error, str) else ''
         message = message or (payload.get('message') if isinstance(payload, dict) else '') or (text if payload is None else '')
+        message = _image_error_text(message, api_key)
+        remote_id = (error.get('request_id') if isinstance(error, dict) else '') or (
+            payload.get('request_id') if isinstance(payload, dict) else '') or request_audit.get('remote_request_id')
         request_audit['provider_error'] = {
             'http_status': status, 'code': _image_error_text(code, api_key, 100),
-            'message': _image_error_text(message, api_key),
-            'request_id': _image_error_text((error.get('request_id') if isinstance(error, dict) else '')
-                or (payload.get('request_id') if isinstance(payload, dict) else '')
-                or request_audit.get('remote_request_id'), api_key, 200),
+            'message': message, 'request_id': provider_request_id(_image_error_text(remote_id, api_key, 160), message),
+            **({'next_action': funding_action} if funding_action else {}),
         }
+    if funding_action:
+        raise ProviderTransportError(provider_name, f'HTTP {status}: {code}; {funding_action}', ambiguous=True)
     if code in {'model_not_found', 'invalid_api_key', 'insufficient_quota', 'permission_denied'}:
         raise ProviderConfigurationError(provider_name, f'Image request rejected: {code}')
-    if status == 429 or code in {'rate_limit_exceeded', 'no_available_channel', 'image_account_selection_timeout'}:
+    admission_refused = status == 503 and code == 'upstream_admission_unavailable' and not (request_audit or {}).get('upstream_task_id')
+    if admission_refused or status == 429 or code in {'rate_limit_exceeded', 'no_available_channel', 'image_account_selection_timeout'}:
         raise ProviderTransportError(provider_name, f'Image request rejected before generation: HTTP {status}: {code}')
-    if status == 408 or status >= 500:
+    if status == 408 or status >= 500 or (status < 400 and error and not has_result):
         raise ProviderTransportError(provider_name, f'Remote image result unknown after HTTP {status}: {_image_error_text(text, api_key)}', ambiguous=True)
     return payload
 
@@ -380,24 +420,6 @@ def _input_size(data):
     from PIL import Image
     with Image.open(io.BytesIO(data)) as image:
         return list(image.size)
-
-
-def _prepare_edit_inputs(image_inputs, region_map_bytes):
-    from PIL import Image
-    if region_map_bytes is not None:
-        with Image.open(io.BytesIO(region_map_bytes)) as region:
-            if region.mode != 'RGB' or 'transparency' in region.info or list(region.size) != _input_size(image_inputs[0]):
-                raise ImageGenerationError('Region map must be opaque RGB with exact original source dimensions')
-    bounded = [_bounded_image_data_url_bytes(data) for data in image_inputs]
-    if region_map_bytes is not None:
-        with Image.open(io.BytesIO(region_map_bytes)) as region:
-            size = tuple(_input_size(bounded[0]))
-            if region.size != size:
-                out = io.BytesIO()
-                region.resize(size, resample=Image.Resampling.NEAREST).save(out, format='PNG')
-                region_map_bytes = out.getvalue()
-        bounded.append(region_map_bytes)
-    return bounded
 
 
 def _image_filename_from_mime(stem: str, mime: str) -> str:
@@ -461,21 +483,15 @@ def eligible_imagegen_providers(prompt: str, providers: list[str]) -> list[str]:
     # providers in the same lane.
     assert_imagegen_prompt_contract(prompt, str(providers[0]))
     eligible: list[str] = []
-    rejected: list[str] = []
+    configuration_error = None
     for name in providers:
         try:
             if len(prompt) <= provider_prompt_max_chars(name):
                 eligible.append(name)
-            else:
-                rejected.append(f"{name} ({provider_prompt_max_chars(name)})")
-        except ProviderConfigurationError:
-            rejected.append(f"{name} (invalid prompt limit)")
-    # Provider capability/configuration is execution environment state, not an
-    # immutable ImageTask failure.  Callers need an empty result so they can
-    # persist a retryable provider-availability outcome.  Prompt-contract
-    # failures still raise above before any provider is considered.
-    if not eligible:
-        return []
+        except ProviderConfigurationError as exc:
+            configuration_error = exc
+    if not eligible and configuration_error:
+        raise configuration_error
     return eligible
 
 
@@ -536,7 +552,7 @@ def _decode_image_response(text: str, *, deadline: float | None = None) -> bytes
     try:
         payload = json.loads(text)
     except json.JSONDecodeError as exc:
-        raise ImageGenerationError(f"Image edit provider returned non-JSON response: {text[:300]}") from exc
+        raise ImageOutputRejected(f'Invalid image response JSON at character {exc.pos}: {exc.msg}') from None
     candidates: list[Any] = []
     if isinstance(payload, dict):
         for key in ("data", "images", "output", "result", "choices", "message", "content"):
@@ -552,7 +568,7 @@ def _decode_image_response(text: str, *, deadline: float | None = None) -> bytes
         image = _image_bytes_from_response_item(item, deadline=deadline)
         if image:
             return image
-    raise ImageGenerationError(f"Image edit provider response did not contain image data: {text[:800]}")
+    raise ImageOutputRejected('Completed image response contains no valid image data')
 
 
 def _image_bytes_from_response_item(item: Any, *, deadline: float | None = None) -> bytes | None:

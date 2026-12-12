@@ -8,7 +8,7 @@ These rules apply to every future change in this repository.
   branch, cache reader, schema handler, and tests are deleted in the same task.
 - Do not leave old implementations active, commented out, hidden behind a
   default-off flag, or silently reachable through fallback behavior.
-- Do not add a second controller for facts, planning, prompts, QA, candidates,
+- Do not add a second controller for facts, planning, prompts, candidates,
   publishing, or cache validity. Extend the current authority or replace and
   delete it.
 - Before editing, identify the current call chain and list the code that will
@@ -52,23 +52,28 @@ These rules apply to every future change in this repository.
 ## 5. Image Pipeline Discipline
 
 - Keep one authority for each stage: observation, product truth, role contract,
-  child-level visual plan, prompt compilation, generation, QA decision, and
+  child-level visual plan, prompt compilation, generation, and
   publishing.
 - Size and function images are reference-image edit tasks. Do not silently
   convert them into new product renders, local graphic composition, or
   single-image planning fallbacks.
 - Program code controls facts and process. Gemini controls visual planning.
-  The image model executes the validated edit contract. QA only evaluates hard
-  factual and publishing gates.
-- The existing sole QA stage may call a model to compare candidate pixels with
-  bound same-child references and check hard facts: product structure, sold
-  quantity, color, authored text, dimensions, and publishing requirements.
-  Do not add another reviewer, aesthetic scoring, visual planning, or automatic
-  regeneration. Missing evidence and uncertain conclusions go to the existing
-  human-review authority; they must never become automatic passes. A missing
-  `vision_qa` route is not a prerequisite failure for a generation-only run.
+  The image model executes the validated edit contract. Deliver valid generated
+  images immediately as local files. Do not add an image review model,
+  aesthetic scoring, a separate OCR gate after generation, or automatic
+  regeneration.
+- Public publishing uses the current candidate, its provider provenance, and the
+  validated same-child edit contract. Keep the bed frame lifestyle main-image
+  exception. A missing or invalid required image stays visible as a task failure.
+  An unresolved optional image does not block the listing workbook or package.
 - Do not add a new fallback when a required stage fails. Fail explicitly and
   fix the responsible stage.
+- Before changing a shared production stage, consult the [production regression
+  record](docs/生产流程回归记录.md) for the symptom, its first observed cause, and
+  a previously passing case to preserve. After a substantive change or recurrence,
+  update that same record with the affected path, evidence, and any open result.
+  Keep first-pass outputs, missing slots, offline replays, and later revisions
+  distinguishable. This record is for engineering and frozen tests.
 
 ## 6. Required Completion Report
 

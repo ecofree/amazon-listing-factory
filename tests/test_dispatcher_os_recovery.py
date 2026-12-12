@@ -1,4 +1,4 @@
-"""OS-level dispatcher recovery drills using disposable synthetic workspaces only."""
+"""Process recovery, live console and transport drills in disposable synthetic workspaces."""
 from __future__ import annotations
 
 import json
@@ -24,9 +24,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def worker_main() -> None:
+    import psutil
     job = Path(sys.argv[1])
     marker = Path(sys.argv[2])
     delay = float(sys.argv[3])
+    ledger = BatchLedger(sys.argv[4])
+    ledger.attach_process(ledger.worker(*sys.argv[5:7]),os.getpid(),psutil.Process().create_time())
     with marker.open("a", encoding="utf-8") as handle:
         handle.write("worker-started\n")
         handle.flush()
@@ -50,13 +53,13 @@ def dispatcher_main() -> None:
         return [
             sys.executable, "-B", "-c",
             "from tests.test_dispatcher_os_recovery import worker_main; worker_main()",
-            row["path"], marker, delay,
+            row["path"], marker, delay, database, row["id"], row["lease"],
         ]
 
     with (
         patch.object(BatchLedger, "require_workspace"),
         patch.object(batch, "production_revision", return_value=revision),
-        patch.object(batch, "refresh_operational_alerts"),
+        patch.object(batch, "reconcile_operational_state"),
         patch.object(batch, "_worker_command", side_effect=worker_command),
     ):
         batch.run_batch(database, drain=drain == "1", poll_seconds=0.02)
@@ -118,17 +121,18 @@ def _wait_for(predicate, timeout: float = 10) -> bool:
 def _make_order(root: Path, *, revision: str, stages: list[str] | None = None):
     ledger = BatchLedger(root / "ledger.sqlite")
     ledger.create(policy={
-        "workers": 1, "max_paid_calls": 0, "max_attempts": 3,
-        "job_timeout_seconds": 30, "total_job_seconds": 90,
-        "fee_mode": "count_only_trial",
+        "workers": 1, "max_attempts": 3,
+        "job_timeout_seconds": 30, 
+        
     }, source_revision=revision)
     job = root / "order-job"
     (job / "reports").mkdir(parents=True)
     write_json(job / "job.json", {"config_path": ""})
+    from core.production_batch import configuration_revision
     spec = {
         "seed_asin": "B000000001", "seller_id": "os-recovery-fixture",
         "category": "bed_frame", "brand": "Fixture", "sku_prefix": "FIX",
-        "config_path": "", "config_semantics_sha256": "fixture-policy",
+        "config_path": "", "config_semantics_sha256": configuration_revision(""),
         "stages": stages or ["copy"], "upload": False,
     }
     row = ledger.enqueue(spec, job)
@@ -137,6 +141,64 @@ def _make_order(root: Path, *, revision: str, stages: list[str] | None = None):
 
 
 class DispatcherOSRecoveryTests(unittest.TestCase):
+    def test_gateway_deadlines_over_loopback_http(self):
+        from tests.test_visual_design_remediation import verify_loopback_transport_deadlines
+        verify_loopback_transport_deadlines(self)
+
+    def test_console_process_restart_preserves_pause_and_reports_live_dispatcher(self):
+        import subprocess,sys,re,tempfile
+        from scripts.run_production_tests import _terminate_process_tree
+        from tempfile import TemporaryDirectory
+        from urllib.request import build_opener,ProxyHandler
+        from urllib.error import URLError
+        from core.paths import FACTORY_ROOT
+        from core.production_batch import production_revision
+        self.assertTrue((FACTORY_ROOT/'sitecustomize.py').is_file())
+        self.assertTrue(Path(tempfile.gettempdir()).resolve().is_relative_to(FACTORY_ROOT.resolve()))
+        database=FACTORY_ROOT/'runtime/production.sqlite'
+        self.assertFalse(database.exists(),'Never replace any existing workspace for a service test')
+        ledger=BatchLedger(database);ledger.create(policy={},source_revision=production_revision());ledger.pause()
+        opener=build_opener(ProxyHandler({}));process=None
+        env={k:v for k,v in os.environ.items() if not k.startswith('FACTORY_BATCH_')}
+        env.update(FACTORY_ALERT_CHANNEL='webhook',FACTORY_ALERT_WEBHOOK_URL='https://fixture.invalid/never-called')
+        try:
+            for expected_pause in (True,False):
+                ledger.pause(expected_pause)
+                with TemporaryDirectory() as tmp, (Path(tmp)/'console.log').open('w+b') as log:
+                    process=subprocess.Popen([sys.executable,'-B','scripts/factory.py','batch','serve','--dispatch','--port','0'],
+                        cwd=FACTORY_ROOT,env=env,stdout=log,stderr=log,
+                        creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
+                    try:
+                        deadline=time.monotonic()+15;health=None
+                        while time.monotonic()<deadline and process.poll() is None:
+                            log.seek(0);match=re.search(rb'http://127\.0\.0\.1:(\d+)',log.read(8192))
+                            if match:
+                                try:
+                                    with opener.open('http://127.0.0.1:'+match[1].decode()+'/healthz',timeout=5) as response:
+                                        health=json.load(response);break
+                                except (URLError,TimeoutError):pass
+                            time.sleep(.05)
+                        self.assertIsNotNone(health,'Service did not establish a healthy dispatcher')
+                        self.assertTrue(health['ready']);self.assertEqual(expected_pause,health['paused'])
+                        if os.name=='nt' and expected_pause:
+                            observed=Path(tmp)/'observation'
+                            sampler=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-File',
+                                str(FACTORY_ROOT/'scripts/Observe-ProductionConsole.ps1'),'-OutputDirectory',str(observed),
+                                '-Hours','0.001','-IntervalSeconds','1','-Port',match[1].decode()],
+                                capture_output=True,text=True,timeout=15,creationflags=subprocess.CREATE_NO_WINDOW)
+                            self.assertEqual(0,sampler.returncode,sampler.stderr)
+                            summary=read_json(observed/'observation.json')
+                            self.assertEqual(0,summary['unavailable_samples']);self.assertTrue(summary['window_complete'])
+                            self.assertEqual(0,summary['requests_submitted'])
+                    finally:
+                        _terminate_process_tree(process)
+                        process.wait(timeout=5)
+                    self.assertEqual(expected_pause,bool(ledger.settings()['paused']))
+                    self.assertEqual(0,ledger.cost()['admitted_requests'])
+        finally:
+            if process is not None:_terminate_process_tree(process)
+            database.unlink(missing_ok=True)
+
     def test_os_killed_dispatcher_is_replaced_without_duplicate_worker(self) -> None:
         from core import production_batch as batch
 
@@ -153,7 +215,11 @@ class DispatcherOSRecoveryTests(unittest.TestCase):
                 self.assertTrue(_wait_for(marker.is_file), "first dispatcher did not launch a worker")
                 self.assertTrue(_wait_for(lambda: bool(ledger.rows()[0]["pid"])),
                                 "worker PID was not attached to its lease")
-                first.kill()
+                import psutil
+                dispatcher_pid,creation=ledger.settings()['dispatcher'].split(':')
+                dispatcher=psutil.Process(int(dispatcher_pid))
+                self.assertEqual(float(creation),dispatcher.create_time())
+                dispatcher.kill()
                 first.wait(timeout=5)
                 running = ledger.rows()[0]
                 self.assertEqual("running", running["state"])
@@ -178,108 +244,6 @@ class DispatcherOSRecoveryTests(unittest.TestCase):
                 if current["state"] == "running" and current.get("pid"):
                     from core.process_lock import stop_process
                     stop_process(current["pid"], current["process_start"])
-
-    def test_review_owner_write_survives_process_crash_and_two_dispatchers_compete_once(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="human-review-crash-") as tmp:
-            root = Path(tmp)
-            revision = "human-review-crash"
-            ledger, job, row = _make_order(root, revision=revision, stages=["copy"])
-            child = "B000000001"
-            write_json(job / "job_state.json", {
-                "tasks": {
-                    f"qa:{child}:main": {
-                        "logical_task_id": f"qa:{child}:main", "owner_stage": "qa",
-                        "status": "awaiting_review", "input_revision_id": "q" * 64,
-                    },
-                },
-                "stages": {"qa": {"status": "success"}},
-            })
-            worker = ledger.claim(ttl=30)
-            from core.production_batch import review_revision
-            ledger.complete(
-                worker, state="exception", reason="QA decision required",
-                review_revision=review_revision(job, ledger=ledger),
-            )
-
-            candidate = {
-                "child": child, "role": "main", "candidate_sha256": "a" * 64,
-                "automatic_decision": "pass", "failed_checks": [], "unresolved_checks": [],
-                "qa_warning_gates": [], "release_candidate_fingerprint": "b" * 64,
-                "qa_policy_id": "fixture-qa-policy", "qa_evidence_fingerprint": "c" * 64,
-                "source_sha256": "d" * 64, "final_decision": "awaiting_review",
-            }
-            candidate_path = root / "candidate.json"
-            write_json(candidate_path, candidate)
-            body = {
-                "id": row["id"], "action": "review", "decision_id": "os-review-crash-1",
-                "reason": "Operator confirmed the candidate against bound evidence",
-                "expected_snapshot": "fixture-snapshot", "child": child, "role": "main",
-                "decision": "approve", "candidate_sha256": candidate["candidate_sha256"],
-                "resolutions": [],
-            }
-
-            crashed = _run_child("review_crash_main", [
-                str(ledger.path), json.dumps(body), str(candidate_path),
-            ])
-            self.assertEqual(73, crashed.wait(timeout=10),
-                             "review process must die after HumanReviewV5 write and before ledger wake")
-            review_path = job / "reports" / "human_review_v5.json"
-            self.assertTrue(review_path.is_file(), "HumanReviewV5 owner artifact must survive the crash")
-            self.assertEqual("exception", ledger.rows()[0]["state"],
-                             "ledger wake must not have happened before the injected crash")
-            with ledger.transaction() as db:
-                decision = db.execute(
-                    "SELECT status FROM decisions WHERE id=?", (body["decision_id"],)
-                ).fetchone()
-            self.assertEqual("pending", decision["status"])
-
-            # A fresh OS process replays the same action. The original owner artifact
-            # is authoritative; recovery must wake the same order and finish the action.
-            recovery_code = (
-                "import json,sys; from core.batch_console import apply_action; "
-                "from core.batch_ledger import BatchLedger; "
-                "apply_action(BatchLedger(sys.argv[1]),json.loads(sys.argv[2]))"
-            )
-            recovery = subprocess.run(
-                [sys.executable, "-B", "-c", recovery_code, str(ledger.path), json.dumps(body)],
-                cwd=ROOT, env=_safe_env(), capture_output=True, text=True, timeout=10,
-            )
-            self.assertEqual(0, recovery.returncode, recovery.stderr)
-            self.assertEqual("queued", ledger.rows()[0]["state"])
-            with ledger.transaction() as db:
-                decision = db.execute(
-                    "SELECT status FROM decisions WHERE id=?", (body["decision_id"],)
-                ).fetchone()
-                wakes = db.execute(
-                    "SELECT COUNT(*) FROM wakes WHERE job=?", (row["id"],)
-                ).fetchone()[0]
-            self.assertEqual("completed", decision["status"])
-            self.assertEqual(1, wakes, "one durable human decision must create one wake")
-
-            # Two independent dispatcher OS processes now compete for that exact order.
-            marker = root / "resumed-worker-starts.txt"
-            dispatchers = [
-                _run_child("dispatcher_main", [
-                    str(ledger.path), str(marker), "1", revision, "0.5",
-                ]),
-                _run_child("dispatcher_main", [
-                    str(ledger.path), str(marker), "1", revision, "0.5",
-                ]),
-            ]
-            try:
-                for process in dispatchers:
-                    self.assertEqual(0, process.wait(timeout=15), "competing dispatcher failed")
-                final = ledger.rows()[0]
-                self.assertEqual("completed", final["state"])
-                self.assertEqual(2, final["attempt"], "the same order should resume once")
-                self.assertEqual(1, len(marker.read_text(encoding="utf-8").splitlines()),
-                                 "independent dispatchers must launch exactly one worker")
-            finally:
-                for process in dispatchers:
-                    if process.poll() is None:
-                        process.kill()
-                        process.wait(timeout=5)
-
 
 if __name__ == "__main__":
     unittest.main()

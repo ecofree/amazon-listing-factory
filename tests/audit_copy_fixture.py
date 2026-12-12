@@ -4,6 +4,9 @@ import json
 
 def verify_copy_measurements(test):
     from core.copy_writer import _parse_copy_response,CopyWriterError
+    from core.copy_measurements import _records
+    test.assertEqual('product', _records('It stands 84 inches high.')[0]['owner'])
+    test.assertEqual('stand', _records('The stand is 22 inches wide.')[0]['owner'])
     def check(sentence,facts):
         data={'title':'Metal Platform Bed Frame for Bedrooms','item_highlights':['Metal Frame','Bedroom Use'],
             'bullets':[sentence,'Metal Frame: Metal construction supports a mattress.','Bedroom Use: Designed for bedroom placement.',

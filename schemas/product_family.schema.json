@@ -45,7 +45,9 @@
             "properties": {
               "asin": { "type": "string", "pattern": "^[A-Z0-9]{10}$" },
               "error": { "type": "string" },
-              "status": { "enum": ["failed", "deferred"] }
+              "status": { "enum": ["failed", "deferred"] },
+              "task_status": { "enum": ["retryable", "blocked", "review"] },
+              "recovery": { "type": "object", "required": ["reason_code", "next_action", "resume_condition", "remote_request_allowed"] }
             }
           }
         },

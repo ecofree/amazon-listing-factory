@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import urldefrag
 
 from core.amazon_image_urls import same_amazon_image_exists
 from core.text_evidence import extract_measurements, dimension_axes, measurement_values_match, normalize_text
@@ -252,14 +253,17 @@ def extract_specs_by_fields(raw: dict[str, Any], field_labels: FieldLabels) -> d
                     continue
                 observations.append({'key': key, 'owner': MATERIAL_OWNERS.get(key, 'product'),
                                      'field': label, 'source': source, 'value': observed_value})
+    title = clean_text(raw.get('title') or raw.get('productTitle') or '')
     if 'indoor_outdoor' in field_labels and not any(r['key'] == 'indoor_outdoor' for r in observations):
         bullets = raw.get('bulletPoints') or raw.get('features') or raw.get('bullet_points') or []
-        for value in [bullets] if isinstance(bullets, str) else bullets:
+        bullets=[bullets] if isinstance(bullets,str) else bullets
+        restrictions=[s for s in bullets if re.search(r'\b(?:indoor|outdoor)s?(?: use)? only\b|\bnot (?:for|suitable for) (?:indoor|outdoor)',str(s),re.I)]
+        values=restrictions or ([title] if usage_environment(title) else bullets)
+        for value in values:
             environment = usage_environment(value)
             if environment:
                 observations.append({'key':'indoor_outdoor','owner':'product','field':'Use environment',
-                                     'source':'bullets','value':environment})
-    title = clean_text(raw.get('title') or raw.get('productTitle') or '')
+                                     'source':'title' if value==title else 'bullets','value':environment})
     if 'tree_type' in field_labels:
         sizes = list(re.finditer(r'\b\d+(?:\.\d+)?\s*(?:ft|feet|foot)\b', title, re.I))
         if len(sizes) == 1 and re.search(r'\btree\b', title, re.I) and not re.search(r'\d\s*[-/–]\s*$', title[:sizes[0].start()]):
@@ -298,19 +302,24 @@ def extract_specs_by_fields(raw: dict[str, Any], field_labels: FieldLabels) -> d
         bullets = [bullets]
     if isinstance(bullets, list):
         specs["source_bullets"] = [clean_text(item) for item in bullets if clean_text(item)][:5]
-    dimensions = specs.get('dimensions','')
-    projections=[dimension_axes(dimensions,source_field=row['field']) for row in observations
-                 if row['key']=='dimensions' and row['value']==dimensions]
-    projected={}
-    for axes in projections:
-        for key,value in axes.items():
-            if key in projected and projected[key]!=value:raise ValueError('Conflicting source dimension axes')
-            projected[key]=value
-    for key,value in projected.items():
-        if key in specs and specs[key]!=value:
-            from core.text_evidence import measurement_values_match
-            if not measurement_values_match(str(specs[key]),value):raise ValueError('Conflicting explicit dimension: '+key)
-        specs.setdefault(key,value)
+    # Labelled and unlabelled duplicate fields need not have identical text.
+    # Project only explicit axes, while preserving every original observation.
+    tuple_rows = [row for row in observations if row['key']=='dimensions' and not row.get('scope_conflict')]
+    projected = {}
+    for row in tuple_rows:
+        for key, value in dimension_axes(row['value'], source_field=row['field']).items():
+            projected.setdefault(key, []).append({**row, 'key': key, 'value': value})
+    for key, rows in projected.items():
+        direct = [row for row in observations if row['key']==key and row['owner']=='product']
+        values = [row['value'] for row in (*direct, *rows)]
+        if any(not measurement_values_match(values[0], value) for value in values[1:]):
+            specs.pop(key, None)
+            specs.pop('dimensions', None)
+            for row in tuple_rows:
+                row['scope_conflict'] = 'dimension disagrees with another bound value for '+key
+            observations.extend(rows)
+        else:
+            specs.setdefault(key, values[0])
     for key, unit_key in (
         ("height", "height_unit"),
         ("item_weight", "item_weight_unit"),
@@ -401,11 +410,15 @@ def image_urls(raw: dict[str, Any]) -> list[str]:
     if isinstance(images, list):
         for item in images:
             url = item.get("url") if isinstance(item, dict) else item
-            if isinstance(url, str) and url.startswith("http") and url not in out:
-                out.append(url)
+            if isinstance(url, str) and url.startswith("http"):
+                url = urldefrag(url).url
+                if url not in out:
+                    out.append(url)
     main = raw.get("mainImage") or raw.get("main_image") or raw.get("thumbnailImage")
-    if isinstance(main, str) and main.startswith("http") and main not in out and not same_amazon_image_exists(out, main):
-        out.insert(0, main)
+    if isinstance(main, str) and main.startswith("http"):
+        main = urldefrag(main).url
+        if main not in out and not same_amazon_image_exists(out, main):
+            out.insert(0, main)
     return out
 
 

@@ -73,11 +73,13 @@ ROLE_POLICY_FIELDS=('role_specific_rules','role_visual_direction')
 
 
 def scope_image_policy(policy: dict, roles) -> dict:
-    """Only explicitly role-keyed maps narrow; unknown/shared constraints stay global."""
+    """Project role declarations while retaining shared product constraints."""
     families={str(role).split('_',1)[0] for role in roles}
     known={'main','scene','func','size'}
     if families-known:raise RequiredRolePolicyError('Invalid policy role scope')
     result=deepcopy(policy);had_id=result.pop('policy_id',None)
+    if 'replaceable_staging' in policy:
+        result['replaceable_staging'] = _staging_in_scope(policy, families)
     for field in ROLE_POLICY_FIELDS:
         mapping=policy.get(field)
         if mapping is None:mapping={}
@@ -91,12 +93,12 @@ def scope_image_policy(policy: dict, roles) -> dict:
 def _staging_slots(value: Any) -> list[dict[str, Any]]:
     if value is None:
         return []
-    fields = {'target_id', 'physical_scope', 'roles', 'environment_modes', 'non_sold_required'}
+    fields = ('target_id', 'physical_scope', 'roles', 'environment_modes', 'non_sold_required')
     if not isinstance(value, list):
         raise RequiredRolePolicyError('replaceable_staging requires typed non-sold target slots')
     seen, slots = set(), []
     for row in value:
-        if (not isinstance(row, dict) or set(row) != fields
+        if (not isinstance(row, dict) or row.keys() != set(fields)
                 or not isinstance(row['target_id'], str) or not re.fullmatch(r'[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*', row['target_id'])
                 or row['target_id'] in seen or row['non_sold_required'] is not True
                 or not isinstance(row['physical_scope'], str) or not row['physical_scope'].strip()):
@@ -115,15 +117,25 @@ def authorized_staging_targets(policy: dict[str, Any], sources=(), *, role='', e
     protected=[{'source_id':source['source_id'],'object_id':obj['object_id']}
                for source in sources for obj in source.get('observation',{}).get('objects',[])
                if obj.get('sale_membership') in {'product','included_accessory','unknown'}]
-    result = {}
-    for slot in _staging_slots(policy.get('replaceable_staging', [])):
-        if role and (role.split('_', 1)[0] not in slot['roles']
-                     or role.split('_', 1)[0] == 'main' and policy.get('main_image_policy') == 'white_background'):
-            continue
-        if environment_mode and environment_mode not in slot['environment_modes']:
-            continue
-        result[slot['target_id']] = {**slot,'protected_instances':protected}
-    return result
+    families = {role.split('_', 1)[0]} if role else None
+    return {slot['target_id']: {**slot, 'protected_instances': protected}
+            for slot in _staging_in_scope(policy, families, environment_mode)}
+
+
+def _staging_in_scope(policy, families, environment_mode=''):
+    slots = _staging_slots(policy.get('replaceable_staging'))
+    return [{**slot, 'roles': roles} for slot in slots
+            if (not environment_mode or environment_mode in slot['environment_modes'])
+            and (roles := [r for r in slot['roles'] if families is None or r in families])]
+
+
+def scoped_planning_art(art, policy, roles):
+    if not policy or 'replaceable_staging' not in policy:
+        return art
+    allowed = {s['target_id'] for s in _staging_in_scope(policy, {r.split('_', 1)[0] for r in roles})}
+    return {**art, 'palette_direction': {
+        group: colors for group, parts in art['palette_direction'].items()
+        if (colors := {part: color for part, color in parts.items() if f'{group}.{part}' in allowed})}}
 
 
 def _string_list(value: Any) -> list[str]:

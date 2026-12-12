@@ -1,8 +1,8 @@
-# Production Readiness 1.0 — Architecture Baseline
+# Production Readiness 1.0 — Current Architecture and Operating Contract
 
-**Baseline branch:** `codex/model-native-image-refactor`  
-**Baseline commit:** `a74dc61542360ca1ae8ccb30194380d2921cafc9`  
-**Status:** Phase 0 architecture specification; not a live-production acceptance.
+**Baseline branch:** `codex/model-native-image-refactor`
+**Audited commit:** `504cc7c2368b149a45b50a4901a01ab4bc2d60ec`
+**Current implementation:** uncommitted 2026-11-16 remediation; user requested no commits/push. Exact working-source hashes and validation are recorded in `docs/remediation_20261116/`. This document is the current contract, not a live acceptance result.
 
 ## 1. Product objective
 
@@ -101,6 +101,18 @@ The production workspace, order leases, budget policy and durable receipts remai
 
 The console should report task-level blockers and actionable owner/reason, not invent a second status authority. It may issue only existing scoped review/reconciliation actions.
 
-## 7. Phase 0 decision
+## 7. Frozen operating decisions C01–C06
 
-Architecture direction is to converge the current implementation, not replace it. The first engineering changes must be selected from the gap audit and failure matrix, one owner at a time, with obsolete paths/tests removed in the same change. This document does not certify that the current implementation already satisfies the target.
+**C01 — Admission and completion.** `eligible` means the existing scoped preflight is ready; `needs_input` maps to its explicit field/source audit and the original exception/task records; `unsupported` means category/contract rejection before spending. These are descriptions, not new runtime states. Formal orders use `production:true`, `upload:true`, full discovered family, all frozen roles and all nine stages. No child/role disappears after a failure. The current budget commitment is bounded progressive work, not a guarantee that a given balance can complete the family. Strict mode uses the same ledger and cannot manufacture a completion guarantee. Price, stock, compliance and GTIN facts must come from the seller's applicable source, not a reference ASIN or an implementation default.
+
+**C02 — Recovery.** Stage owners provide typed request outcome and reason; JobState projects task_status, reason_code, next_action, resume_condition and remote_request_allowed. Error words such as timeout/503 are not retry evidence. Known-unsent work uses the original bounded policy; unknown work waits for its original response or an explicit resolution. A complete malformed QA response is a protocol failure, not a factual inconclusive result. A valid inconclusive/failed factual check remains with the sole QA and existing human-review owner. A changed wake fingerprint is not permission to spend.
+
+**C03 — Commit and maintenance.** The original worker self-registers PID, process creation time and lease before entering business code. Canonical artifacts use the existing ledger's activation guard around atomic replacement. An image-finalization child must still descend from that live registered process, under the same current lease; inherited environment variables alone are insufficient. The raw-evidence branch of that same guard excludes consistent-snapshot maintenance but does not require a live lease; late response bytes can therefore survive without promoting any current artifact. Normal writer lock order is job/owner lock, then the original maintenance lock, then a short SQLite transaction. Backup takes the maintenance lock first and attempts job locks non-blockingly; any occupied job lock aborts the snapshot instead of waiting in reverse order. No network or rendering runs inside the ledger transaction. Raw commits made inside that transaction reuse its maintenance exclusion. Files flush before rename/link; POSIX directory sync is supported. Windows directory durability and physical power-cut recovery are not claimed from process tests. Temporary atomic-write files are not snapshot members. Immutable native bodies, receipt metadata, current artifacts and the original ledger remain distinct authorities.
+
+**C04 — One decision, one revision.** Console/CLI store an original action before work. An intent fixes order, child, role, task/prompt, old candidate SHA, reason, mode and revision. Only the original worker runs it; duplicate decisions cannot allocate revision 2 or erase a rejection. Saved bytes resume locally. A stale candidate alone never grants regeneration. Visual approval cannot override a deterministic identity/file gate. Read-only previews do not create action journals.
+
+**C05 — Money.** The existing original ledger owns count caps, optional integer monetary upper bounds, pricing evidence, completion holds and all physical admissions. Unknown and unpriced history remains charged/reserved or unreconciled; NULL is never zero. Holds are bounded to current work and released on settlement. `authorize-budget` is the only budget-change path. The observed production policy remains schema 3 / count_only_trial / max_paid_calls 500, with 407 existing admissions; the remaining count is not a monetary authorization. No actual production policy/schema was modified during this remediation. Seller facts, current provider prices and a real monetary ceiling are not inferred.
+
+**C06 — Service and delivery.** The chosen deployment is this Windows machine, current user, `D:\anaconda\python.exe`, loopback port 8766, original fixed ledger, and desktop exception notices; optional HTTPS webhook uses the same alerts. Task Scheduler only supervises `factory.py batch serve --dispatch`, with three restart attempts, one minute apart. It does not clear pause, modify a budget or decide an order. Service exit preserves the user's pause state. `/healthz` checks source identity, dispatcher/thread/heartbeat, overdue leases, queue claim progress and notice delivery; HTTP page availability alone is insufficient. Notices retry at most five times per channel configuration, retain a stable event identity, and acknowledgement never approves work. A delivered record means channel acceptance, not proof a person read it. Configuration is loaded from the existing workspace env files; no endpoint secrets enter status output.
+
+URL retention is the seller's bound publication policy. verification_max_age_seconds is only the saved GET/SHA evidence freshness window, not object lifetime. Expiry does not authorize another PUT or indefinite maintenance. Archived ZIP bytes can remain downloadable while current listing eligibility is blocked. Real deployment, notice delivery, four-family quality and the 72-hour window require their own evidence.

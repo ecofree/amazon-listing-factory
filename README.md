@@ -4,20 +4,20 @@ This is the product-neutral foundation for Amazon listing automation. The reusab
 
 `products/<category>/manifest.yaml` declares the category lifecycle and required-role policy. `core/production.py` is the only production controller.
 
-## Current production hold (2026-11-02)
+## Production and delivery
 
-The system is **not live-accepted**. See the [convergence checkpoint](docs/remediation_convergence_20261024/IMPLEMENTATION.md) and [current workspace operations](docs/remediation_convergence_20261024/OPERATIONS.md). Paid production, diagnostics and storage require the fixed workspace, an enrolled lease and durable receipts. New workspaces start paused until the authorized current batch is resumed. Historical reconciliation is not a prerequisite for new tasks; original historical files remain untouched. Standalone examples below are not spending authorization. Never create a new batch to bypass an order's consumption or unknown response. Business/template preflight may block before payment. No real images or complete listing package have been accepted for the current family.
-
-The six-package continuity implementation is now covered by isolated engineering contracts, not live acceptance. [Implementation and verification](docs/continuity_implementation_20261030/IMPLEMENTATION.md). Complete progressive production uses child work units with same-ledger closing-capacity reservations; the full family and additional-gallery goals remain intact. Explicit strict preflight is retained. No paid services, historical jobs or production ledger were operated for this verification.
+The local console shows the current workspace pause flag, eligible orders, required images, optional receipt waits, and the archived XLSM and ZIP for each delivered family. Production runs on the original enrolled lease. A new required image is published in the same invocation. Once required URLs and copy are ready the controller commits the formal package. A missing optional image can resume on evidence from its original request. See [workspace operations](docs/unattended_batches.md).
 
 ## Commands
 
-Create the isolated project environment once; SAM continues using its existing dedicated interpreter:
+Create the isolated project environment once:
 
 ```powershell
 D:\anaconda\python.exe -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
+
+Ship the indexed working copies of `core/`, `products/`, `configs/`, `schemas/`, `scripts/`, `templates/`, `tests/` and `requirements.txt` together. The Windows scheduled task uses the interpreter passed to `Install-ProductionConsole.ps1`. Installation synchronizes dependencies and runs workspace validation and isolated regressions before registration. Supply site credentials and mount the existing workspace ledger separately. For an update, keep the service paused, verify the replacement with that interpreter, and bind the verified source revision before resuming.
 
 Set the Python executable once before direct `factory.py` commands:
 
@@ -49,12 +49,12 @@ Create a bed-frame job:
   --template D:\Amazon_pics\BED_FRAME_test.xlsm
 ```
 
-Run image QA stages without producing upload templates:
+Run image production without public publishing or upload templates:
 
 ```powershell
 & $env:AMAZON_FACTORY_PYTHON D:\Amazon_pics\amazon_listing_factory\scripts\factory.py run `
   --job D:\Amazon_pics\amazon_listing_factory\jobs\B0XXXXXXX_YYYYMMDDTHHMMSS `
-  --stages fetch,copy,download,classify,brief,generate,qa `
+  --stages fetch,copy,download,classify,brief,generate `
   --workers 2
 ```
 
@@ -70,17 +70,9 @@ Preview the resolved plan without network calls or subprocesses:
   --dry-run
 ```
 
-Resume after a failure or human review. `job_state.json` records the stage/task state and unresolved errors. Older state schemas are rejected. Do not recreate an order to reset spending or unknown outcomes; historical work requires separately authorized, scoped reconciliation.
+Register work in the [batch console or manifest](docs/unattended_batches.md) as an image test, selected-child production, or whole-family production. Resume failures on their original order. `job_state.json` records each stage and unresolved task.
 
-```powershell
-& $env:AMAZON_FACTORY_PYTHON D:\Amazon_pics\amazon_listing_factory\scripts\factory.py run `
-  --job D:\Amazon_pics\amazon_listing_factory\jobs\B0XXXXXXX_YYYYMMDDTHHMMSS `
-  --production `
-  --resume `
-  --upload
-```
-
-Create one of the supported categories and run the product-neutral pipeline:
+For local maintenance, create a job directory and preview its image stages:
 
 ```powershell
 & $env:AMAZON_FACTORY_PYTHON D:\Amazon_pics\amazon_listing_factory\scripts\factory.py new-job `
@@ -91,28 +83,23 @@ Create one of the supported categories and run the product-neutral pipeline:
   --config D:\Amazon_pics\amazon_listing_factory\config.local.env
 
 & $env:AMAZON_FACTORY_PYTHON D:\Amazon_pics\amazon_listing_factory\scripts\factory.py run `
-  --job D:\Amazon_pics\amazon_listing_factory\jobs\B0XXXXXXX_YYYYMMDDTHHMMSS
+  --job D:\Amazon_pics\amazon_listing_factory\jobs\B0XXXXXXX_YYYYMMDDTHHMMSS `
+  --stages fetch,download,classify,brief,generate --dry-run
 ```
 
-The canonical stages are `fetch,copy,download,classify,brief,generate,qa,publish,template`. The sole QA stage checks file integrity and source-bound hard facts. Current passing evidence automatically permits release; inconclusive evidence enters the existing human review with exit code `3`. Review these exceptions through the local batch console or `factory.py review`; the original enrolled dispatcher resumes within the existing budget. A standalone `run --production` does not create worker or spending permission. Hard-fact failures remain blocked, and a current human rejection still prevents release. Required approved roles may upload independently; classified sources remain visible in release diagnostics without blocking successful siblings. An incomplete required family returns `4` and cannot produce a template. The authorities are `source/product_family_v3.json`, `reports/run_scope_v5.json`, `reports/copy_v1.json`, `images/download_manifest_v2.json`, `reports/final_source_intents_v2.jsonl`, `reports/visual_design_kits_v20.jsonl`, `reports/image_tasks_v13.jsonl`, `reports/image_prompts_v2.jsonl`, `reports/candidate_manifests/<child>/<role>/<task_fingerprint>/candidate<N>.json` (`CandidateManifestV9`), `reports/qa_evidence_v5.jsonl`, `reports/human_review_v5.json`, `reports/release_manifest_v6.json`, and `reports/production_summary_v3.json`. Runtime task state belongs only to `job_state.json`; generated-candidate identity belongs only to `CandidateManifestV9`. A failed role does not invalidate successful sibling downloads, classifications, generated images, QA results, or uploads.
-
-```powershell
-& $env:AMAZON_FACTORY_PYTHON D:\Amazon_pics\amazon_listing_factory\scripts\factory.py review `
-  --job D:\Amazon_pics\amazon_listing_factory\jobs\JOB_ID `
-  --child CHILD_ASIN --role main --approve
-```
+The canonical stages are fetch, copy, download, classify, brief, generate, publish, and template. Valid generated images are delivered to the job-local `Fianl_pics` folder as soon as their bytes are committed. In a formal order, the current candidate, provider receipt and same-child contract determine publication eligibility. Paid requests require the enrolled order's spending authority. A failed image remains scoped to its role.
 
 Persistent unattended batches use the existing production pipeline in isolated job processes:
 
 ```powershell
-& D:\anaconda\python.exe -B -X utf8 scripts/factory.py batch create --state runtime/production.sqlite --input my-batch.json
-& D:\anaconda\python.exe -B -X utf8 scripts/factory.py batch run --state runtime/production.sqlite
-& D:\anaconda\python.exe -B -X utf8 scripts/factory.py batch serve --state runtime/production.sqlite
+& .\.venv\Scripts\python.exe -B -X utf8 scripts/factory.py batch create --state runtime/production.sqlite --input my-batch.json
+& .\.venv\Scripts\python.exe -B -X utf8 scripts/factory.py batch run --state runtime/production.sqlite
+& .\.venv\Scripts\python.exe -B -X utf8 scripts/factory.py batch serve --state runtime/production.sqlite
 ```
 
-See [the current batch input and operations guide](docs/unattended_batches.md) and [the continuity implementation / remaining work](docs/continuity_implementation_20261030/IMPLEMENTATION.md). New batches/CLI runs use explicit `progressive` execution; `strict` immediate-delivery preflight remains available. Partial source families preserve the full known target denominator, while independent assets can advance. Listing readiness and all-frozen-output completion are separate projections, not separate editable authorities. The retired `run_full_job.ps1` entry has been removed. Only new jobs explicitly listed in the manifest are enrolled. Normal stage execution remains in `production.run_job`; the batch ledger owns dispatch and spending only. Unknown provider results retain their original receipts. Human decisions use the existing review authority and wake waiting jobs. The console serves only on loopback.
+See [the current batch input and operations guide](docs/unattended_batches.md) and [the continuity implementation / remaining work](docs/continuity_implementation_20261030/IMPLEMENTATION.md). New batches/CLI runs use explicit `progressive` execution; `strict` immediate-delivery preflight remains available. Partial source families preserve the full known target denominator, while independent assets can advance. Listing readiness and all-frozen-output completion are separate projections, not separate editable authorities. The retired `run_full_job.ps1` entry has been removed. Only new jobs explicitly listed in the manifest are enrolled. Normal stage execution remains in `production.run_job`; the batch ledger owns dispatch and spending only. Unknown provider results retain their original receipts. A bound receipt or source correction can wake its owning task. The console serves only on loopback.
 
-A complete package is committed under `job/delivery/<revision>/listing-package.zip` only after current copy, release, publish and workbook gates pass. Downloads verify the commit and current file hashes. The package is not an Amazon acceptance receipt. Image roles without sufficient factual evidence still require human review; automatic eligibility remains subject to real-output acceptance.
+A complete package is committed under `job/delivery/<revision>/listing-package.zip` only after current copy, release, publish and workbook gates pass. Downloads verify the commit and current file hashes. The package is not an Amazon acceptance receipt. Optional pending images stay visible in the release manifest and do not block a verified listing package.
 
 Run fast production checks:
 
@@ -125,15 +112,14 @@ Use this script as the normal production admission gate. Do not use
 `run_fast_checks.ps1` runs the explicit, budgeted modules for the current
 reachable production path.
 
-See `docs/operator_runbook.md` for production upload, local QA dry runs, template enrichment, and image policy details.
+For offline image comparisons, follow the [frozen image review guide](docs/生产流程回归记录.md#冻结测试如何判断图片可用性).
+Run `python -m tests.frozen_first_round --help` for the inventory, receipt and observation inputs.
+The report separates factual accuracy, intended use, design execution and rework. No score dispatches a job.
 
-Visual planning, source observation, and design-binding reviews use the configured registry priority:
-Zivv `gemini-3.8-flash-tiered`, Krill `gemini-3.8-flash`, Krill `gemini-3.7-flash`,
-then Zivv `gemini-3.7-flash-tiered`. Yunwu remains a later reserve.
-Krill uses `KRILL_VISUAL_PLANNING_API_KEY`; Zivv uses `ZIVV_API_KEY`.
-Zivv 3.8 has passed text and image-input checks and is the active primary; Zivv 3.7 remains a reserve.
-The two Krill routes remain disabled while their configured key rejects them with HTTP 403.
-Grant the existing Krill key the requested model permissions before enabling and verifying those routes.
+See `docs/operator_runbook.md` for production upload, image production dry runs, template enrichment, and image policy details.
+
+Visual planning uses Zivv `gemini-3.8-flash-tiered` with `ZIVV_API_KEY`.
+It is the only planning route in the production registry. Source images are classified by local rules.
 
 Run and record a live smoke test for an enabled visual-planning route when provider connectivity needs verification:
 
@@ -148,10 +134,10 @@ Run and record a live smoke test for an enabled visual-planning route when provi
 - Validate the strict `ProductFamilyV3` input and produce exact-grouped `CopyV1` AI copy.
 - Download each source URL once, validate its bytes/SHA, and reuse successful downloads on resume.
 - Form one immutable `FinalSourceIntentV2` per downloaded source with deterministic rules and visual recovery only for genuinely ambiguous evidence; child-level arbitration selects at most one size source without mutating completed rows.
-- Create one model-authored `VisualDesignKitV20` per selected child: one shared family art direction plus source-bound creative briefs. It cannot define product facts or structure.
+- Create one model-authored `VisualDesignKitV21` per selected child: one shared family art direction plus source-bound creative briefs. It cannot define product facts or structure.
 - Build independent `ImageTaskV13` reference-edit contracts and precompile immutable `ImagePromptV2` rows during brief formation. Generation reads those prompts and never replans or repairs them at runtime.
 - Run image generation providers.
-- Produce explicit `QAEvidenceV5` hard-fact results; use `HumanReviewV5` only for inconclusive evidence and explicit rejections.
+- Deliver the candidate immediately. Public storage requires the current source and provider bindings.
 - Publish `ReleaseManifestV6`-approved required roles to R2 without retransmitting unchanged candidate SHAs.
 - Build Amazon template plans through category adapters.
 - Write audit, provenance, and final status reports.
@@ -166,14 +152,14 @@ Each product plugin owns category-specific rules:
 - Image role definitions.
 - Product preservation rules.
 - Scene/style rules.
-- Source-bound QA integrity, model identity, hard-fact contract and receipt policies.
+- Source-bound publication, candidate integrity and durable receipt policies.
 - Source-bound human visual checks.
 - Copy constraints.
 - Category risk rules.
 
 ## Product Plugins
 
-`bed_frame`, `artificial_tree`, `bathroom_cabinet`, and `medicine_cabinet` use the same production controller and each declares one required-role policy and main-image strategy. Bed frames use a product-first lifestyle main image; the other enabled categories require a white external canvas. Cabinet contents on intended storage surfaces may remain when they do not hide product structure. `FinalSourceIntentV2` selects main from the reliable observed appearance reference rather than fixing source_00, assigns one final role to every usable source, uses rich multi-measurement evidence for the single size authority, and recovers every other decodable product image as scene or func; only an unusable source remains `review_required`. `VisualDesignKitV20` gives the child planner one visual-plan authority, including evidence-scoped copy and SAM tool decisions, without allowing it to redefine catalog facts. Every executable `ImageTaskV13` has one primary editable view; same-child auxiliary evidence and explicitly approved design references have separate declared purposes. Product facts come from `ProductFamilyV3`, and auxiliary images do not authorize new geometry. Scene, function, and size never fall back to main; without an actual size authority the size task remains pending evidence instead of inventing a spec-only render. QA records local integrity and model comparisons of product structure, quantity, color, authorized text, measurements and publishing requirements against bound same-child references. The single release manifest permits current factual passes; uncertainty requires source-bound human resolution. QA does not judge aesthetics or regenerate images. `office_chair` is unsupported and is rejected by validation, job creation, and production entry points.
+`bed_frame`, `artificial_tree`, `bathroom_cabinet`, and `medicine_cabinet` use the same production controller and each declares one required-role policy and main-image strategy. Bed frames use a product-first lifestyle main image; the other enabled categories require a white external canvas. Cabinet contents on intended storage surfaces may remain when they do not hide product structure. `FinalSourceIntentV2` selects main from the reliable observed appearance reference rather than fixing source_00, assigns one final role to every usable source, uses rich multi-measurement evidence for the single size authority, and recovers every other decodable product image as scene or func; only an unusable source remains `review_required`. `VisualDesignKitV21` gives the child planner one visual-plan authority, including evidence-scoped copy and original photo selection, without allowing it to redefine catalog facts. Every executable `ImageTaskV13` has one primary editable view; same-child auxiliary evidence and explicitly approved design references have separate declared purposes. Product facts come from `ProductFamilyV3`, and auxiliary images do not authorize new geometry. Scene, function, and size never fall back to main; without an actual size authority the size task remains pending evidence instead of inventing a spec-only render. Generation validates image integrity and source binding and delivers each candidate locally. The release manifest verifies the current candidate and same-child evidence for public publishing. `office_chair` is unsupported and is rejected by validation, job creation, and production entry points.
 
 `RunScopeV5` fixes the complete child/source inventory when a job is first scoped. Every successfully classified main, scene, function, and size source forms its own image task. Ambiguous sources remain explicit as `review_required` and can receive a SHA-bound role decision with `factory.py review-source-role`; template slot limits are applied later with an audit instead of silently shrinking the generation inventory.
 
@@ -189,25 +175,24 @@ Copy `configs/api_registry.example.json` to `configs/api_registry.json`, or set
 
 Registry entries are routed automatically:
 
-- Visual-planning routes create the child-level `VisualDesignKitV20`; the existing candidate QA stage uses the explicit `vision_qa` route for hard facts only. Missing references, malformed responses and uncertain evidence enter the existing review queue. Generation-only runs do not require a QA route.
-- Source-image classification is deterministic by default; only ambiguous non-primary sources may use a configured visual recovery provider.
+- Gemini handles visual planning before generation. Local rules classify source images, with OCR supplying text when needed.
 - `gpt-image-2*` models join the image-generation provider pool.
 
 Image generation `api_type` values:
 
-- `openai_images_edit`: OpenAI-compatible multipart `/images/edits` gateways, such as Krill.
+- `openai_images_edit` sends multipart requests to OpenAI-compatible `/images/edits` gateways.
 
 For an OpenAI-compatible image edit gateway, set `base_url` to the provider's `/v1`
 base URL. The registry will call `base_url + "/images/edits"` automatically:
 
 ```json
 {
-  "name": "krill_gpt_image_2",
+  "name": "example_gpt_image_2",
   "family": "image_generation",
   "scope": "image_generation",
   "api_type": "openai_images_edit",
-  "base_url": "https://api.krill-ai.com/v1",
-  "key_env": "KRILL_AI_API_KEY",
+  "base_url": "https://images.example.com/v1",
+  "key_env": "IMAGE_PROVIDER_API_KEY",
   "model": "gpt-image-2",
   "enabled": true
 }
@@ -217,58 +202,24 @@ Use `key_env` for shared configs, then put the actual token in `config.local.env
 For a private local-only `AMAZON_FACTORY_API_REGISTRY` payload, `api_key` is also supported.
 Do not put secrets in `configs/api_registry.json` if the file will be shared.
 
-## Local product protection regions
+## Reference-image editing
 
-The existing child `brief` owns one visual plan and uses SAM as a local tool. Classification
-supplies source evidence and the fixed output inventory; there is no separate claim/depiction
-reviewer and no inherited source-point verdict cache. The planner inspects actual SAM results
-and accepts, performs one concrete region/plan modification, or stops with a reason.
-Accepted protection binds an RGBA mask to the first edit base before task fingerprinting. Generation projects its alpha into an opaque RGB region map, appended as the last ordinary image reference (white preserves, black permits only contracted edits); no dedicated API mask is sent. Existing evidence attachment numbers stay fixed. This is visual guidance, not a pixel lock.
-Generation retries and paid-response recovery reuse that artifact; they do not run SAM.
+The child visual planner selects original photographs and observed product instances by ID.
+The generator receives the editable photograph, selected same-child product or measurement
+evidence and any explicitly approved design references. A complete, source-bound plan can
+go straight to image generation. Existing request receipts retain the actual attachments sent.
 
-Configure only local dependencies in the ignored `config.local.env`:
-
-```dotenv
-SAM31_PYTHON=<existing SAM virtualenv>/Scripts/python.exe
-SAM31_COMFY_ROOT=<existing ComfyUI checkout>
-SAM31_WEIGHTS=<local tested SAM3.1 INT8 safetensors>
-SAM31_WEIGHTS_SHA256=<verified SHA256>
-```
-
-The main process uses the project `.venv\Scripts\python.exe` (Python 3.12); shared Anaconda packages are not inherited. The inference subprocess runs offline,
-uses the existing `host_gpu_auto` lease and exits at the end of the brief batch. Candidate
-masks are bound to the current job, child, exact source, geometry, intent and backend files.
-A requested but unavailable/ambiguous region remains pending; unaffected outputs continue.
-The planner explicitly declares evidence support and gives an image-specific reason when
-protection is inapplicable. A visible, bound whole-product appearance needs no artificial
-functional-feature requirement. Same-position opaque products are the initial scope; mixed transparent or
-reflective surfaces and targeted edits on a new candidate base are not declared supported.
-Masks guide the image model and do not guarantee unchanged product pixels.
-
-Selected instances/windows and editable exclusions enter the current edit contract.
-SAM proposes its best nonempty result per unit; positive/negative hits are diagnostics, not
-permission to discard a whole cabinet or certify material ownership. Empty protection cannot
-be accepted. Only the planner accepts the exact resulting content; changed masks require a
-new-content confirmation. Missing/invalid/no-op actions stop instead of repeating a diagnosis.
-Physical planning allowances belong to the existing frozen child journal, with at most five roles per request
-and one modifying decision per role. Input/version changes never reset stored consumption. Saved responses/actions recover locally;
-only evidenced unsent requests may release an unused planning reservation. Transient outages can resume
-within that same budget, while semantic/no-progress stops need corrected input.
-
-The current artifact is VisualDesignKitV20 with bound effective brand/policy inputs (`single-planner-bound-design-input-v2`). Old planning jobs are rejected before image-stage
-state writes or remote calls; keep their candidates and paid receipts, do not rename files or
-copy approvals into the new contract. JobState stays at version 8. This is not proof that a
-remote image provider obeys masks; local candidate checks and source-bound factual QA remain mandatory, with uncertain results sent to the existing human queue.
+VisualDesignKitV21 binds each role to its source evidence and visual plan. The original receipt records the actual inputs for each historical delivery. Public publishing uses the current candidate and its verified source and provider bindings.
 
 Native images are checked before sizing: non-solid, square, 1024..4096 pixels;
 output bytes <=32 MiB, response envelope <=48 MiB, pixels <=16,777,216.
 Required white mains need source-bound factual confirmation of the full external background; white edge pixels do not prove it. Uncertain background evidence requires human resolution.
 Rejected output retains its paid receipt; resume does not pay for another result.
 There is no global automatic unknown-result replacement path. A current, unconsumed operator authorization
-permits one bound replacement within the existing three-replacement chain ceiling and original order budget. Different
+permits one bound replacement for its original receipt. Different
 accounts/model aliases at one gateway share transport cooldown and one half-open probe.
-An operator may explicitly authorize one replacement using `factory.py review --job <job-dir>`
-with `--response-action approve_one_resend --response-receipt <job-relative-receipt> --reason <evidence>`.
+An operator may explicitly authorize one replacement using `factory.py resolve-image-response --job <job-dir>`
+with `--action approve_one_resend --receipt <job-relative-receipt> --reason <evidence>`.
 Do not use `confirmed_not_generated` for a rejected paid output: rejection does not
 prove the remote provider did not generate or charge. See `docs/architecture.md`.
 
@@ -308,7 +259,7 @@ The branch subsequently advanced to `15a9d5c` with a test-fixture correction: th
 
 ### Phase 6 implementation
 
-The offline gate now includes OS-level dispatcher kill/restart, HumanReviewV5 write-before-wake crash recovery, and two independent dispatcher processes competing for one resumed order. GitHub Actions run [43402323893](https://github.com/ecofree/amazon-listing-factory/actions/runs/43402323893) passed on Ubuntu and Windows; the curated suite passed 100/100 in 55.505 seconds. See [OS-level recovery report](docs/production_readiness_1/OS_LEVEL_DISPATCHER_AND_REVIEW_CRASH_20261113.md). This remains synthetic stage execution, not live production acceptance.
+The 2026-11-13 offline report covered OS-level dispatcher kill/restart and competing dispatcher processes. GitHub Actions run [43402323893](https://github.com/ecofree/amazon-listing-factory/actions/runs/43402323893) passed on Ubuntu and Windows; the curated suite passed 100/100 in 55.505 seconds. See [OS-level recovery report](docs/production_readiness_1/OS_LEVEL_DISPATCHER_AND_REVIEW_CRASH_20261113.md). This remains synthetic stage execution, not live production acceptance.
 
 The offline CI workflow is being extended to run process-recovery and synthetic ledger tests on `windows-latest`, matching the production operator environment. Both Ubuntu and Windows jobs must pass before the offline engineering gate is green.
 
@@ -320,7 +271,7 @@ The final local/live acceptance instructions are in [CODEX_FINAL_ACCEPTANCE.md](
 
 ### Phase 5 implementation
 
-QA/release/template/delivery gates were reviewed and retained: uncertainty remains human-review, submit-ready remains full-family, URLs remain candidate-SHA/retention bound, and package commit remains hash verified. No real-output quality claim is made. See [Phase 5 quality and delivery gate audit](docs/production_readiness_1/PHASE5_IMPLEMENTATION.md).
+The [Phase 5 report](docs/production_readiness_1/PHASE5_IMPLEMENTATION.md) records the earlier gates. Current generation delivers local images as each candidate is committed. Public release requires a candidate-bound human decision, verified URLs and a full-family workbook for submit-ready delivery.
 
 ### Phase 4 implementation
 

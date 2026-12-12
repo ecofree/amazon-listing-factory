@@ -69,6 +69,7 @@ extractors:
       - Model
     dimensions:
       - Item Dimensions L x W x H
+      - Item Dimensions D x W x H
       - Product Dimensions
       - Item Dimensions
       - Dimensions
@@ -126,9 +127,10 @@ image_generation:
       source_fields: [Height, Item Height, Product Height]
       tuple_fields: [Item Dimensions D x W x H, Item Dimensions L x W x H, Product Dimensions, Item Dimensions]
   planning_guidance:
+    - "Design the bedroom around this child's actual frame finish. Establish a focal point, room depth, circulation, light direction and the frame's placement before choosing textiles and furniture. Vary the spatial composition to show what each view is for. Carry colors through the room in proportions suited to each shot."
     - "Use source-supported bed subtype and audience. A fixed side opening is not a hinged gate or permission to add a foot-end entrance; do not infer a child's age or Montessori use from color."
     - "When visible, retain the whole bed's roof, chimney, caps and supports even when a function view discusses slats. Keep partial slat views partial; a whole-bed count does not fill cropped views."
-    - "Bind pine frame, plywood slats and material samples to their own source facts/views. Mattress size, recommended thickness, frame dimensions and per-bunk load are different properties."
+    - "Bind frame, slats and material samples to their own source facts/views. Keep the observed nominal mattress size beside its header, separate from thickness, frame dimensions and per-bunk load."
   main_image_policy: product_first_lifestyle
   template_image_role_order: [main, scene, func, size]
   structure_invariants:
@@ -178,9 +180,9 @@ image_generation:
       - unsupported nursery, Montessori or age-suitability assumptions
   role_visual_direction:
     main:
-      - Present the complete bed frame in normal use with a mattress and designed bedding, in a bright contemporary US bedroom suited to the actual audience; keep the frame recognizable and do not imply bedding is included. Main remains product-first lifestyle.
+      - Stage the complete bed as a product-first lifestyle main. Specify a different non-sold duvet or coverlet, fabric or pattern, and pillow arrangement from the actual photograph. Choose a coordinated textile palette visibly different from its bedding, with new bed-making and room styling suited to this frame. Keep the sold upholstery and any included textiles faithful.
     scene:
-      - Design a distinct believable room composition and lifestyle moment for the evidenced audience.
+      - Create a distinct bedroom and use moment. Describe the new bed linen, pillow grouping, visible floor space and room focal point. Change the non-sold bedding design and arrangement from the source and distinguish the shot from the main. Keep sold or included textile components faithful.
     func:
       - Use a photo-led editorial feature composition with the bed frame as the hero and the title in genuine open image space; use sparse annotations, not stacked cards or dashboard grids.
       - Retain the evidenced bed-frame feature and its physical construction within the newly planned presentation.
@@ -191,5 +193,3 @@ image_generation:
       - Show room scale and intended audience through suitable staging and a supported product viewpoint
     size:
       - Preserve confirmed frame dimensions and dimension endpoints
-    func:
-      - Show only source-supported storage, support, clearance, or safety features

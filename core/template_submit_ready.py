@@ -21,8 +21,8 @@ def listing_prices(child, business, *, submit_ready):
     if not price and business.get('marketplace', 'US') == 'US':
         price = '0.00'  # The US template explicitly accepts zero for no reference price.
     selling = normalize_price_value(business.get('selling_price'))
-    if policy == 'same_as_list_price':
-        selling = normalize_price_value(price) or selling
+    if policy == 'same_as_list_price' and not selling:
+        selling = normalize_price_value(price)
         if not selling and own and str(offer.get('current_currency') or '').upper() in {'$', 'USD', 'US$'}:
             selling = normalize_price_value(offer.get('current_price'))
     return {'list_price':price, 'selling_price':selling}

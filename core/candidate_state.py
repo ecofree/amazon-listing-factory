@@ -18,7 +18,6 @@ from .imagegen_artifacts import (
     staged_imagegen_output,
 )
 from .image_upscale import (
-    MODEL_BACKEND,
     PUBLIC_IMAGE_SIZE,
     UPSCALE_BACKEND,
     POSTPROCESS_POLICY, ImageUpscaleError, upscale_for_publication,
@@ -26,7 +25,7 @@ from .image_upscale import (
 from .image_provider_common import CandidateCommitError
 from .io import file_sha256, read_json, write_json
 from .paths import resolve_job_owned_path
-from .image_reference_context import reference_semantics, validate_reference_set, generation_reference_region_map_bytes, canonical_selection_text
+from .image_reference_context import reference_semantics, validate_reference_set, canonical_selection_text
 
 
 class CandidateStateError(CandidateCommitError):
@@ -49,10 +48,15 @@ _CANDIDATE_MANIFEST_FIELDS = {
 def candidate_inventory(job_dir, rows=()):
     """Persisted revisions vs the evaluated snapshot; no approval or receipt writes."""
     current={(r.get('child'),r.get('role'),r.get('candidate_sha256')) for r in rows if r.get('candidate_sha256')}
-    from .io import read_jsonl
+    from .io import read_image_inventory
     tasks_path=Path(job_dir)/'reports/image_tasks_v13.jsonl'
-    try:tasks={(r['child'],r['role'],r['task_fingerprint']) for r in read_jsonl(tasks_path) if r.get('formation_status')=='ready'} if tasks_path.is_file() else None
-    except (OSError,ValueError,KeyError,TypeError,AttributeError):tasks=None
+    tasks=None
+    if tasks_path.is_file():
+        try:
+            registered,_=read_image_inventory(tasks_path,lambda row: None)
+            tasks={(r['child'],r['role'],r.get('task_fingerprint')) for r in registered if r.get('formation_status')=='ready'}
+        except (OSError,ValueError):
+            pass
     from .image_response import response_inventory
     receipts=response_inventory(Path(job_dir));roles=receipts['roles']
     total=matched=task_bound=unreadable=0
@@ -83,9 +87,9 @@ def production_candidate_error(candidate: dict[str, Any]) -> str:
     return ''
 
 
-def current_candidate(job_dir: str | Path, task: dict[str, Any], *, required: bool = False, revision: int | None = None) -> dict[str, Any]:
+def current_candidate(job_dir: str | Path, task: dict[str, Any], *, required: bool = False, revision: int | None = None, read_only: bool = False, current_prompt=None) -> dict[str, Any]:
     job_path = Path(job_dir).resolve()
-    candidate = _recover_candidate_from_manifest(job_path, task, revision=revision)
+    candidate = _recover_candidate_from_manifest(job_path, task, revision=revision, commit=not read_only, current_prompt=current_prompt)
     if candidate:
         if revision is not None and (candidate['output_path'] != _job_owned_path(job_path, str(task.get('candidate_path') or task['output_path']))
                                     or candidate['request_prompt_fingerprint'] != task.get('request_prompt_fingerprint')):
@@ -118,7 +122,7 @@ def candidate_prompt_current(*, task: dict, candidate: dict, prompt: dict | None
         and reuse.get('current_prompt_sha256') == prompt['prompt_sha256'])
 
 
-def candidate_by_sha(job_dir: str | Path, task: dict[str, Any], candidate_sha256: str) -> dict[str, Any]:
+def candidate_by_sha(job_dir: str | Path, task: dict[str, Any], candidate_sha256: str, *, read_only: bool = False) -> dict[str, Any]:
     """Resolve an explicit choice within this task; never silently fall back."""
     job = Path(job_dir).resolve()
     directory = _manifest_path(job, task, 0).parent
@@ -138,7 +142,7 @@ def candidate_by_sha(job_dir: str | Path, task: dict[str, Any], candidate_sha256
             equivalent = _equivalent_request(job, row, task)
             if path.parent != directory and not equivalent:
                 continue
-            return _recover_bound_manifest(job, row, task, equivalent=equivalent)
+            return _recover_bound_manifest(job, row, task, equivalent=equivalent, commit=not read_only)
     raise CandidateStateError("Explicit candidate SHA is not in the current task")
 
 
@@ -204,7 +208,7 @@ def write_candidate_manifest(
     if task.get('publication_reprocess'):
         manifest['publication_reprocess']=deepcopy(task['publication_reprocess'])
     _validate_manifest_binding(job_path, manifest, task)
-    write_json(_manifest_path(job_path, task, revision), manifest)
+    write_json(_manifest_path(job_path, task, revision), manifest, activation=True)
     return manifest
 
 
@@ -223,7 +227,7 @@ def commit_candidate_output(job_dir: str | Path, task: dict[str, Any], data: byt
     if staging.exists():
         staging.unlink()
     # Providers commonly return 1024x1024.  Size the bytes before the
-    # CandidateManifest is written so candidate, QA, publish and template all
+    # CandidateManifest is written so candidate, publish and template all
     # refer to the exact same 1600x1600 publication artifact.
     native_image = assert_native_image(data)
     normalized = normalize_native_image(data)
@@ -250,7 +254,7 @@ def commit_candidate_output(job_dir: str | Path, task: dict[str, Any], data: byt
     publish_staged_imagegen_output(staging, output)
     if file_sha256(output) != manifest["candidate_sha256"]:
         raise CandidateStateError("Candidate commit changed output bytes")
-    write_json(imagegen_output_marker(output), _marker_from_manifest(manifest))
+    write_json(imagegen_output_marker(output), _marker_from_manifest(manifest), activation=True)
     return manifest
 
 
@@ -261,10 +265,10 @@ def _image_dimensions(path: Path) -> tuple[int, int]:
         return int(image.width), int(image.height)
 
 
-def _recover_candidate_from_manifest(job_path: Path, task: dict[str, Any], *, revision: int | None = None, commit: bool = True) -> dict[str, Any]:
+def _recover_candidate_from_manifest(job_path: Path, task: dict[str, Any], *, revision: int | None = None, commit: bool = True,current_prompt=None) -> dict[str, Any]:
     try:
         selected = _select_candidate_manifest(job_path, task, revision=revision)
-        return _recover_bound_manifest(job_path, selected[0], task, equivalent=selected[1], commit=commit) if selected else {}
+        return _recover_bound_manifest(job_path, selected[0], task, equivalent=selected[1], commit=commit,current_prompt=current_prompt) if selected else {}
     except CandidateStateError:
         raise
     except Exception as exc:
@@ -351,11 +355,15 @@ def _equivalent_request(job_path, manifest, task):
     path = _job_owned_path(job_path, str(manifest.get('prompt_path') or ''))
     if not path.is_file() or not _prompt_trace_current(job_path, manifest):
         return False
-    return canonical_selection_text(path.read_text(encoding='utf-8')) == compile_task_prompt(task=task)
+    recorded = canonical_selection_text(path.read_text(encoding='utf-8'))
+    from .image_tasks import _recorded_task_prompt
+    if manifest.get('task_fingerprint') == task.get('task_fingerprint') and recorded == _recorded_task_prompt(job_path, task, issued=True):
+        return True
+    return recorded == compile_task_prompt(task=task)
 
 
-def _validated_candidate_output(job_path: Path, manifest: dict[str, Any], task: dict[str, Any], *, equivalent=False):
-    _validate_manifest_binding(job_path, manifest, task, equivalent=equivalent)
+def _validated_candidate_output(job_path: Path, manifest: dict[str, Any], task: dict[str, Any], *, equivalent=False,current_prompt=None):
+    _validate_manifest_binding(job_path, manifest, task, equivalent=equivalent,current_prompt=current_prompt)
     output = _job_owned_path(job_path, str(manifest.get("candidate_path") or manifest.get("output_path") or ""))
     staging = _job_owned_path(job_path, str(manifest.get("staging_path") or "")) if manifest.get("staging_path") else None
     candidate_bytes = output if output.is_file() else staging
@@ -371,7 +379,7 @@ def _validated_candidate_output(job_path: Path, manifest: dict[str, Any], task: 
     upscale_backend = str(manifest.get("upscale_backend") or "")
     if dimensions != (PUBLIC_IMAGE_SIZE, PUBLIC_IMAGE_SIZE) or not (
         # Preserve historical error-fallback records; new execution failures never use that fallback.
-        upscale_backend in {UPSCALE_BACKEND, MODEL_BACKEND, 'realesrgan-x4plus'}
+        upscale_backend in {UPSCALE_BACKEND, 'realesrnet-x4plus', 'realesrgan-x4plus'}
         or upscale_backend.startswith(f"{UPSCALE_BACKEND}:fallback_from_realesrgan:")
     ):
         raise CandidateStateError(
@@ -380,18 +388,20 @@ def _validated_candidate_output(job_path: Path, manifest: dict[str, Any], task: 
     return output,candidate_bytes,sha
 
 
-def _adoption_contract(job,request):
+def _adoption_contract(job,request,*,bound=None):
     from .image_tasks import read_image_tasks
     from .image_prompt_compiler import read_image_prompts,compile_task_prompt
     from .status import input_revision_id
-    rows=read_image_tasks(job)['tasks'];prompts=read_image_prompts(job)['prompts']
+    rows,prompts=([bound[0]],[bound[1]]) if bound else (read_image_tasks(job)['tasks'],read_image_prompts(job)['prompts'])
     matches=[t for t in rows if (t['child'],t['role'])==(request['child'],request['role'])]
     selected=[p for p in prompts if (p['child'],p['role'])==(request['child'],request['role'])]
     if (len(matches)!=1 or len(selected)!=1 or matches[0]['formation_status']!='ready'
             or matches[0]['task_fingerprint']!=request['expected_task_fingerprint']):
         raise ValueError('Existing output adoption requires one accepted current ready role, not a pending historical draft')
     task,prompt=matches[0],selected[0]
-    sha=hashlib.sha256(compile_task_prompt(task=task).encode('utf-8')).hexdigest()
+    from .image_tasks import _recorded_task_prompt
+    contracted = _recorded_task_prompt(job,task,issued=True) or compile_task_prompt(task=task)
+    sha=hashlib.sha256(contracted.encode('utf-8')).hexdigest()
     if prompt.get('status')!='ready' or prompt['task_fingerprint']!=task['task_fingerprint'] or prompt['prompt_sha256']!=sha:
         raise ValueError('Current prompt is not bound to the accepted task')
     for ref in task['generation_references']:
@@ -399,17 +409,29 @@ def _adoption_contract(job,request):
     return task,{'task_identity':input_revision_id(task),'current_prompt_sha256':sha}
 
 
-def _adoption_original(job,reference):
+def revision_original_matches(original, task, confirmed_source=''):
+    return (all(original[k]==task[k] for k in ('child','role')) and bool(task.get('source_sha256'))
+            and task['source_sha256'] in (original['source_sha256'], confirmed_source))
+
+
+def _adoption_original(job,reference,*,revision_task=None):
     if not isinstance(reference,dict) or set(reference)!={'path','sha256'}:raise ValueError('Exact original candidate path/SHA required')
     path=_job_owned_path(job,reference['path'])
     if file_sha256(path)!=reference['sha256']:raise ValueError('Original candidate manifest changed')
     original=read_json(path)
-    if (original.get('contract_adoption') or original.get('publication_reprocess') or production_candidate_error(original)
-            or original.get('revision_mode')!='initial'
+    allowed_modes={'initial','full_redraw','targeted_edit'} if revision_task else {'initial','full_redraw'}
+    if (production_candidate_error(original) or (not revision_task and (original.get('contract_adoption') or original.get('publication_reprocess')))
+            or original.get('revision_mode') not in allowed_modes
             or path!=_manifest_path(job,original,original['candidate_revision'])):
         raise ValueError('Select the original provider candidate, not a diagnostic or derived adoption')
-    output,available,_=_validated_candidate_output(job,original,original)
-    if output!=available:raise ValueError('Original candidate needs local finalization first')
+    if revision_task:
+        if any(original.get(k)!=revision_task.get(k) for k in ('child','role','source_sha256')):
+            raise ValueError('Planned revision parent belongs to a different original or slot')
+        output=_job_owned_path(job,original['candidate_path'])
+        if file_sha256(output)!=original['candidate_sha256']:raise ValueError('Planned revision parent pixels changed')
+    else:
+        output,available,_=_validated_candidate_output(job,original,original)
+        if output!=available:raise ValueError('Original candidate needs local finalization first')
     from .image_response import finalized_native_response
     finalized_native_response(job,original)
     return original
@@ -418,7 +440,8 @@ def _adoption_original(job,reference):
 def _adoption_mapping(original,task,mapping):
     if (not isinstance(mapping,list) or any(not isinstance(r,dict) or set(r)!={'original','current','sha256'} for r in mapping)
             or len({r['original'] for r in mapping})!=len(mapping) or len({r['current'] for r in mapping})!=len(mapping)
-            or len(mapping)!=len(original['generation_references']) or len(mapping)!=len(task['generation_references'])):
+            or {r['original'] for r in mapping}!={r['source_id'] for r in original['generation_references']}
+            or {r['current'] for r in mapping}!={r['source_id'] for r in task['generation_references']}):
         raise ValueError('Provide one explicit bijective source-ID/SHA mapping for all original attachments')
     by_id={r['original']:r for r in mapping};projected=[]
     for ref in original['generation_references']:
@@ -426,16 +449,16 @@ def _adoption_mapping(original,task,mapping):
         if not binding or binding['sha256']!=ref['sha256']:raise ValueError('Original attachment mapping changed')
         projected.append(reference_semantics({**ref,'source_id':binding['current']},execution=True))
     if projected!=[reference_semantics(r,execution=True) for r in task['generation_references']]:
-        raise ValueError('Adoption cannot change attachment bytes, order, kinds, extents or masks')
+        raise ValueError('Adoption cannot change attachment bytes, order, kinds or extents')
     if any(original[k]!=task[k] for k in ('child','role','logical_task_id','source_sha256','edit_base_sha256')):
         raise ValueError('Adoption cannot change child, role or original edit base')
 
 
-def _validate_contract_adoption(job,manifest,task):
+def _validate_contract_adoption(job,manifest,task,current_prompt=None):
     from .status import input_revision_id
     try:
         record=manifest['contract_adoption'];request=record['proof']['request']
-        current,proof=_adoption_contract(job,request);original=_adoption_original(job,request['candidate'])
+        current,proof=_adoption_contract(job,request, bound=(task,current_prompt) if current_prompt else None);original=_adoption_original(job,request['candidate'])
         _adoption_mapping(original,current,request['source_mapping'])
         proof.update(request=request,candidate_sha256=original['candidate_sha256'])
         if (proof!=record['proof'] or input_revision_id(proof)!=record['proposal_sha256']
@@ -461,7 +484,7 @@ def adopt_saved_candidate(job_dir,plugin,request,*,apply=False,proposal_sha256='
             or request['confirmation']!='adopt_existing_output_for_current_contract'):
         raise ValueError('Explicit current-contract adoption confirmation required')
     def prepare():
-        if not image_tasks_current(job,plugin,include_optional=True):raise ValueError('Reproject stale tasks with the existing owner and confirm the current role first')
+        if not image_tasks_current(job,plugin,include_optional=True,task_keys={(request['child'],request['role'])}):raise ValueError('Reproject stale tasks with the existing owner and confirm the current role first')
         task,proof=_adoption_contract(job,request);original=_adoption_original(job,request['candidate'])
         if task['task_fingerprint']==original['task_fingerprint']:raise ValueError('Candidate already has this task binding; use normal candidate inspection')
         state=read_json(journal_path(job,task['child']))
@@ -493,7 +516,7 @@ def adopt_saved_candidate(job_dir,plugin,request,*,apply=False,proposal_sha256='
             'decision_id':decision_id,'reason':reason,'decision_fingerprint':fingerprint}
         manifest={**original,'task_fingerprint':task['task_fingerprint'],'input_revision_id':task['input_revision_id'],
             'candidate_revision':0,'contract_adoption':record}
-        _validate_contract_adoption(job,manifest,task);write_json(path,manifest)
+        _validate_contract_adoption(job,manifest,task);write_json(path,manifest, activation=True)
         return {'status':'applied','candidate_sha256':original['candidate_sha256'],'requests_sent':0,'quality_changed':False}
 
 
@@ -515,8 +538,8 @@ def inspect_saved_candidate(job_dir,task,reference):
         'original_task_fingerprint':manifest['task_fingerprint'],'current_task_fingerprint':task['task_fingerprint']}
 
 
-def _recover_bound_manifest(job_path: Path, manifest: dict[str, Any], task: dict[str, Any], *, equivalent=False, commit=True) -> dict[str, Any]:
-    output,candidate_bytes,sha=_validated_candidate_output(job_path,manifest,task,equivalent=equivalent)
+def _recover_bound_manifest(job_path: Path, manifest: dict[str, Any], task: dict[str, Any], *, equivalent=False, commit=True,current_prompt=None) -> dict[str, Any]:
+    output,candidate_bytes,sha=_validated_candidate_output(job_path,manifest,task,equivalent=equivalent,current_prompt=current_prompt)
     if not output.is_file():
         if not commit:return {}
         publish_staged_imagegen_output(candidate_bytes, output)
@@ -535,7 +558,7 @@ def _recover_bound_manifest(job_path: Path, manifest: dict[str, Any], task: dict
     except Exception:
         current_receipt = {}
     if commit and current_receipt != receipt and not manifest.get('contract_adoption'):
-        write_json(marker_path, receipt)
+        write_json(marker_path, receipt, activation=True)
     origins=[];origin=manifest
     while True:
         path=_manifest_path(job_path,origin,origin['candidate_revision'])
@@ -552,6 +575,8 @@ def _recover_bound_manifest(job_path: Path, manifest: dict[str, Any], task: dict
         origin=read_json(parent)
     return {
         'provenance_manifests':origins,
+        'response_binding':origin.get('request_audit',{}).get('response_binding',''),
+        'response_attempt_id':origin.get('request_audit',{}).get('attempt_id',''),
         "candidate_sha256": sha,
         "candidate_path": str(manifest.get("candidate_path") or output.relative_to(job_path)),
         "candidate_revision": int(manifest.get("candidate_revision") or 0),
@@ -578,9 +603,9 @@ def _recover_bound_manifest(job_path: Path, manifest: dict[str, Any], task: dict
     }
 
 
-def _validate_manifest_binding(job_path: Path, manifest: dict[str, Any], task: dict[str, Any], *, equivalent=False) -> None:
+def _validate_manifest_binding(job_path: Path, manifest: dict[str, Any], task: dict[str, Any], *, equivalent=False,current_prompt=None) -> None:
     if isinstance(manifest,dict) and manifest.get('contract_adoption'):
-        _validate_contract_adoption(job_path,manifest,task)
+        _validate_contract_adoption(job_path,manifest,task,current_prompt)
         return
     if task.get("revision_mode") == "targeted_edit":
         from .image_tasks import read_image_tasks
@@ -644,13 +669,9 @@ def _validate_manifest_binding(job_path: Path, manifest: dict[str, Any], task: d
     except ValueError as exc:
         raise CandidateStateError(str(exc)) from exc
     for ref in [*references, *expected_refs]:
-        inputs = [('reference', ref['path'], ref['sha256'])]
-        if ref.get('protected_mask'):
-            inputs.append(('mask', ref['protected_mask'].get('path'), ref['protected_mask'].get('sha256')))
-        for kind, value, expected_sha in inputs:
-            path = _job_owned_path(job_path, value)
-            if not path.is_file() or file_sha256(path) != expected_sha:
-                raise CandidateStateError(f"Candidate input {kind} is missing or changed")
+        path = _job_owned_path(job_path, ref['path'])
+        if not path.is_file() or file_sha256(path) != ref['sha256']:
+            raise CandidateStateError('Candidate source reference is missing or changed')
     mode = manifest["revision_mode"]
     if mode not in {"initial", "targeted_edit", "full_redraw"}:
         raise CandidateStateError("Candidate revision mode is invalid")
@@ -660,20 +681,30 @@ def _validate_manifest_binding(job_path: Path, manifest: dict[str, Any], task: d
             raise CandidateStateError("Targeted edit is not bound to its parent candidate")
     elif parent or manifest["edit_base_sha256"] != task["edit_base_sha256"]:
         raise CandidateStateError("Initial/full-redraw base must be the task's observed edit view")
+    def references_match(expected):
+        selected=references
+        if mode=='targeted_edit':
+            selected=references[1:]
+            expected=[{**expected[0],'kind':'product_evidence','purpose':'Original product structure and state evidence'},*expected[1:]]
+        return [reference_semantics(r,execution=equivalent) for r in selected]==[reference_semantics(r,execution=equivalent) for r in expected]
+    if not references_match(expected_refs):
+        if mode=='initial' or revision<=0 or equivalent or manifest is task or not task.get('category_id'):
+            raise CandidateStateError("Candidate references differ from the task reference contract")
+        from .image_tasks import revision_edit_task
+        from .plugin import load_plugin
+        current=revision_edit_task(job_path,load_plugin(task['category_id']),task)
+        if not references_match(current['generation_references']):
+            raise CandidateStateError("Revision references differ from the current signed edit contract")
     if mode == "targeted_edit":
-        original = {**expected_refs[0], "kind": "product_evidence", "purpose": "Original product structure and state evidence"}
-        original.pop("protected_mask", None)
-        if [reference_semantics(ref) for ref in references[1:]] != [reference_semantics(ref) for ref in [original, *expected_refs[1:]]]:
-            raise CandidateStateError("Targeted edit auxiliary evidence differs from the task")
         match = re.fullmatch(r"candidate_(\d+)", references[0]["source_id"])
         if not match or int(match[1]) >= revision:
             raise CandidateStateError("Targeted edit parent is not an earlier candidate")
-        parent_manifest = read_json(_manifest_path(job_path, task, int(match[1])))
+        binding=references[0].get('parent_manifest')
+        parent_manifest = (_adoption_original(job_path,binding,revision_task=task) if binding else
+                           read_json(_manifest_path(job_path, task, int(match[1]))))
         if parent_manifest.get("candidate_sha256") != parent or _job_owned_path(job_path, str(parent_manifest.get("candidate_path") or "")) != _job_owned_path(job_path, references[0]["path"]):
             raise CandidateStateError("Targeted edit parent manifest does not match its pixels")
-        _validate_manifest_binding(job_path, parent_manifest, task)
-    elif [reference_semantics(ref, execution=equivalent) for ref in references] != [reference_semantics(ref, execution=equivalent) for ref in expected_refs]:
-        raise CandidateStateError("Candidate references differ from the task reference contract")
+        if not binding:_validate_manifest_binding(job_path, parent_manifest, task)
     audit = manifest["request_audit"]
     if not isinstance(audit, dict):
         raise CandidateStateError("Candidate request audit is malformed")
@@ -684,16 +715,19 @@ def _validate_manifest_binding(job_path: Path, manifest: dict[str, Any], task: d
         if not isinstance(sent, list) or any(not isinstance(row, dict) for row in sent):
             raise CandidateStateError("Candidate actual-input evidence is malformed")
         expected_inputs = [row['sha256'] for row in references]
-        if audit.get('region_guidance_mode') == 'opaque_reference':
-            region_map = generation_reference_region_map_bytes({
-                'job_dir': str(job_path), 'child': manifest['child'],
-                'edit_base_sha256': manifest['edit_base_sha256'], 'generation_references': references,
-            }, plugin=None)
-            if region_map is None or audit.get('region_map_attachment') != len(references) + 1 or mode == 'targeted_edit':
-                raise CandidateStateError('Candidate region map is not bound to its original edit base')
-            expected_inputs.append(hashlib.sha256(region_map).hexdigest())
+        if manifest is task and len(sent)>len(expected_inputs):
+            # A closed provider receipt records the exact historic attachment order and bytes.
+            from .image_response import finalized_native_response
+            finalized_native_response(job_path,manifest)
+            recorded=audit.get('references',[])
+            if ([r.get('sha256') for r in recorded[:len(expected_inputs)]]!=expected_inputs
+                    or [r.get('attachment_number') for r in recorded]!=list(range(1,len(sent)+1))):
+                raise CandidateStateError('Original provider attachment record differs from the selected input')
+            expected_inputs=[r['sha256'] for r in recorded]
         if [row.get("original_sha256") for row in sent] != expected_inputs or any(not re.fullmatch(r"[0-9a-f]{64}", str(row.get("sent_sha256") or "")) for row in sent):
             raise CandidateStateError("Candidate has no matching actual-input transport evidence")
+        if any(ref.get(k) != item.get(k) for ref,item in zip(references,sent) for k in ('measurement_panel','detail_panel')):
+            raise CandidateStateError("Candidate measurement panel differs from the sent attachment")
     identity = manifest.get("provider_identity") if isinstance(manifest.get("provider_identity"), dict) else {}
     if not identity or image_provider_identity_key(identity) != str(manifest.get("provider_physical") or ""):
         raise CandidateStateError("CandidateManifest provider identity is invalid")
@@ -709,7 +743,7 @@ def _validate_manifest_binding(job_path: Path, manifest: dict[str, Any], task: d
 
 def _validate_postprocess(manifest):
     row = manifest['postprocess']
-    branches = {'model_enlargement', 'downsample', 'passthrough', 'format_conversion', 'explicit_artifact_recovery'}
+    branches = {'resample_enlargement', 'model_enlargement', 'downsample', 'passthrough', 'format_conversion', 'explicit_artifact_recovery'}
     base = {'policy', 'branch', 'backend', 'input_sha256', 'output_sha256', 'input_size', 'output_size',
             'pillow_version', 'algorithm', 'duration_seconds'}
     if not isinstance(row, dict) or row.get('policy') != POSTPROCESS_POLICY or row.get('branch') not in branches:
@@ -717,7 +751,7 @@ def _validate_postprocess(manifest):
     model = row['branch'] == 'model_enlargement'; recovery = row['branch'] == 'explicit_artifact_recovery'
     fields = base | ({'model_execution'} if model else set()) | ({'artifact_confirmation'} if recovery else set())
     if (set(row) != fields or row['backend'] != manifest['upscale_backend']
-            or row['backend'] != (MODEL_BACKEND if model else UPSCALE_BACKEND)
+            or row['backend'] != ('realesrnet-x4plus' if model else UPSCALE_BACKEND)
             or row['output_sha256'] != manifest['candidate_sha256']
             or not re.fullmatch('[0-9a-f]{64}', str(row['input_sha256']))
             or row['input_size'] != manifest['native_image']['size']
@@ -727,7 +761,7 @@ def _validate_postprocess(manifest):
             or type(row['duration_seconds']) not in {int, float} or not 0 <= row['duration_seconds'] < float('inf')):
         raise CandidateStateError('Post-processing identity does not bind the candidate bytes')
     width, target = row['input_size'][0], row['output_size'][0]
-    if ((model and width >= target) or (row['branch'] == 'downsample' and width <= target)
+    if ((row['branch'] in {'resample_enlargement','model_enlargement'} and width >= target) or (row['branch'] == 'downsample' and width <= target)
             or (row['branch'] in {'passthrough', 'format_conversion'} and width != target)):
         raise CandidateStateError('Post-processing branch disagrees with actual dimensions')
     if row['branch'] == 'passthrough' and row['input_sha256'] != row['output_sha256']:
@@ -740,7 +774,7 @@ def _validate_postprocess(manifest):
         execution = row['model_execution']
         if (not isinstance(execution, dict) or set(execution) != {'model','assets','gpu_id','gpu_name','tile','threads',
                 'scale','timeout_seconds','output_format','enhanced_size','execution_seconds'}
-                or execution['model'] != MODEL_BACKEND or execution['threads'] != '1:1:1' or execution['scale'] != 4
+                or execution['model'] != 'realesrnet-x4plus' or execution['threads'] != '1:1:1' or execution['scale'] != 4
                 or execution['output_format'] != 'png' or execution['enhanced_size'] != [width*4,width*4]
                 or type(execution['gpu_id']) is not int or not 0 <= execution['gpu_id'] <= 31
                 or not isinstance(execution['gpu_name'], str) or not execution['gpu_name']
@@ -833,7 +867,7 @@ def reprocess_candidate_publication(job_dir,task,*,candidate_sha256,reason,task_
             highest=current_candidate(job,task,required=True)
             revision=next_candidate_revision(job,task,highest['candidate_revision']+1)
             saved={'schema':_PUBLICATION_SCHEMA,'binding':binding,'candidate_revision':revision,'status':'prepared'}
-            write_json(receipt,saved)
+            write_json(receipt,saved, activation=True)
         relative=f"{str(task['output_dir']).rstrip('/')}/{task['task_fingerprint']}.candidate{revision}.png"
         output=_job_owned_path(job,relative);manifest_path=_manifest_path(job,task,revision)
         if manifest_path.is_file():
@@ -851,7 +885,7 @@ def reprocess_candidate_publication(job_dir,task,*,candidate_sha256,reason,task_
             commit_candidate_output(job,runtime,raw)
             result=_recover_bound_manifest(job,read_json(manifest_path),task)
         completed={**saved,'status':'committed','candidate_sha256':result['candidate_sha256']}
-        if saved!=completed:write_json(receipt,completed)
+        if saved!=completed:write_json(receipt,completed, activation=True)
         return result
 
 

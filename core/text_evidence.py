@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections import Counter
 from fractions import Fraction
 from decimal import Decimal, ROUND_HALF_UP, ROUND_FLOOR
 from typing import Any
@@ -25,14 +24,14 @@ _QUOTE_MAP = str.maketrans({
     "\u2014": "-",
     "\u2212": "-",
 })
-_NUMBER_RE = r"[+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\s+\d+/\d+|\d+/\d+|\d+(?:\.\d+)?)"
+_NUMBER_RE = r"[+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\s+\d+/\d+|\d+/\d+|\d+(?:\.\d+|,\d{1,2}(?!\d))?)"
 _UNIT_RE = (
     r"feet|foot|ft|inches|inch|in|centimeters|centimeter|cm|millimeters|millimeter|mm|"
     r"meters|meter|m|lbs|lb|pounds|pound|kilograms|kilogram|kg|grams|gram|g|ounces|ounce|oz|[\"']"
 )
 _MEASURE_RE = re.compile(rf"(?<![\w./])({_NUMBER_RE})\s*-?\s*({_UNIT_RE})(?![A-Za-z])", re.I)
 _RANGE_MEASURE_RE = re.compile(
-    rf"(?<![\w./])({_NUMBER_RE})\s*({_UNIT_RE})?\s*(?:\bto\b|-)\s*({_NUMBER_RE})\s*({_UNIT_RE})(?![A-Za-z])", re.I)
+    rf"(?<![\w./])({_NUMBER_RE})\s*({_UNIT_RE})?\s*(?:\bto\b|[-~])\s*({_NUMBER_RE})\s*({_UNIT_RE})(?![A-Za-z])", re.I)
 _QUOTE_MEASURE_RE = re.compile(rf"\b({_NUMBER_RE})\s*([\"'])(?!\s*[,:\]\}}\n\r])", re.I)
 _DIMENSION_CHAIN_RE = re.compile(
     rf"\b({_NUMBER_RE}(?:\s*(?:x|\*)\s*{_NUMBER_RE}){{1,5}})\s*-?\s*({_UNIT_RE})\b",
@@ -133,86 +132,14 @@ _BARE_UNIT_WORDS = {
 }
 
 
-def renderable_label_text(value: Any, *, max_words: int = 5) -> str:
-    """Return concise text safe to render in generated infographics.
-
-    OCR/VLM/source snippets are evidence, not final label copy. This function
-    is the cleanup gate before evidence can be considered by a render-text
-    contract. It never authorizes text on its own.
-    """
-    text = clean_evidence_text(value)
-    if not text or has_bad_encoding(text):
-        return ""
-    text = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", text)
-    text = re.sub(r"\bdurablethickened\b", "durable thickened", text, flags=re.I)
-    text = re.sub(r"\bcan\s+be\s+removed\s+for\b", "removable", text, flags=re.I)
-    text = re.sub(r"\bbuilt\s*[- ]\s*in\b", "built-in", text, flags=re.I)
-    text = re.sub(r"\bfull\s*[- ]\s*length\b", "full-length", text, flags=re.I)
-    text = re.sub(r"\banti\s*[- ]\s*tipping\b", "anti-tipping", text, flags=re.I)
-    text = re.sub(r"\bunder\s*[- ]\s*bed\b", "under-bed", text, flags=re.I)
-    text = re.sub(r"\b(\d+(?:\.\d+)?)\s*(?:inches|inch)\b", r"\1 in", text, flags=re.I)
-    text = re.sub(r"\b(\d+(?:\.\d+)?)\s*(?:pounds|pound|lbs)\b", r"\1 lb", text, flags=re.I)
-    text = re.split(r"[;|]|(?<!\d)\.(?!\d)", text, maxsplit=1)[0]
-    tokens = re.findall(r"\d+(?:\.\d+)?|[A-Za-z]+(?:-[A-Za-z]+)?", text)
-    if not tokens:
-        return ""
-    # ``in`` is both an imperial unit and a normal English preposition.  It is
-    # a unit only when it follows a number; otherwise it is harmless grammar
-    # and must not invalidate a buyer-facing phrase such as "Ready in Style".
-    if tokens[0].casefold() in _BARE_UNIT_WORDS and tokens[0].casefold() != "in":
-        return ""
-    kept: list[str] = []
-    for token in tokens:
-        lower = token.casefold()
-        if lower == "in" and not (kept and re.fullmatch(_NUMBER_RE, kept[-1])):
-            continue
-        if lower in _BARE_UNIT_WORDS and not (kept and re.fullmatch(_NUMBER_RE, kept[-1])):
-            return ""
-        if lower in _LABEL_STOP_WORDS:
-            continue
-        kept.append(token)
-    if not kept:
-        return ""
-    if len([token for token in kept if not re.fullmatch(_NUMBER_RE, token)]) == 0:
-        return ""
-    return " ".join(_format_label_token(token) for token in kept[:max_words]).strip()
-
-
-def _format_label_token(token: str) -> str:
-    lower = token.casefold()
-    compounds = {
-        "built-in": "Built-In",
-        "anti-tipping": "Anti-Tipping",
-        "full-length": "Full-Length",
-        "under-bed": "Under-Bed",
-    }
-    if lower in compounds:
-        return compounds[lower]
-    if re.fullmatch(_NUMBER_RE, token):
-        return token
-    if lower in {"in", "ft", "cm", "mm", "lb", "kg", "oz"}:
-        return lower
-    if token.isupper() and len(token) <= 4:
-        return token
-    if "-" in token:
-        return "-".join(_format_label_token(part) for part in token.split("-") if part)
-    return token[:1].upper() + token[1:].lower()
-
-
-def qa_text_key(value: str) -> str:
-    return re.sub(r"[\W_]+", " ", normalize_text(value).casefold(), flags=re.UNICODE).strip()
-
-
-def number_tokens(value: str) -> set[str]:
-    return {_clean_number(match) for match in re.findall(_NUMBER_RE, normalize_text(value))}
-
-
-def numeric_signature(value: str) -> tuple[float, ...]:
-    return tuple(_number_value(m[0]) for m in re.finditer(rf"(?<![A-Za-z0-9]){_NUMBER_RE}", normalize_text(value)))
-
-
 def extract_measurements(value: Any) -> list[dict[str, Any]]:
     text = normalize_text(value)
+    # A printed unit can touch the next multiplication sign, as in 80.6"x59.2".
+    text = re.sub(r"""(?<=["'])\s*[xX]\s*(?=\d)""", " x ", text)
+    # Separate a unit-to-unit slash without disturbing numerical fractions such as 1/2 in.
+    text = re.sub(r'(?<=[a-zA-Z"′″])/(?=\d)', ' / ', text)
+    if not re.search(r'\d',text):
+        return []
     # Slash-separated counts (LEDs, branch tips, options) are not measurements.
     for fraction in re.findall(rf'(?<![\w/])(\d+(?:/+\d*)+)\s*(?:{_UNIT_RE})(?![A-Za-z])', text, re.I):
         if not re.fullmatch(r'\d+/[1-9]\d*', fraction):
@@ -331,8 +258,10 @@ def measurement_qualifiers(value: str) -> tuple[str, ...]:
                  (r'\b(?:recommended|recommendation)\b', 'recommended'),
                  (r'\b(?:approx(?:imately)?\.?|about)\b|[~\u2248]', 'approximate'))
     pattern = '|'.join(f'(?P<{label}>{pattern})' for pattern, label in relations)
-    found = [(m.start(), m.lastgroup) for m in re.finditer('(?:' + pattern + rf')(?=\s*:?\s*{_NUMBER_RE})', text)]
-    found.extend((m.start(), 'range') for m in _RANGE_MEASURE_RE.finditer(text))
+    ranges = list(_RANGE_MEASURE_RE.finditer(text))
+    found = [(m.start(), m.lastgroup) for m in re.finditer('(?:' + pattern + rf')(?=\s*:?\s*{_NUMBER_RE})', text)
+             if m.group() != '~' or not any(r.start() < m.start() < r.end() for r in ranges)]
+    found.extend((m.start(), 'range') for m in ranges)
     return tuple(label for _, label in sorted(found))
 
 
@@ -350,53 +279,6 @@ def measurement_values_match(source: str, candidate: str) -> bool:
 
 def has_measurement_text(value: Any) -> bool:
     return bool(extract_measurements(value))
-
-
-def measurement_tokens(value: str) -> set[tuple[str, str]]:
-    tokens: set[tuple[str, str]] = set()
-    for item in extract_measurements(value):
-        tokens.add((str(item["canonical_pair"]), str(item["number"])))
-    return tokens
-
-
-def clean_measurement_text(value: str) -> str:
-    rows: list[str] = []
-    for item in extract_measurements(value):
-        text = str(item["text"])
-        if text not in rows:
-            rows.append(text)
-    return "; ".join(rows)
-
-
-def measurement_pairs(value: str) -> list[str]:
-    pairs: list[str] = []
-    for item in extract_measurements(value):
-        pair = f"{item['number']}:{item['unit']}"
-        if pair not in pairs:
-            pairs.append(pair)
-    return pairs
-
-
-def measurement_counts(lines: list[str]) -> Counter[str]:
-    counts: Counter[str] = Counter()
-    for line in lines:
-        counts.update(measurement_pairs(line))
-    return counts
-
-
-def complete_ocr_phrases(source: dict[str, Any], phrases: list[str]) -> list[str]:
-    lines = _ocr_phrase_lines(source)
-    completed: list[str] = []
-    for phrase in phrases:
-        wanted = set(qa_text_key(phrase).split())
-        best = str(phrase).strip()
-        for line in lines:
-            line_key = qa_text_key(line)
-            if wanted and wanted.issubset(set(line_key.split())) and len(line) <= 80 and len(line_key) > len(qa_text_key(best)):
-                best = line
-        if best and best not in completed:
-            completed.append(best)
-    return completed
 
 
 def _append_measurement(
@@ -440,48 +322,22 @@ def _quote_unit(number: str, quote: str) -> tuple[str, float, str] | None:
     return _unit(normalize_text(quote))
 
 
+def _number_notation(value: str) -> str:
+    return re.sub(r',(\d{1,2})$', r'.\1', normalize_text(value)).replace(',', '')
+
+
 def _clean_number(value: str) -> str:
-    text = normalize_text(value).replace(',', '')
+    text = _number_notation(value)
     if "/" in text and "." not in text:
         return text.lstrip("0") or "0"
     return text.rstrip("0").rstrip(".") if "." in text else (text.lstrip("0") or "0")
 
 
 def _number_value(value: str) -> float:
-    text = normalize_text(value).replace(',', '')
+    text = _number_notation(value)
     if re.fullmatch(r"[+-]?\d+\s+\d+/\d+", text):
         whole, fraction = text.split()
         return float((abs(int(whole)) + Fraction(fraction)) * (-1 if whole.startswith('-') else 1))
     if "/" in text and "." not in text:
         return float(Fraction(text))
     return float(text)
-
-
-def _ocr_phrase_lines(source: dict[str, Any]) -> list[str]:
-    ocr = source.get("ocr_evidence") if isinstance(source.get("ocr_evidence"), dict) else {}
-    rows: list[tuple[float, float, str]] = []
-    for row in ocr.get("lines") or []:
-        if not isinstance(row, dict) or float(row.get("confidence") or 0) < 0.8:
-            continue
-        text = normalize_text(row.get("text"))
-        box = row.get("box")
-        if not text:
-            continue
-        if isinstance(box, list) and box and isinstance(box[0], list):
-            points = [point for point in box if isinstance(point, list) and len(point) >= 2]
-            xs = [float(point[0]) for point in points]
-            ys = [float(point[1]) for point in points]
-            rows.append(((sum(ys) / len(ys)) if ys else 0.0, min(xs) if xs else 0.0, text))
-        else:
-            rows.append((0.0, float(len(rows)), text))
-    groups: list[tuple[float, list[tuple[float, str]]]] = []
-    for y, x, text in sorted(rows):
-        for idx, (gy, values) in enumerate(groups):
-            if abs(gy - y) <= 18:
-                values.append((x, text))
-                groups[idx] = ((gy + y) / 2.0, values)
-                break
-        else:
-            groups.append((y, [(x, text)]))
-    merged = [" ".join(text for _, text in sorted(values)) for _, values in groups if len(values) > 1]
-    return [text for _, _, text in rows] + merged

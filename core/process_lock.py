@@ -12,14 +12,21 @@ def process_file_lock(path: str | Path) -> Iterator[None]:
     lock_path = Path(path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+b") as handle:
-        if handle.tell() == 0:
-            handle.write(b"\0")
-            handle.flush()
+        # Windows can lock a byte beyond EOF. A write before acquiring that
+        # byte races another worker opening the same empty lock file.
         handle.seek(0)
         if os.name == "nt":
-            import msvcrt
+            import msvcrt,errno,time
 
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            # LK_LOCK sleeps one whole second per collision and fails after ten
+            # tries. A real blocking mutex must also tolerate a long snapshot.
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno not in {errno.EACCES,errno.EAGAIN,errno.EDEADLK}:raise
+                    time.sleep(.01)
             try:
                 yield
             finally:

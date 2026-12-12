@@ -35,13 +35,15 @@ def _workspace():
         write_jsonl(job/'reports/image_tasks_v13.jsonl',tasks)
         prompts=[current_prompt_artifact(job,t)['prompts'][0] for t in tasks]
         write_jsonl(job/'reports/image_prompts_v2.jsonl',prompts)
-        scope=dict(selected_children=['B1'],selected_sources={'B1':[0]},mode='debug')
+        from core.run_scope import ensure_run_scope
+        family={'family':{'children':[{'asin':'B1','reference_images':['https://fixture.invalid/source.png']}]}}
+        stack.enter_context(patch('core.run_scope.read_product_family',return_value=family))
+        ensure_run_scope(job_dir=job)
         stack.enter_context(patch.object(production,'load_env',return_value={}))
         stack.enter_context(patch.object(production,'assert_family_matches_plugin'))
         stack.enter_context(patch.object(production,'_run_environment',side_effect=lambda r,s:{'stages':s,'scope':{'generation_tasks':r.generation_tasks}}))
         stack.enter_context(patch.object(production,'_source_scope_counts',return_value={'source_unresolved_count':0}))
         stack.enter_context(patch('core.run_scope.scope_input_revision',return_value='e'*64))
-        stack.enter_context(patch('core.run_scope.read_run_scope',return_value=scope))
         stack.enter_context(patch('core.image_tasks.image_tasks_current',return_value=True))
         stack.enter_context(patch('core.image_prompt_compiler.image_prompts_current',return_value=True))
         stack.enter_context(patch.object(generation,'scoped_child_set',return_value={'B1'}))
@@ -60,15 +62,14 @@ def _workspace():
         # A spawned worker cannot inherit this fixture's memory reservations.
         from core.image_generation_executor import _finalize_local
         stack.enter_context(patch.object(generation, 'finalize_candidate', side_effect=_finalize_local))
-        stack.enter_context(patch('core.image_upscale._realesrgan_resize',side_effect=AssertionError('No GPU inference in selection tests')))
         def release(_request):
             rows=[]
             for task in tasks:
                 candidate=current_candidate(job,task)
                 rows.append(dict(child=task['child'],role=task['role'],formation_status=task['formation_status'],
-                    candidate_sha256=candidate.get('candidate_sha256',''),automatic_decision='not_run',
-                    final_decision='awaiting_qa' if candidate else 'awaiting_generation'))
-            return {'status':'awaiting_review','rows':rows}
+                    candidate_sha256=candidate.get('candidate_sha256',''),
+                    final_decision='approved' if candidate else 'awaiting_generation'))
+            return {'status':'partial_success','rows':rows}
         stack.enter_context(patch.object(production,'_release_if_available',side_effect=release))
         yield job,plugin,tasks
 
@@ -123,10 +124,6 @@ def _controller_boundaries(test):
         test.assertEqual('dry_run',preview['workflow_status'])
         test.assertEqual(1,preview['generation_invocation']['requested_count'])
         test.assertEqual('validated_tasks_and_prompts',preview['generation_invocation']['validation'])
-        test.assertEqual(old_snapshot,_snapshot(job))
-        with patch.object(generation,'generation_artifacts_current') as recover,patch('core.image_provider_routing.provider_order',return_value=[]):
-            production._assert_production_entry_requirements(replace(request,generation_tasks=None,production=True,resume=True,dry_run=True),['generate'])
-            recover.assert_not_called()
         test.assertEqual(old_snapshot,_snapshot(job))
         full=replace(request,generation_tasks=None,all_generation_tasks=True)
         limited_revision=production._stage_input_revision('generate',request)

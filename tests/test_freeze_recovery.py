@@ -45,7 +45,7 @@ class FreezeRecoveryTests(unittest.TestCase):
                 self.assertEqual('prepared', read_json(receipt)['status'])
                 raise ProviderConfigurationError('cxk_fixed', 'local configuration')
             with patch('core.image_provider_routing.generate_with_registry_image_provider', side_effect=prep_failure):
-                _provider_worker('cxk_fixed', [str(image)], 'p', None, 'r', str(receipt), Queue())
+                _provider_worker('cxk_fixed', [str(image)], 'p', 'r', str(receipt), Queue())
             self.assertEqual('known_failure', read_json(receipt)['status'])
             self.assertIsNone(read_json(receipt)['submitted_at'])
             self.assertEqual(0, response_submission_metrics(job)['image_provider_submission_count'])
@@ -55,7 +55,7 @@ class FreezeRecoveryTests(unittest.TestCase):
                 self.assertEqual('submitted', read_json(receipt)['status'])
                 raise ProviderTransportError('cxk_fixed', 'Remote outcome unknown', ambiguous=True)
             with patch('core.image_provider_routing.generate_with_registry_image_provider', side_effect=submitted_failure):
-                _provider_worker('cxk_fixed', [str(image)], 'p', None, 'r', str(receipt), Queue())
+                _provider_worker('cxk_fixed', [str(image)], 'p', 'r', str(receipt), Queue())
             with self.assertRaises(ProviderTransportError):
                 recover_response(task)
             submitted_at = read_json(receipt)['submitted_at']
@@ -73,9 +73,6 @@ class FreezeRecoveryTests(unittest.TestCase):
             self.assertEqual('resend_authorized', read_json(receipt)['status'])
             self.assertEqual(submitted_at, read_json(receipt)['submitted_at'])
             self.assertEqual({}, recover_response(changed))
-            with patch('core.image_response.load_provider_policy', return_value={'image_generation': {}}):
-                with self.assertRaises(ProviderTransportError):
-                    recover_response(changed)
             self.assertEqual({}, recover_response(task))
             replacement = begin_response(directory, provider='cxk_fixed', audit=audit)
             self.assertEqual('resend_authorized', read_json(receipt)['status'])
@@ -96,15 +93,18 @@ class FreezeRecoveryTests(unittest.TestCase):
                     submit_response(replacement, audit)
             self.assertEqual([receipt.name], read_json(replacement)['replaces'])
             self.assertEqual(2, response_submission_metrics(job)['image_provider_submission_count'])
-            for _ in range(2):
-                resolve_response(job, str(replacement), action='approve_one_resend', reason='User authorized three resends')
+            for _ in range(4):
+                resolve_response(job, str(replacement), action='approve_one_resend', reason='One explicit grant bound to this receipt')
                 replacement = begin_response(directory, provider='cxk_fixed', audit=audit)
                 submit_response(replacement, audit)
-            with self.assertRaisesRegex(ValueError, 'replacement limit'):
-                resolve_response(job, str(replacement), action='approve_one_resend', reason='No unbounded resend')
             with self.assertRaises(ProviderTransportError):
                 recover_response(task)
-            resolve_response(job, str(replacement), action='confirmed_not_generated', reason='Provider confirmed no image created')
+            with self.assertRaisesRegex(ValueError, 'submitted request'):
+                resolve_response(job, str(replacement), action='confirmed_not_generated', reason='Unverified provider claim')
+            with self.assertRaises(ProviderTransportError):
+                recover_response(task)
+            # A definite transport rejection is recorded by the worker.
+            finish_response(replacement, 'known_failure')
             self.assertEqual({}, recover_response(task))
             paid = begin_response(directory, provider='cxk_fixed', audit=audit)
             submit_response(paid, audit)
@@ -156,9 +156,11 @@ class FreezeRecoveryTests(unittest.TestCase):
         for row in configured['providers']:
             if str(row.get('name', '')).startswith(('bilinkai-fixed', 'bilinkai_fixed')):
                 row['enabled'] = True  # Exercise configured routes with synthetic credentials.
+        peer = next(row for row in configured['providers'] if row['name'] == 'qc_yc_fixed')
+        configured['providers'].append(dict(peer, name='renamed_image_backup', key_env='MODEL_SHARE_FIXED_API_KEY', api_key='retired-fixture'))
         with (
-            patch.dict("os.environ", {"CXK_FIXED_API_KEY": "fixture", "MODEL_SHARE_FIXED_API_KEY": "fixture",
-                                     "BILINKAI_FIXED_API_KEY": "fixture",
+            patch.dict("os.environ", {"CXK_FIXED_API_KEY": "fixture",
+                                     "BILINKAI_FIXED_API_KEY": "fixture", "RAILWAY_PLANNING_API_KEY": "fixture",
                                      "AMAZON_FACTORY_API_REGISTRY": json.dumps(configured),
                                      "QC_YC_FIXED_API_KEY": "fixture", "AICOST_API_KEY": "fixture"}, clear=True),
             patch.object(routing, "_global_provider_cooldown_active", return_value=False),
@@ -167,6 +169,7 @@ class FreezeRecoveryTests(unittest.TestCase):
         ):
             plugin = load_plugin("bed_frame")
             registry = {entry.name: entry for entry in api_registry.image_provider_entries()}
+            self.assertNotIn('renamed_image_backup', registry)
             bilinkai = {name for name in registry if name.startswith('bilinkai_fixed')}
             self.assertEqual({'bilinkai_fixed', 'bilinkai_fixed_gpt_image_25',
                               'bilinkai_fixed_gpt_image_25_flare', 'bilinkai_fixed_gpt_image_25_sunburst'}, bilinkai)
@@ -184,7 +187,7 @@ class FreezeRecoveryTests(unittest.TestCase):
                 expected = {'bilinkai_fixed', 'bilinkai_fixed_gpt_image_25_sunburst'} if role.startswith(('func', 'size')) else bilinkai
                 self.assertEqual(expected, bilinkai & set(task['providers']))
                 self.assertEqual(
-                    {"gpt-image-2", "gpt-image-2.5-sunburst", "gpt-image-2.6-sunburst"} if role.startswith(('func', 'size'))
+                    {"gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.6-sunburst"} if role.startswith(('func', 'size'))
                     else {"gpt-image-2", "gpt-image-2.5", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.6", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst"}, models,
                 )
             assigned = routing.assign_provider_pool(tasks)
@@ -193,7 +196,7 @@ class FreezeRecoveryTests(unittest.TestCase):
             self.assertEqual(len(roles), len({row['child_provider_primary'] for row in assigned}))
             self.assertTrue(all(registry[row['child_provider_primary']].model.startswith(('gpt-image-2.5','gpt-image-2.6')) for row in assigned))
             self.assertTrue(all(registry[row['child_provider_primary']].model in {'gpt-image-2.5-sunburst','gpt-image-2.6-sunburst'} for row in assigned[:2]))
-            self.assertTrue(all(registry[row['child_provider_backup']].model == 'gpt-image-2' for row in assigned))
+            self.assertTrue(all(registry[row['child_provider_backup']].raw['fallback_only'] for row in assigned))
             from core.image_generation import _dispatch_generation_batch
             with patch('core.image_generation._effective_generation_workers', return_value=8):
                 first, waiting = _dispatch_generation_batch(assigned, 8)
@@ -280,7 +283,7 @@ class FreezeRecoveryTests(unittest.TestCase):
             saved = status.load_status(job)
             self.assertEqual("failed", saved["status"])
             self.assertEqual("failed", saved["stages"]["generate"]["status"])
-            self.assertEqual("review", saved["tasks"][task["logical_task_id"]]["status"])
+            self.assertEqual("blocked", saved["tasks"][task["logical_task_id"]]["status"])
             original = (job / "job_state.json").read_bytes()
             with self.assertRaises(SchemaValidationError):
                 status.record_task_failures(job, owner_stage="generate", attempt_id="invalid", failures=[{
@@ -299,18 +302,18 @@ class FreezeRecoveryTests(unittest.TestCase):
             events, record = _attempt_trace(path)
             with patch("core.vision_gemini_client.gemini_clients", return_value=clients), \
                  patch("core.vision_gemini_client._record_vision_model_event"), \
-                 patch("core.vision_gemini_client._post_json_preserve_redirects", side_effect=[URLError("[SYS] unknown error (_ssl.c:2406)"), good]) as post:
+                 patch("core.vision_gemini_client._post_json_once", side_effect=[URLError("[SYS] unknown error (_ssl.c:2406)"), good]) as post:
                 self.assertEqual("good", gemini_stream_generate("fixture", [], client_scope="visual_planning",
-                    max_physical_requests=2, total_timeout_seconds=20, attempt_observer=record))
+                     total_timeout_seconds=20, attempt_observer=record))
             self.assertEqual(2, post.call_count)
             self.assertEqual(["transport_failure", "success"], [row["status"] for row in events])
             self.assertEqual(["primary", "backup"], [row["provider"] for row in events])
             self.assertIn("_ssl.c", read_json(path)[0]["error"])
             with patch("core.vision_gemini_client.gemini_clients", return_value=[clients[1]]), \
                  patch("core.vision_gemini_client._record_vision_model_event"), \
-                 patch("core.vision_gemini_client._post_json_preserve_redirects", return_value=good):
+                 patch("core.vision_gemini_client._post_json_once", return_value=good):
                 with self.assertRaises(VisionRequestError) as raised:
-                    gemini_stream_generate("fixture", [], client_scope="visual_planning", max_physical_requests=1,
+                    gemini_stream_generate("fixture", [], client_scope="visual_planning", 
                         total_timeout_seconds=20, attempt_observer=record, response_validator=lambda text: False)
             self.assertEqual("validation_failure", raised.exception.failure_kind)
             self.assertTrue(read_json(path)[-1]["validation_errors"])
@@ -341,7 +344,7 @@ class FreezeRecoveryTests(unittest.TestCase):
 
     def test_multi_stage_template_command_writes_excel(self):
         from scripts import factory
-        args = factory.build_parser().parse_args(["run", "--job", "fixture", "--stages", "generate,qa,template", "--children", "B2,B1"])
+        args = factory.build_parser().parse_args(["run", "--job", "fixture", "--stages", "generate,template", "--children", "B2,B1"])
         with patch.object(factory, "_assert_runtime_dependencies"), patch.object(factory, "load_job", return_value={}), \
              patch.object(factory, "_load_plugin_for_job", return_value=load_plugin("bed_frame")), \
              patch.object(factory, "load_env"), patch.object(production, "run_job", return_value={"workflow_status": "success"}) as run, \
@@ -369,8 +372,14 @@ class FreezeRecoveryTests(unittest.TestCase):
                 self.assertFalse(row_in_scope(tmp,{'child':'B1','index':invalid}))
             path=Path(tmp)/'reports'/RUN_SCOPE_ARTIFACT
             from copy import deepcopy
+            from core.run_scope import unsettled_order_members
+            family['family']['unconfirmed_variant_asins']=['B000000099']
+            self.assertEqual(['B000000099'], unsettled_order_members(family, scope))
+            with tempfile.TemporaryDirectory() as subset:
+                explicit=ensure_run_scope(job_dir=subset,production=True,child_ids=tuple(scope['selected_children']))
+                self.assertEqual([], unsettled_order_members(family, explicit))
             corruptions=[('selected_children',scope['selected_children']+[scope['selected_children'][0]]),
-                ('mode','unknown'),('family_complete_required',False),('family_child_count',True),
+                ('mode','unknown'),('family_complete_required',None),('family_child_count',True),
                 ('selected_sources',{**scope['selected_sources'],'B1':[0,0]}),
                 ('selected_sources',{**scope['selected_sources'],'B1':[True]}),
                 ('selected_sources',{**scope['selected_sources'],'B1':['0']}),
@@ -394,8 +403,7 @@ class FreezeRecoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(RunScopeError,'child_fetch_errors'):read_run_scope(tmp)
             family.pop('source')
             family['family']['children'].append({'asin': 'B5', 'reference_images': ['first']})
-            with self.assertRaisesRegex(RunScopeError, 'full family'):
-                ensure_run_scope(job_dir=tmp, production=True)
+            self.assertEqual(scope['selected_children'], ensure_run_scope(job_dir=tmp, production=True)['selected_children'])
 
 
 if __name__ == "__main__":

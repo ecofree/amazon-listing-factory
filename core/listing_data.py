@@ -3,9 +3,6 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
-from .template_field_plan import item_highlights_text
-
-
 SCHEMA_VERSION = "1.0"
 
 
@@ -47,6 +44,7 @@ def package(
     source_children: list[dict[str, Any]],
     uploadable_child_skus: set[str],
     require_main_image: bool = True,
+    draft: bool = False,
 ) -> dict[str, Any]:
     uploadable = [deepcopy(item) for item in source_children if item.get("sku") in uploadable_child_skus]
     omitted = [
@@ -71,7 +69,7 @@ def package(
         "omitted_children": omitted,
         "audit": [],
     }
-    data["audit"] = validate(data, require_main_image=require_main_image)
+    data["audit"] = validate(data, require_main_image=require_main_image, draft=draft)
     return data
 
 
@@ -81,13 +79,14 @@ def sync_images(row_data: dict[str, Any], *, main: str = "", other: list[str] | 
     return updated
 
 
-def validate(data: dict[str, Any], *, require_main_image: bool = True) -> list[dict[str, str]]:
+def validate(data: dict[str, Any], *, require_main_image: bool = True, draft: bool = False) -> list[dict[str, str]]:
     audit: list[dict[str, str]] = []
+    missing_copy = 'warning' if draft else 'error'
     parent = data.get("parent")
-    if not isinstance(parent, dict) or not parent.get("sku"):
-        audit.append({"severity": "error", "sku": "*", "field": "parent", "message": "Listing data package has no parent row"})
     children = data.get("children") if isinstance(data.get("children"), list) else []
     source_child_count = int(data.get("source_child_count") or 0)
+    if (data.get("variation_theme") or source_child_count > 1) and not (isinstance(parent, dict) and parent.get("sku")):
+        audit.append({"severity": "error", "sku": "*", "field": "parent", "message": "Variation listing has no parent row"})
     if source_child_count > 0 and not children:
         audit.append({"severity": "error", "sku": "*", "field": "children", "message": "Listing data package has no uploadable child rows"})
     seen_asins: set[str] = set()
@@ -106,19 +105,15 @@ def validate(data: dict[str, Any], *, require_main_image: bool = True) -> list[d
             seen_asins.add(asin)
         copy = child.get("copy") if isinstance(child.get("copy"), dict) else {}
         if not str(copy.get("title") or "").strip():
-            audit.append({"severity": "error", "sku": sku, "field": "title", "message": "Child listing copy has no title"})
+            audit.append({"severity": missing_copy, "sku": sku, "field": "title", "message": "Child listing copy has no title"})
         bullets = copy.get("bullets") if isinstance(copy.get("bullets"), list) else []
-        if len([item for item in bullets if str(item or "").strip()]) < 5:
-            audit.append({"severity": "error", "sku": sku, "field": "bullets", "message": "Child listing copy has fewer than five bullets"})
         if any(len(str(item)) > 120 for item in bullets):
             audit.append({"severity": "warning", "sku": sku, "field": "bullets", "message": "One or more bullets exceed the 120-character quality target"})
         description = str(copy.get("description") or "").strip()
         if not description:
-            audit.append({"severity": "error", "sku": sku, "field": "description", "message": "Child listing copy has no description"})
+            audit.append({"severity": missing_copy, "sku": sku, "field": "description", "message": "Child listing copy has no description"})
         elif not 700 <= len(description) <= 1200:
             audit.append({"severity": "warning", "sku": sku, "field": "description", "message": "Description is outside the 700-1200 character quality target"})
-        if not item_highlights_text(copy):
-            audit.append({"severity": "error", "sku": sku, "field": "item_highlights", "message": "Child listing copy has no valid Item Highlights"})
         images = child.get("images") if isinstance(child.get("images"), dict) else {}
         if require_main_image and not str(images.get("main") or "").strip():
             audit.append({"severity": "error", "sku": sku, "field": "main_image", "message": "Child listing data has no publishable main image"})

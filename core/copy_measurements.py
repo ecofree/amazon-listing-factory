@@ -10,8 +10,8 @@ _AXES={'l':'length','length':'length','long':'length','w':'width','width':'width
 _AXIS_RE=re.compile(r'\b('+ '|'.join(_AXES)+r')\b',re.I)
 _OWNERS=((r'\bmattress\b','mattress'),(r'\b(?:under[- ]bed\s+|floor\s+|ground\s+)?clearance\b','clearance'),(r'\b(?:package|packaging|shipping|carton)\b','package'),
          (r'\bshel(?:f|ves)\b','shelf'),(r'\bdrawers?\b','drawer'),(r'\bdoors?\b','door'),
-         (r'\b(?:pots?|planters?)\b','pot'),(r'\btrunk\b','trunk'),(r'\b(?:leaves|leaf|branches?|branch)\b','foliage'),(r'\blegs?\b','leg'),
-         *((r'\b'+part+r's?\b',part) for part in ('blade','needle','slat','rail','handle','panel','stand')))
+         (r'\b(?:pots?|planters?)\b','pot'),(r'\btrunk\b','trunk'),(r'\bguard[- ]?rails?\b','rail'),(r'\b(?:ground )?spikes?\b','spike'),(r'\b(?:leaves|leaf|branches?|branch)\b','foliage'),(r'\blegs?\b','leg'),
+         *((r'\b'+part+r's?\b',part) for part in ('blade','needle','slat','rail','handle','panel','stand','headboard','footboard')))
 
 
 def _owner(text):
@@ -19,6 +19,9 @@ def _owner(text):
 
 
 def _near_owner(before,after):
+    # In product descriptions, “it stands 84 inches high” uses stands as a verb.
+    # Keep noun phrases such as “the stand is 22 inches wide” bound to the stand.
+    before = re.sub(r'\b(it|tree|cabinet|product|unit)\s+stands\b', r'\1', before, flags=re.I)
     choices=[]
     patterns=(*_OWNERS,(r'\b(?:cabinet|bed[- ]frame|frame|bed|tree|product|unit)\b','product'))
     for pattern,owner in patterns:
@@ -54,7 +57,9 @@ def _groups(value):
         for r in values:
             key=(r['canonical_value'],r.get('axis_hint'))
             if key not in seen:seen.add(key);quantities.append(r)
-        for match in re.finditer(re.escape(raw),text):groups.append((match.start(),match.end(),raw,quantities))
+        boundary = r'(?!\w)' if raw[-1:].isalnum() else r'(?!\d)'
+        for match in re.finditer(r'(?<![\d.])'+re.escape(raw)+boundary,text):
+            groups.append((match.start(),match.end(),raw,quantities))
     return text,sorted(groups,key=lambda row:row[0])
 
 
@@ -139,7 +144,8 @@ def bind_copy_quantity_claims(fields: dict[str,str], facts: dict[str, Any], *, c
     return {'schema':'copy-quantity-bindings-v1','bindings':bindings,'issues':list(dict.fromkeys(issues))}
 
 
-def copy_measurement_issues(fields: list[str], facts: dict[str,Any]) -> list[str]:
+def copy_measurement_evidence(facts: dict[str,Any]) -> list[dict]:
+    """The same bound measurements are supplied to the writer and its validator."""
     known=[]
     def visit(value,context='',depth=0):
         if depth>5:return
@@ -157,10 +163,36 @@ def copy_measurement_issues(fields: list[str], facts: dict[str,Any]) -> list[str
         elif isinstance(value,list):
             for item in value:visit({'value':item},context,depth+1)
     visit(facts)
+    return [{**row, 'relations': sorted(row['relations'])} for row in known]
+
+
+def label_nominal_title_size(title: str, facts: dict[str, Any]) -> str:
+    """Reuse a leading catalog size only when its quantities bind uniquely to explicit axes."""
+    text, groups = _groups(title)
+    _, nominal = _groups(facts.get('size', ''))
+    if not groups or groups[0][0] or len(nominal) != 1:
+        return title
+    _, end, _, parts = groups[0]
+    if (len(parts) != 2 or any(p.get('axis_hint') for p in parts)
+            or [p['canonical_pair'] for p in parts] != [p['canonical_pair'] for p in nominal[0][3]]):
+        return title
+    dimensions = copy_measurement_evidence({'dimensions': facts.get('dimensions', '')})
+    axes = [{row['axis'] for row in dimensions if row['axis'] and measurement_values_match(row['text'], p['text'])}
+            for p in parts]
+    if not all(len(choices) == 1 for choices in axes):
+        return title
+    ordered = [next(iter(choices)) for choices in axes]
+    if set(ordered) != {'width', 'height'}:
+        return title
+    return ' x '.join(f"{part['text']} {axis[0].upper()}" for part,axis in zip(parts, ordered)) + text[end:]
+
+
+def copy_measurement_issues(fields: list[str], facts: dict[str,Any]) -> list[str]:
+    known=copy_measurement_evidence(facts)
     issues=[]
     for field in fields:
         for claim in _records(field):
             valid=[k for k in known if k['owner']==claim['owner'] and (not claim['axis'] or claim['axis']==k['axis'])
-                   and k['relations']==claim['relations'] and measurement_values_match(k['text'],claim['text'])]
+                   and set(k['relations'])==claim['relations'] and measurement_values_match(k['text'],claim['text'])]
             if not valid:issues.append(f"unsupported measurement ({claim['owner']}/{claim['axis'] or 'unspecified axis'}): {claim['text']}")
     return list(dict.fromkeys(issues))

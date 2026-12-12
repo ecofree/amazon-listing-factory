@@ -30,16 +30,36 @@ def cmd_workspace_init(args):
 
 
 def cmd_batch(args):
-    from core.batch_ledger import BatchLedger
+    from core.batch_ledger import BatchLedger, order_type
     from core.production_batch import create_batch, run_batch
     ledger = BatchLedger(args.state)
     ledger.require_workspace()
-    if args.action == 'create':
+    if args.action in {'maintenance-pause','backup','verify-backup','restore-rehearsal','migrate-ledger','restore-receipt'}:
+        from core.workspace_maintenance import pause_for_maintenance,backup_workspace,verify_backup,restore_isolated,migrate_ledger,recover_service_sidecar
+        if args.action=='maintenance-pause':result=pause_for_maintenance(ledger,decision_id=args.decision_id,reason=args.reason)
+        elif args.action=='backup':
+            result=backup_workspace(ledger,args.destination,decision_id=args.decision_id,reason=args.reason)
+            result={k:result[k] for k in ('schema','ledger_schema','complete','missing_roots','decision_id')}
+        elif args.action=='verify-backup':
+            record=verify_backup(args.snapshot);result={'complete':record['complete'],'files':len(record['files']),'missing_roots':record['missing_roots']}
+        elif args.action=='restore-rehearsal':result=restore_isolated(args.snapshot,args.destination)
+        elif args.action=='migrate-ledger':result=migrate_ledger(ledger,snapshot=args.snapshot,decision_id=args.decision_id,reason=args.reason)
+        else:result=recover_service_sidecar(ledger,args.admission_id,reason=args.reason)
+        print(json.dumps(result,ensure_ascii=False,indent=2));return 0
+    if args.action in {'create', 'freeze'}:
         if not args.input:
             raise ValueError('batch create requires --input')
-        ledger = create_batch(args.state, read_json(args.input))
+        manifest = read_json(args.input)
+        if args.action == 'freeze':
+            import uuid
+            entries = manifest.get('jobs', [])
+            if not entries or any(e.get('purpose') != 'image_test' or len(set(e.get('child_ids', []))) != 2 or e.get('image_roles') or e.get('stages') for e in entries):
+                raise ValueError('冻结测试需要 image_test、两个已核实子体及全量原图，阶段和图位选择须留空')
+            manifest = {**manifest, 'atomic': True, 'jobs': [{**e, 'freeze_id': uuid.uuid4().hex} for e in entries]}
+        ledger = create_batch(args.state, manifest, fresh_freeze=args.action=='freeze')
     elif args.action == 'run':
-        run_batch(args.state, drain=args.drain)
+        selected = tuple(dict.fromkeys([*getattr(args, 'order_ids', []), *([args.order_id] if args.order_id else [])]))
+        run_batch(args.state, drain=args.drain, job_ids=selected, first_pass=args.first_pass)
     elif args.action in {'pause', 'resume'}:
         if args.action=='resume':ledger.require_workspace()
         ledger.pause(args.action == 'pause')
@@ -47,9 +67,18 @@ def cmd_batch(args):
         from core.production_batch import production_revision
         ledger.rebind_source(expected=args.expected_revision,revision=production_revision(),decision_id=args.decision_id,reason=args.reason)
     elif args.action=='revise-order':
-        ledger.revise_order(args.order_id,spec=read_json(args.input),expected_spec=args.expected_revision,decision_id=args.decision_id,reason=args.reason)
-    elif args.action=='authorize-budget':
-        ledger.authorize_policy(read_json(args.input),expected_revision=args.expected_revision,decision_id=args.decision_id,reason=args.reason)
+        if args.input:
+            revised=read_json(args.input)
+        else:
+            from core.production_batch import configuration_revision
+            row=next((r for r in ledger.rows() if r['id']==args.order_id),None)
+            if not row:raise ValueError('指定订单未登记')
+            revised=json.loads(row['spec'])
+            revised['config_semantics_sha256']=configuration_revision(revised['config_path'],
+                metadata_config=read_json(Path(row['path'])/'job.json').get('config_path',''))
+        ledger.revise_order(args.order_id,spec=revised,expected_spec=args.expected_revision,decision_id=args.decision_id,reason=args.reason)
+    elif args.action=='configure-dispatch':
+        ledger.configure_dispatch(read_json(args.input),expected_revision=args.expected_revision,decision_id=args.decision_id,reason=args.reason)
     elif args.action == 'serve':
         from core.batch_console import serve
         serve(ledger.path, port=args.port, dispatch=args.dispatch)
@@ -58,7 +87,8 @@ def cmd_batch(args):
     print(json.dumps({'state': str(ledger.path), 'paused': bool(ledger.settings()['paused']),
         'enrollment_results':getattr(ledger,'enrollment_results',[]),
         'counts': {state: sum(row['state'] == state for row in rows) for state in sorted({row['state'] for row in rows})},
-        'jobs': [{key: row[key] for key in ('id', 'path', 'state', 'attempt', 'reason', 'package')} for row in rows],
+        'jobs': [{**{key: row[key] for key in ('id', 'path', 'state', 'attempt', 'reason', 'package')},
+                  'task_type': order_type(json.loads(row['spec']))} for row in rows],
         'cost': ledger.cost()}, ensure_ascii=False, indent=2))
     return 0
 
@@ -108,6 +138,9 @@ def cmd_validate(args: argparse.Namespace) -> int:
     load_env(config_path, override=False)
     plugins = discover_plugins()
     errors = []
+    runtime_issue = _runtime_requirement_issue()
+    if runtime_issue:
+        errors.append({"python": sys.executable, "error": runtime_issue})
     warnings = []
     registry_errors, registry_warnings = model_router.validate_routes()
     errors.extend(registry_errors)
@@ -236,7 +269,7 @@ def _detect_category_for_asin(asin: str, *, marketplace: str = "US", config_path
     from core.batch_ledger import BatchLedger, AdmissionDenied
     database,key,lease=(os.environ.get(k) for k in ('FACTORY_BATCH_DB','FACTORY_BATCH_JOB','FACTORY_BATCH_LEASE'))
     if not database or not key or not lease:
-        raise AdmissionDenied('Category discovery requires an explicit diagnostic budget before any remote lookup')
+        raise AdmissionDenied('Category discovery requires an enrolled source-discovery worker')
     worker=BatchLedger(database).worker(key,lease)
     spec=json.loads(worker['spec'])
     if spec.get('purpose') != 'source_discovery' or str(spec.get('seed_asin') or '').upper()!=str(asin).strip().upper():
@@ -303,6 +336,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     request = JobRunRequest(
         job_dir=job_dir,
         planning_tasks=None if planning is None else tuple(planning),
+        image_roles=tuple(getattr(args,'image_roles', None) or ()),
         generation_tasks=None if selection is None else tuple(selection),
         all_generation_tasks=getattr(args, 'all_generation_tasks', False),
         brand_brief_path=getattr(args, 'brand_brief', '') or '',
@@ -324,87 +358,17 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     if selection is not None and not args.dry_run and not summary.get('error') and summary.get('workflow_status')!='failed':
         return {'success':0,'partial_success':4}.get((summary.get('generation_invocation') or {}).get('status'),1)
-    return {"success": 0, "pending": 1, "awaiting_review": 3, "partial_success": 4, "dry_run": 0}.get(
+    return {"success": 0, "pending": 1, "partial_success": 4, "dry_run": 0}.get(
         str(summary.get("workflow_status") or ""), 1
     )
 
 
-def cmd_review(args: argparse.Namespace) -> int:
-    receipt = getattr(args, 'response_receipt', '')
-    if receipt:
-        from core.image_response import resolve_response
-        if args.approve or args.reject or args.list or args.child or args.role or args.candidate_sha256 or args.resolutions:
-            raise ValueError('Receipt resolution cannot also change candidate reviews')
-        with job_run_lock(Path(args.job)):
-            result = resolve_response(Path(args.job), receipt, action=args.response_action, reason=args.reason)
-        print(json.dumps(result, indent=2, ensure_ascii=False))
-        return 0
-    if getattr(args, 'response_action', ''):
-        raise ValueError('--response-action requires one --response-receipt')
-    _assert_runtime_dependencies()
-    from core.release_manifest import (
-        build_release_manifest,
-        record_human_review,
-        record_human_reviews,
-        review_queue,
-    )
+def cmd_resolve_image_response(args: argparse.Namespace) -> int:
+    from core.image_response import resolve_response
 
-    job_dir = Path(args.job)
-    job = load_job(job_dir)
-    plugin = _load_plugin_for_job(args, job)
-    scope = str(getattr(args, "scope", "") or "required")
-    if bool(getattr(args, "list", False)):
-        manifest = build_release_manifest(job_dir=job_dir, plugin=plugin, use_working_candidates=True)
-        print(json.dumps({"scope": scope, "rows": review_queue(manifest, scope=scope)}, indent=2, ensure_ascii=False))
-        return 0
-    if not args.approve and not args.reject:
-        raise RuntimeError("Review requires --approve, --reject, or --list")
-    decision = "approve" if args.approve else "reject"
-    resolutions = read_json(Path(args.resolutions)) if args.resolutions else []
-    if args.candidate_sha256 and not args.child:
-        raise RuntimeError("--candidate-sha256 requires one child/role target")
-    if bool(args.child) != bool(args.role):
-        raise RuntimeError("Review requires both --child and --role, or neither for an explicit scoped batch")
-    batch_targets: list[tuple[str, str]] = []
-    if args.child:
-        manifest = record_human_review(
-            job_dir=job_dir,
-            plugin=plugin,
-            child=args.child,
-            role=args.role,
-            decision=decision,
-            reason=args.reason, resolutions=resolutions,
-            candidate_sha256=args.candidate_sha256,
-        )
-    else:
-        current = build_release_manifest(job_dir=job_dir, plugin=plugin, use_working_candidates=True)
-        batch_targets = [
-            (str(row["child"]), str(row["role"]))
-            for row in review_queue(current, scope=scope)
-        ]
-        if not batch_targets:
-            print(json.dumps({
-                "status": "no_pending_reviews",
-                "scope": scope,
-                "reviewed": 0,
-            }, indent=2, ensure_ascii=False))
-            return 0
-        manifest = record_human_reviews(
-            job_dir=job_dir,
-            plugin=plugin,
-            targets=batch_targets,
-            decision=decision,
-            reason=args.reason,
-            resolutions=resolutions,
-        )
-    result = manifest if args.child else {
-        "status": "reviewed",
-        "scope": scope,
-        "reviewed": len(batch_targets),
-        "decision": decision,
-        "release_status": str(manifest.get("status") or ""),
-        "template_readiness": str(manifest.get("template_readiness") or ""),
-    }
+    job = Path(args.job)
+    with job_run_lock(job):
+        result = resolve_response(job, args.receipt, action=args.action, reason=args.reason)
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
 
@@ -423,9 +387,31 @@ def cmd_review_source(args: argparse.Namespace) -> int:
     return 0
 
 
+def _runtime_requirement_issue() -> str:
+    """Check the declared ranges in the selected interpreter without downloading or installing packages."""
+    import subprocess
+    command = [
+        sys.executable, "-B", "-m", "pip", "--isolated", "--disable-pip-version-check", "--no-cache-dir",
+        "--no-input", "install", "--dry-run", "--no-index", "--no-deps", "--quiet", "--report", "-",
+        "-r", str(FACTORY_ROOT / "requirements.txt"),
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"Could not check installed production requirements: {exc}"
+    if result.returncode:
+        return next((line for line in result.stderr.splitlines() if line.startswith("ERROR:")),
+                    "Could not verify the declared runtime requirements with this interpreter")
+    try:
+        missing = [row["metadata"]["name"] for row in json.loads(result.stdout)["install"]]
+    except (ValueError, KeyError, TypeError):
+        return "The installed pip returned an unreadable dependency report"
+    return "Unmet installed requirements: " + ", ".join(missing) if missing else ""
+
+
 def _assert_runtime_dependencies() -> None:
     missing: list[str] = []
-    for module, package in (("PIL", "Pillow"), ("openpyxl", "openpyxl")):
+    for module, package in (("PIL", "Pillow"), ("openpyxl", "openpyxl"), ("jsonschema", "jsonschema")):
         try:
             __import__(module)
         except ModuleNotFoundError:
@@ -439,33 +425,26 @@ def _assert_runtime_dependencies() -> None:
 
 
 def cmd_revise(args: argparse.Namespace) -> int:
-    from core.image_generation import run_image_revision
-    from core.status import record_task_failures, record_task_successes
-
-    job_dir = Path(args.job)
-    job = load_job(job_dir)
-    plugin = _load_plugin_for_job(args, job)
-    config_path = getattr(args, "config", "") or str(job.get("config_path") or "") or str(FACTORY_ROOT / "config.local.env")
-    load_env(config_path, override=False)
-    with job_run_lock(job_dir):
-        result = run_image_revision(
-            job_dir=job_dir,
-            plugin=plugin,
-            child=args.child,
-            role=args.role,
-            reason=args.reason,
-            config_path=config_path,
-            production=bool(args.production),
-            revision_mode=args.mode, candidate_sha256=args.candidate_sha256,
-            upscale_artifact_confirmed=args.upscale_artifact_confirmed,
-        )
-        attempt_id = uuid.uuid4().hex
-        if result.get("tasks"):
-            record_task_successes(job_dir, owner_stage="generate", attempt_id=attempt_id, tasks=result["tasks"])
-        if result.get("failures"):
-            record_task_failures(job_dir, owner_stage="generate", attempt_id=attempt_id, failures=result["failures"])
-    print(json.dumps(result, indent=2, ensure_ascii=False))
-    return 1 if result.get("failures") else 0
+    from core.batch_ledger import BatchLedger,workspace_ledger_path
+    from core.batch_console import evidence,apply_action
+    ledger=BatchLedger(workspace_ledger_path());ledger.require_workspace()
+    row=next((r for r in ledger.rows() if Path(r['path']).resolve()==Path(args.job).resolve()),None)
+    if not row:raise ValueError('Revision requires the original enrolled order')
+    original={};candidate_sha=args.candidate_sha256
+    if args.original_manifest:
+        from core.paths import resolve_job_owned_path
+        from core.io import file_sha256
+        job=Path(row['path']).resolve()
+        manifest=resolve_job_owned_path(job,args.original_manifest)
+        original={'original_candidate':{'path':manifest.relative_to(job).as_posix(),'sha256':file_sha256(manifest)}}
+        candidate_sha=candidate_sha or read_json(manifest)['candidate_sha256']
+    result=apply_action(ledger,{'id':row['id'],'action':'revise','decision_id':args.decision_id,
+        **({'display_copy':read_json(args.display_copy)} if getattr(args,'display_copy',None) else {}),
+        'expected_snapshot':evidence(ledger,row['id'])['snapshot'],'child':args.child,'role':args.role,
+        'candidate_sha256':candidate_sha,'revision_mode':args.mode,'reason':args.reason,
+        'acknowledge_risk':args.acknowledge_risk,'upscale_artifact_confirmed':args.upscale_artifact_confirmed,**original})
+    print(json.dumps(result,indent=2,ensure_ascii=False))
+    return 1 if result.get('status')=='rejected' else 0
 
 
 def cmd_update_business_inputs(args: argparse.Namespace) -> int:
@@ -500,18 +479,35 @@ def cmd_planning_status(args: argparse.Namespace) -> int:
 def cmd_resolve_planning_response(args: argparse.Namespace) -> int:
     from core.planning_journal import PlanningJournal, journal_path
     from core.planning_identity import journal_scope
+    from core.io import environment_values
     job=Path(args.job).resolve()
+    if args.response_body and args.action!='import_usage':raise ValueError('--response-body requires import_usage and a matching supplier record')
     with job_run_lock(job):
         scope=journal_scope(job,args.child)
         journal=PlanningJournal(journal_path(job,args.child),child=args.child,scope_key=scope,initialize=False)
+        settings=environment_values(FACTORY_ROOT/'config.env',FACTORY_ROOT/'config.local.env',load_job(job).get('config_path',''))
         row=journal.read()['requests'][args.request_id]
-        if row['status']!='retry_authorized':
+        if args.replacement_role and args.action!='retry_once':
+            raise ValueError('--replacement-role requires retry_once')
+        if args.action=='import_usage':
+            if not args.usage_csv:raise ValueError('Usage reconciliation requires --usage-csv')
+            matched=journal.import_provider_export(job,args.request_id,args.usage_csv,response_body=args.response_body,
+                source_provider=args.source_provider,settings=settings)
+            if args.response_body and not matched:raise ValueError('Returned body has no matching original supplier record')
+        if args.action=='recover_received':
+            import time
+            journal.recover_idle_requests(job,queue=None,only=args.request_id,now=time.time(),settings=settings)
+        elif row['status']!='retry_authorized' and args.action!='import_usage':
             journal.settle_attempt(args.request_id,job=job,trace=row['context']['trace'],known_unsent=row.get('physical_count')==0)
         row=journal.read()['requests'][args.request_id]
-        if args.action=='accept_retry_risk' and row['status'] in {'unknown','retry_authorized'}:
-            row=journal.accept_retry_risk(args.request_id,reason=args.reason)
-        result={'request_id':args.request_id,'status':row['status'],'remaining':journal.remaining(row['kind']),
-                'resolution':row.get('resolution'),'requests_sent':0,'recovery_mode':'local_saved_response_only'}
+        if args.action in {'retry_once','close_unknown'} and row['status'] in {'unknown','retry_authorized','closed','rejected'}:
+            correction=journal.corrected_output(job,row,args.replacement_role) if args.replacement_role else None
+            row=journal.resolve_request(args.request_id,reason=args.reason,replacement=args.action=='retry_once',corrected_output=correction)
+        result={'request_id':args.request_id,'status':row['status'],
+                'resolution':row.get('resolution'),'provider_result':row.get('provider_result'),
+                'new_planning_posts':0,**({'matched':bool(matched)} if args.action=='import_usage' else {}),
+                'recovery_mode':args.action,'recovery_issue':row.get('recovery_issue'),
+                'original_recovery':journal.recovery_status(job,args.request_id,row)}
     print(json.dumps(result,indent=2,ensure_ascii=False))
     return 0
 
@@ -526,7 +522,6 @@ def cmd_measurement_source(args: argparse.Namespace) -> int:
 
 def cmd_recovery_contract(args: argparse.Namespace) -> int:
     """Explicit local operations dispatched to their existing stage owners."""
-    from core.visual_semantics import reconcile_observation_scope
     from core.image_response import finalize_received_result
     from core.candidate_state import adopt_saved_candidate
     from core.image_tasks import reproject_image_contracts
@@ -536,8 +531,7 @@ def cmd_recovery_contract(args: argparse.Namespace) -> int:
         owner=adopt_saved_candidate if args.command=='adopt-saved-candidate' else reproject_image_contracts
         result=owner(job,load_plugin(load_job(job)['category_id']),request,**options)
     else:
-        owner=reconcile_observation_scope if args.command=='reconcile-observation-scope' else finalize_received_result
-        result=owner(job,request,**options)
+        result=finalize_received_result(job,request,**options)
     print(json.dumps(result,ensure_ascii=False,indent=2));return 0
 
 
@@ -558,16 +552,8 @@ def cmd_planning_action(args: argparse.Namespace) -> int:
     """Current planning authorities only; no old-format conversion or model request."""
     from core.visual_design_kit import require_current_plan_contract,adopt_planner_proposal
     job=Path(args.job).resolve();require_current_plan_contract(job)
-    if args.command=='adopt-planning-proposal':
-        result=adopt_planner_proposal(job,child=args.child,role=args.role,response_path=args.response_path,
-            response_sha256=args.response_sha256,key=args.key,authorization_id=args.decision_id,reason=args.reason)
-    else:
-        from core.planning_journal import PlanningJournal,journal_path
-        from core.planning_identity import journal_scope
-        with job_run_lock(job):
-            journal=PlanningJournal(journal_path(job,args.child),child=args.child,scope_key=journal_scope(job,args.child),initialize=False)
-            state=journal.grant(kind=args.kind,additional=args.additional,reason=args.reason,grant_id=args.decision_id)
-            result={'child':args.child,'limits':state['limits'],'requests_sent':0}
+    result=adopt_planner_proposal(job,child=args.child,role=args.role,response_path=args.response_path,
+        response_sha256=args.response_sha256,key=args.key,authorization_id=args.decision_id,reason=args.reason)
     print(json.dumps(result,ensure_ascii=False,indent=2));return 0
 
 
@@ -585,7 +571,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     from core.status import runtime_presence
     from core.candidate_state import candidate_inventory
     from core.image_response import response_submission_metrics
-    release_path = job_path / "reports" / "release_manifest_v6.json"
+    from core.release_manifest import RELEASE_ARTIFACT
+    release_path = job_path / "reports" / RELEASE_ARTIFACT
     release = read_json(release_path) if release_path.is_file() else {}
     retryable_generation = [
         {
@@ -631,20 +618,18 @@ def cmd_validate_template(args: argparse.Namespace) -> int:
         if plan_only:
             from core.template_engine import build_template_plan
             plan = build_template_plan(job_dir=job_dir, plugin=plugin, config_path=getattr(args, 'config', ''),
-                                       write_excel=False, template_mode=mode)
+                                       validate_only=True, template_mode=mode)
+            current = True  # Recomputed from current inputs, without activating the result.
         else:
             plan = read_json(plan_path)
+            from core.template_contract import template_plan_current
+            current = template_plan_current(job_dir=job_dir, plugin=plugin, config_path=getattr(args, 'config', ''),
+                                            mode=mode, write_excel=True)
         if not isinstance(plan, dict) or not isinstance(plan.get('audit'), list):
             raise ValueError('Template plan is not a current plan object')
-        from core.template_contract import template_plan_current
-        current = template_plan_current(job_dir=job_dir, plugin=plugin, config_path=getattr(args, 'config', ''),
-                                        mode=mode, write_excel=not plan_only)
         audit = [item for item in plan['audit'] if isinstance(item, dict)]
         errors = [item for item in audit if str(item.get("severity") or "").strip().lower() == "error"]
         warnings = [item for item in audit if str(item.get("severity") or "").strip().lower() == "warning"]
-        if current and not errors and not plan_only and mode == 'submit_ready':
-            from core.publish import assert_published_release_complete
-            assert_published_release_complete(job_dir=job_dir, plugin=plugin)
         if not current:
             errors.append({'severity': 'error', 'message': 'Template inputs, mode, permissions or output receipts are stale/missing'})
         result = {
@@ -686,15 +671,21 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser('batch', help='Create, run, inspect or serve an explicitly enrolled persistent batch.')
-    p.add_argument('action', choices=('create','run','status','pause','resume','serve','rebind-source','revise-order','authorize-budget'))
+    p.add_argument('action', choices=('create','freeze','run','status','pause','resume','serve','rebind-source','revise-order','configure-dispatch',
+                                    'maintenance-pause','backup','verify-backup','restore-rehearsal','migrate-ledger','restore-receipt'))
     from core.batch_ledger import workspace_ledger_path
     p.add_argument('--state', default=str(FACTORY_ROOT/'runtime/production.sqlite'), help='Only the configured workspace ledger is executable; no independent spending domains.')
     p.add_argument('--input', default='', help='Explicit job manifest, seller bindings or full revised execution spec.')
     p.add_argument('--drain', action='store_true', help='Exit after runnable work drains; default dispatcher stays resident.')
+    p.add_argument('--first-pass', action='store_true', help='Run each named frozen image-test order through its first worker attempt and exit.')
     p.add_argument('--decision-id', default='')
     p.add_argument('--reason', default='')
     p.add_argument('--expected-revision', default='')
     p.add_argument('--order-id', default='')
+    p.add_argument('--order-ids', nargs='+', default=[], help='Run only these enrolled orders; all other orders stay outside dispatch scope.')
+    p.add_argument('--snapshot',default='',help='Verified immutable original-workspace snapshot for explicit maintenance.')
+    p.add_argument('--destination',default='',help='New snapshot/rehearsal directory; never overwrites existing paths.')
+    p.add_argument('--admission-id',default='',help='Original admission with missing service metadata and a saved body.')
     p.add_argument('--existing-job',default='',help='Exact original job path for explicitly scoped enrollment; never copied or scanned.')
     p.add_argument('--port', type=int, default=8766)
     p.add_argument('--dispatch',action='store_true',help='Explicitly run the existing resident dispatcher alongside the console; UI alone sends no work.')
@@ -729,7 +720,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--decision-id',required=True);p.add_argument('--reason',required=True)
     p.set_defaults(func=cmd_workspace_init)
 
-    p = sub.add_parser('update-business-inputs', help='Apply one scoped, evidence-backed business decision; no requests or budget changes.')
+    p = sub.add_parser('update-business-inputs', help='Apply one scoped, evidence-backed business decision; sends no requests.')
     p.add_argument('--job', required=True)
     p.add_argument('--input', required=True)
     p.add_argument('--expected-job-sha256', required=True)
@@ -782,6 +773,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=int, default=0, help="Generation concurrency cap; 0 selects a hardware/provider-aware limit.")
     p.add_argument("--limit", type=int, default=0)
     p.add_argument('--children', default='', help='Explicit comma-separated child ASINs for a new frozen debug scope; all source images are selected')
+    p.add_argument('--image-roles', nargs='+', help='Freeze named image-test slots, such as main or scene_02. The default covers the selected gallery.')
     generation_scope = p.add_mutually_exclusive_group()
     p.add_argument('--planning-tasks', default=None, help='Brief-only selection of {child,role,visual_design_kit_id}; optional revision_note asks the planner to reconsider that role against specific audit feedback')
     generation_scope.add_argument('--generation-tasks', default=None, help='Nonempty JSON list of {child,role,task_fingerprint}; generate-only debug execution, validated before state changes')
@@ -792,7 +784,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--execution-policy', choices=('progressive', 'strict'), default='progressive', help='Progressive: defer future prerequisites; strict: require immediate-delivery readiness before starting.')
     p.add_argument("--retry-copy", action="store_true", help="Explicitly retry terminal copy failures for the current input revision.")
     p.add_argument("--dry-run", action="store_true", help="Preview stages; explicit task selections also validate current tasks/prompts without provider calls or receipt recovery.")
-    p.add_argument("--production", action="store_true", help="Run the canonical production flow through human review, publish, and template.")
+    p.add_argument("--production", action="store_true", help="Run the production flow through image delivery, publishing, and template export.")
     p.add_argument(
         "--template-mode",
         choices=["draft", "submit_ready"],
@@ -801,37 +793,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_run)
 
-    p = sub.add_parser("review", help="List or review current candidates; required rows are the default queue.")
-    p.add_argument("--response-receipt", default="", help="Resolve one unknown or rejected paid-output receipt; never sends an image request.")
-    p.add_argument("--response-action", choices=["confirmed_not_generated", "approve_one_resend", "approve_unavailable_result_resend"], default="", help="Unavailable-result replacement requires recorded 404/410, retained envelope, no native bytes and operator risk confirmation.")
-    p.add_argument("--candidate-sha256", default="", help="Explicit candidate selection for one child/role.")
-    p.add_argument("--resolutions", default="", help="JSON list of source/candidate-bound resolutions for inconclusive facts.")
+    p = sub.add_parser("resolve-image-response", help="Resolve one paid image receipt without sending a request.")
     p.add_argument("--job", required=True)
-    p.add_argument("--category", default="")
-    p.add_argument("--child", default="")
-    p.add_argument("--role", default="")
-    p.add_argument("--scope", choices=["required", "optional", "all"], default="required", help="Queue used by --list or an explicit batch decision without --child/--role.")
-    decision = p.add_mutually_exclusive_group()
-    decision.add_argument("--list", action="store_true", help="List the selected review queue without changing decisions.")
-    decision.add_argument("--approve", action="store_true")
-    decision.add_argument("--reject", action="store_true")
-    p.add_argument("--reason", default="")
-    p.set_defaults(func=cmd_review)
+    p.add_argument("--receipt", required=True)
+    p.add_argument("--action", choices=["confirmed_not_generated", "approve_one_resend", "approve_unavailable_result_resend"], required=True)
+    p.add_argument("--reason", required=True)
+    p.set_defaults(func=cmd_resolve_image_response)
 
     p = sub.add_parser(
         "review-source-role",
-        help="Review one SHA-bound source role, or request its factual re-observation on resume.",
+        help="Review one SHA-bound local source role.",
     )
     p.add_argument("--job", required=True)
     p.add_argument("--child", required=True)
     p.add_argument("--source-index", required=True, type=int)
-    p.add_argument("--role", required=True, choices=["scene", "func", "size", "excluded_wrong_variant", "reobserve"])
+    p.add_argument("--role", required=True, choices=["main", "scene", "func", "size", "reference_only", "excluded_wrong_variant"])
     p.add_argument("--reason", required=True)
     p.set_defaults(func=cmd_review_source)
 
     p = sub.add_parser("revise", help="Revise a candidate; publication_reprocess is local Lanczos recovery for confirmed upscale artifacts only.")
     p.add_argument("--mode", choices=["targeted_edit", "full_redraw", "publication_reprocess"], default="targeted_edit")
-    p.add_argument("--upscale-artifact-confirmed", action="store_true", help="Confirm an observed upscale artifact on --candidate-sha256; required only for publication_reprocess, not a QA approval.")
+    p.add_argument('--original-manifest', help='Original candidate manifest inside this order for a current-source full_redraw.')
+    p.add_argument('--display-copy', help='JSON containing the selected title and labels with their same-child source evidence and targets.')
+    p.add_argument("--upscale-artifact-confirmed", action="store_true", help="Confirm an observed upscale artifact on --candidate-sha256; required for publication_reprocess.")
     p.add_argument("--candidate-sha256", default="")
     p.add_argument("--job", required=True)
     p.add_argument("--category", default="")
@@ -840,42 +824,48 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--role", required=True)
     p.add_argument("--reason", required=True)
     p.add_argument("--production", action="store_true")
+    p.add_argument('--decision-id',required=True)
+    p.add_argument('--acknowledge-risk',action='store_true',help='Explicitly authorize this one revision under the original spending policy.')
     p.set_defaults(func=cmd_revise)
 
-    p = sub.add_parser('resolve-service-response', help='Resolve one scoped fetch/copy/OCR/observation/QA/diagnostic receipt; no request or candidate approval.')
+    p = sub.add_parser('resolve-service-response', help='Resolve one scoped fetch/copy/OCR/observation/planning/diagnostic receipt; no request or candidate approval.')
     p.add_argument('--job', required=True)
     p.add_argument('--receipt', required=True)
     p.add_argument('--action', required=True, choices=['recover_saved_response', 'confirmed_not_executed', 'approve_one_retry', 'approve_received_retry'])
     p.add_argument('--reason', required=True)
     p.set_defaults(func=cmd_resolve_service_response)
 
-    p = sub.add_parser('planning-status', help='Read-only current evidence/contract issues, child allowances and original pending request IDs; no recovery or POST.')
+    p = sub.add_parser('planning-status', help='Read-only current evidence/contract issues, original pending request IDs; no recovery or POST.')
     p.add_argument('--job', required=True)
     p.add_argument('--child', default='')
     p.set_defaults(func=cmd_planning_status)
 
-    p = sub.add_parser('resolve-planning-response', help='Recover a locally saved planning reply or explicitly accept unknown-result retry risk; does not query the provider, send a request or replenish budget.')
+    p = sub.add_parser('resolve-planning-response', help='Recover saved planning replies, close unavailable results, or authorize a single replacement for the specified receipt; sends no request.')
     p.add_argument('--job', required=True)
     p.add_argument('--child', required=True)
     p.add_argument('--request-id', required=True)
-    p.add_argument('--action', required=True, choices=['recover_received', 'accept_retry_risk'])
-    p.add_argument('--reason', required=True)
+    p.add_argument('--action', required=True, choices=['recover_received', 'import_usage', 'retry_once', 'close_unknown'])
+    p.add_argument('--usage-csv', help='Existing provider export with a matching original HTTP request identifier')
+    p.add_argument('--source-provider',default='',help='Original registry account that supplied the usage export; required for a receipt with no transport log')
+    p.add_argument('--response-body', help='Original HTTP body for import_usage, verified against the matched supplier response SHA-256')
+    p.add_argument('--reason', default='',help='Reason for retry_once or close_unknown')
+    p.add_argument('--replacement-role',default='',help='Corrected role on the same original child photograph')
     p.set_defaults(func=cmd_resolve_planning_response)
 
-    p=sub.add_parser('configure-measurement-source',help='Preview an explicit size-only product-statement permission or revocation. No invented facts, model request, QA approval or receipt settlement.')
+    p=sub.add_parser('configure-measurement-source',help='Preview an explicit size-only product-statement permission or revocation. This only records source evidence for the size role.')
     p.add_argument('--job',required=True);p.add_argument('--input',required=True,help='JSON child/role/action; authorize also requires source_id and declared fact fields')
     p.add_argument('--apply',action='store_true')
     for field in ('proposal-sha256','decision-id','reason'):p.add_argument('--'+field,default='')
     p.set_defaults(func=cmd_measurement_source)
 
-    for command in ('reproject-image-contracts','adopt-saved-candidate','finalize-received-result','reconcile-observation-scope'):
-        p=sub.add_parser(command,help='Explicit local-only recovery through the current owner. Default preview; no model request, new allowance, QA approval or publication.')
+    for command in ('reproject-image-contracts','adopt-saved-candidate','finalize-received-result'):
+        p=sub.add_parser(command,help='Explicit local-only recovery through the current owner. Default preview.')
         p.add_argument('--job',required=True);p.add_argument('--input',required=True,help='Exact scope and SHA-bound evidence JSON')
         p.add_argument('--apply',action='store_true')
         for field in ('proposal-sha256','decision-id','reason'):p.add_argument('--'+field,default='')
         p.set_defaults(func=cmd_recovery_contract)
 
-    p=sub.add_parser('restore-role-contract',help='Preview one pending role against exact saved acceptance/candidate evidence; --apply is a local zero-request transaction, not QA approval.')
+    p=sub.add_parser('restore-role-contract',help='Preview one pending role against exact saved acceptance/candidate evidence; --apply records a local zero-request transaction.')
     p.add_argument('--job',required=True);p.add_argument('--input',required=True,help='JSON request with child/role/expected_kit_id and immutable snapshot/origin/candidate references')
     p.add_argument('--apply',action='store_true')
     for field in ('decision-id','reason','proposal-sha256'):p.add_argument('--'+field,default='')
@@ -885,15 +875,10 @@ def build_parser() -> argparse.ArgumentParser:
     for field in ('job','child','decision-id','expected-artifact-sha256','reason'):p.add_argument('--'+field,required=True)
     p.set_defaults(func=cmd_role_restoration)
 
-    for command in ('grant-planning','adopt-planning-proposal'):
-        p=sub.add_parser(command,help='Explicit current planning authority; no migration, remote request or candidate approval.')
-        for field in ('job','child','decision-id','reason'):p.add_argument('--'+field,required=True)
-        if command=='grant-planning':
-            p.add_argument('--kind',choices=['plan','tool_calls'],required=True)
-            p.add_argument('--additional',type=int,required=True)
-        else:
-            for field in ('role','response-path','response-sha256','key'):p.add_argument('--'+field,required=True)
-        p.set_defaults(func=cmd_planning_action)
+    p=sub.add_parser('adopt-planning-proposal',help='Adopt one verified planning response for its original role.')
+    for field in ('job','child','decision-id','reason','role','response-path','response-sha256','key'):
+        p.add_argument('--'+field,required=True)
+    p.set_defaults(func=cmd_planning_action)
 
     p = sub.add_parser("status", help="Print job status.")
     p.add_argument("--job", required=True)
@@ -920,6 +905,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--category", default="", help="Optional category override, e.g. bed, cabinet, tree, plants.")
     p.set_defaults(func=cmd_ingest_search_terms)
 
+    for command in sub.choices.values():
+        if command.get_default('func') in {cmd_resolve_image_response,cmd_review_source,cmd_update_business_inputs,cmd_resolve_service_response,
+                cmd_resolve_planning_response,cmd_measurement_source,cmd_recovery_contract,cmd_role_restoration,cmd_planning_action}:
+            if '--decision-id' not in command._option_string_actions:
+                command.add_argument('--decision-id',default='',help='Original decision ID; required for an enrolled order mutation.')
     return parser
 
 
@@ -983,30 +973,38 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     try:
-        reviewed=None
-        if getattr(args,'job',None) and not getattr(args,'list',False) and args.func in {cmd_review,cmd_review_source,cmd_update_business_inputs,
-                cmd_resolve_service_response,cmd_resolve_planning_response,cmd_measurement_source,
-                cmd_recovery_contract,cmd_role_restoration,cmd_planning_action}:
-            from core.batch_ledger import BatchLedger,workspace_ledger_path
-            from core.production_batch import review_revision
-            from sqlite3 import Error as LedgerError
-            try:
-                path=workspace_ledger_path()
-                if path.is_file():
-                    ledger=BatchLedger(path)
-                    row=next((r for r in ledger.rows() if r['state']=='exception' and Path(r['path']).resolve()==Path(args.job).resolve()),None)
-                    if row:
-                        reviewed=(ledger,row['id'],None)
-                        reviewed=(ledger,row['id'],review_revision(Path(args.job),ledger=ledger))
-            except (OSError,ValueError,KeyError,TypeError,LedgerError):pass  # Evidence repair must remain possible even when old evidence is unreadable.
-        code=int(args.func(args))
-        if code==0 and reviewed:
-            ledger,key,before=reviewed
-            try:
-                after=review_revision(Path(args.job),ledger=ledger)
-                if after!=before:ledger.requeue(key,review_revision=after,explicit=True)
-            except (OSError,ValueError,KeyError,TypeError,LedgerError) as exc:
-                print(f'Owner action saved; automatic queue notification unavailable: {type(exc).__name__}',file=sys.stderr)
+        from contextlib import nullcontext
+        reviewed=None;authority=nullcontext()
+        mutations={cmd_resolve_image_response,cmd_review_source,cmd_update_business_inputs,cmd_resolve_service_response,
+                   cmd_resolve_planning_response,cmd_measurement_source,cmd_recovery_contract,cmd_role_restoration,cmd_planning_action}
+        if getattr(args,'job',None) and not getattr(args,'list',False) and getattr(args,'apply',True) and args.func in mutations:
+            from core.batch_ledger import BatchLedger,workspace_ledger_path,action_authority
+            from core.production_batch import queue_planning_receipt, review_revision
+            try:path=workspace_ledger_path()
+            except ValueError:
+                if (FACTORY_ROOT/'configs/production_workspace.json').exists() or (FACTORY_ROOT/'runtime/production.sqlite').exists():raise
+                path=None
+            if path is not None and path.is_file():
+                ledger=BatchLedger(path)
+                row=next((r for r in ledger.rows() if Path(r['path']).resolve()==Path(args.job).resolve()),None)
+                if row:
+                    if row['state']=='running':raise ValueError('A current worker owns this order; pause and settle it first')
+                    decision=getattr(args,'decision_id','')
+                    request={k:v for k,v in vars(args).items() if k!='func'}
+                    request['reason']=str(getattr(args,'reason','') or '')
+                    previous=ledger.begin_action(row['id'],decision,request)
+                    if previous and 'exit_code' in previous:return previous['exit_code']
+                    reviewed=(ledger,row,decision)
+                    authority=action_authority(ledger,decision)
+        with authority:code=int(args.func(args))
+        if reviewed:
+            ledger,row,decision=reviewed
+            if code==0 and args.func is cmd_resolve_planning_response:
+                if args.action!='close_unknown':
+                    queue_planning_receipt(ledger,row,args.child,args.request_id)
+            elif code==0:
+                ledger.requeue(row['id'],review_revision=review_revision(Path(args.job),ledger=ledger),explicit=True)
+            ledger.finish_action(decision,{'exit_code':code,'requests_sent':0})
         return code
     except Exception as exc:
         from core.status import JobLockError

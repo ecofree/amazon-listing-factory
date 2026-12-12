@@ -15,9 +15,7 @@ def run():
     with tempfile.TemporaryDirectory(prefix='factory-100-family-faults-') as tmp:
         root = Path(tmp)
         ledger = BatchLedger(root / 'batch.sqlite')
-        ledger.create(policy={'workers': 4, 'max_paid_calls': 100, 'currency': 'USD',
-            'budget_microunits': 10000, 'request_upper_bounds': {'image': 100},
-            'price_evidence': {'image': 'Synthetic fixed per-call ceiling for offline ledger exercise'}},
+        ledger.create(policy={'workers':4,'currency':'USD','request_upper_bounds':{'image':100}},
             source_revision='synthetic-test-only')
         for number in range(100):
             spec = {'family': number, 'seed_asin': f'B{number + 1:09d}',
@@ -72,15 +70,12 @@ def run():
         assert ledger.requeue(exception['id'], review_revision='explicit human resolution', explicit=True)
         resumed = ledger.claim(ttl=30)
         assert resumed['id'] == exception['id']
-        try:
-            ledger.reserve(key=resumed['id'], lease=resumed['lease'], service='image', request_id='over-budget')
-            raise AssertionError('Budget allowed request 101')
-        except AdmissionDenied:
-            pass
-        ledger.complete(resumed, state='exception', reason='budget exhausted', review_revision='resolved')
+        ledger.reserve(key=resumed['id'],lease=resumed['lease'],service='image',request_id='resumed-original')
+        assert ledger.cost()['admitted_requests']==101
+        ledger.complete(resumed,state='completed')
         return {'status': 'passed', 'synthetic_families': 100, 'outcomes': outcomes, 'seconds': round(time.perf_counter()-started, 3),
                 'real_requests': 0, 'real_packages': 0, 'real_image_quality': 'not_tested',
-                'scope': 'transactional dispatch, deduplication, owner fencing, unknown holds, cancellation, deadline, restart and budget'}
+                'scope':'transactional dispatch, accounting, deduplication, worker leases, cancellation, deadline and restart'}
 
 
 if __name__ == '__main__':

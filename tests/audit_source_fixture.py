@@ -31,21 +31,30 @@ def verify_source_identity_and_facts(test):
     with TemporaryDirectory() as tmp:
         path=Path(tmp)/f'{b}.json';path.write_text(json.dumps(raw_product(a)),encoding='utf-8')
         with patch.object(client,'fetch_product',return_value=raw_product(b)) as fetch:
-            valid=apify._fetch_validated_raw(client,Path(tmp),b,False,extractors=ext,require_variations=False)
+            valid=apify._fetch_validated_raw(client.fetch_product,Path(tmp),b,False,extractors=ext,require_variations=False)
             test.assertEqual(b,valid['asin']);test.assertEqual(1,fetch.call_count)
-    for variation,spec,expected_status in [('Queen','Twin','conflicted'),('Queen','Queen','confirmed'),('Twin XL','Twin-XL','confirmed'),
-                                         ('6 ft with pot','72 in without pot','conflicted')]:
+    for variation,spec in [('Queen','Twin'),('Queen','Queen'),('Twin XL','Twin-XL'),
+                           ('6 ft with pot','72 in without pot')]:
         normalized=apify._normalized_child_facts(variation_values={'size':variation},specs={'size':spec},specific={'size':spec},offer={},sold_unit_count=1,package_quantity=1)
         child={'asin':a,'variation_values':{'size':variation},'specs':{'size':spec},'product_specific':{'bed_frame':{'size':spec}},'normalized_facts':normalized}
-        decision=normalized['resolved_facts']['size'];test.assertEqual(expected_status,decision['status'])
+        decision=normalized['resolved_facts']['size'];test.assertEqual('confirmed',decision['status'])
+        test.assertEqual(variation,normalized['variation']['size'])
         facts=effective_product_facts(child);copy=_copy_facts(child);specific=_family_specific(child,plugin)
         template=_normalized_variation_values_for_template(child,specific,child['variation_values'])
-        if expected_status=='conflicted':
-            for row in (facts,copy,specific,template,visual_variation_values(child)):test.assertNotIn('size',row)
-        else:
-            for row in (facts,copy,specific,template):test.assertEqual(variation,row['size'])
+        for row in (facts,copy,specific,template,visual_variation_values(child)):
+            test.assertEqual(spec,row['size'])
     from core.product_family import identity_values_equal
     test.assertTrue(identity_values_equal('6 ft','72 in'))
+    tree=load_plugin('artificial_tree').load_extractors()
+    for nominal in ('7.5 ft','72 in'):
+        raw={'asin':a,'title':'6 ft Artificial Christmas Tree',
+             'variantAttributes':[{'key':'Size','value':nominal}],
+             'productDetails':{'Item Height':'70 in','Package Dimensions':'80 x 12 x 12 in'}}
+        specs=tree.extract_specs(raw)
+        normalized=apify._normalized_child_facts(variation_values={'size':nominal},specs=specs,
+            specific=tree.product_specific(raw),offer={},sold_unit_count=1,package_quantity=1,title=raw['title'])
+        test.assertEqual('confirmed',normalized['resolved_facts']['size']['status'])
+        test.assertEqual('6 ft',effective_product_facts({'specs':specs,'normalized_facts':normalized})['size'])
     test.assertEqual({},apify._source_offer({'asin':a,'variations':[{'asin':b,'price':'123.45','currency':'EUR'}]}))
     own=apify._source_offer({'asin':a,'price':'19.99','currency':'CAD','recommendations':[{'asin':b,'price':'123.45'}]})
     test.assertEqual(('19.99','CAD'),(own['current_price'],own['current_currency']))

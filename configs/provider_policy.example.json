@@ -1,4 +1,7 @@
 {
+  "forbidden_provider_accounts": {
+    "modelshare": []
+  },
   "image_generation": {
     "forbidden_providers": [],
     "forbidden_image_providers": [],
@@ -9,7 +12,7 @@
   "vision_analysis": {
     "provider": "gemini",
     "default_model": "gemini-3.5-flash",
-    "role": "composition_scene_soft_furnishing_lighting_and_visual_qa"
+    "role": "composition_scene_soft_furnishing_and_lighting"
   },
   "copy_polish": {
     "provider": "deepseek",

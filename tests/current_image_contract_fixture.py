@@ -24,22 +24,13 @@ def planner_wire(raw):
                                   for row in raw['image_briefs']]}
 
 
-def observation_wire(observations):
-    rows=list(observations.values()) if isinstance(observations,dict) else observations
-    selected=[r['source_id'] for r in rows if 'appearance' in r.get('reference_purposes',[])]
-    return {'sources':[{**r,'reference_purposes':[p for p in r.get('reference_purposes',[]) if p!='appearance']} for r in rows],
-            'appearance_source_id': selected[0] if selected else None}
-
-
 def current_product_feature(*, feature='frame_support', object_id='frame'):
     return {'feature_id': feature, 'object_id': object_id, 'physical_facts': ['Visible frame support and its joints']}
 
 
 def current_measurement_rows():
-    from core.final_source_intents import _observed_measurements, _measurement_rows
-    from core.visual_semantics import OBSERVATION_POLICY
-    return _measurement_rows(_observed_measurements({'status': 'success', 'policy_version': OBSERVATION_POLICY,
-        'measurements': [current_observed_measurement()]}), {})
+    from core.final_source_intents import _local_measurements
+    return _local_measurements(["Cabinet Width 17 in"])
 
 
 def current_art_direction() -> dict[str, Any]:
@@ -48,7 +39,7 @@ def current_art_direction() -> dict[str, Any]:
         "palette_direction": {},
         "photography_direction": {"lighting": "soft_daylight", "exposure": "balanced"},
         "typography_direction": {"font_family": "Inter", "title_style": "Semibold sentence case", "body_style": "Regular with readable spacing", "numeric_style": "Tabular figures with unit spacing"},
-        "graphic_direction": {"text_color": "#303634", "line_color": "#637470", "icon_color": "#303634", "backing_color": "#F4F2EE", "backed_symbol_color": "#303634", "icon_style": "outline", "line_style": "fine"},
+        "graphic_direction": {"text_color": "#303634", "line_color": "#637470", "icon_color": "#303634", "icon_style": "outline", "line_style": "fine"},
     }
 
 
@@ -71,6 +62,7 @@ def current_image_direction(*, environment: str = "designed_environment", source
 def current_image_task(
     role: str = "main",
     *,
+    child: str = "B1",
     blocked_reason: str = "",
     source_sha256: str = "a" * 64,
     category_id: str = "bathroom_cabinet",
@@ -81,11 +73,11 @@ def current_image_task(
         "schema_version": IMAGE_TASK_SCHEMA_VERSION,
         "policy_version": IMAGE_TASK_POLICY_VERSION,
         "category_id": category_id,
-        "child": "B1",
+        "child": child,
         "role": role,
         "role_family": family,
-        "logical_task_id": f"generate:B1:{role}",
-        "output_dir": f"images/generated/B1/{role}",
+        "logical_task_id": f"generate:{child}:{role}",
+        "output_dir": f"images/generated/{child}/{role}",
         "prompt_contract_version": PROMPT_CONTRACT_VERSION,
         "category_image_policy": {'main_image_policy': 'product_first_lifestyle'},
         "formation_status": "blocked" if blocked_reason else "ready",
@@ -127,7 +119,7 @@ def current_image_task(
         )
         references = [
             {
-                "kind": "edit_base", "child": "B1", "source_id": "source_00",
+                "kind": "edit_base", "child": child, "source_id": "source_00",
                 "purpose": "Edit this product view", "evidence_ids": [],
                 "path": "images/func-source.png" if family == "func" else "images/source.png",
                 "sha256": source_sha256,
@@ -143,7 +135,7 @@ def current_image_task(
             "edit_base_sha256": source_sha256,
             "reference_mode": f"{family}_source_edit",
             "product_facts": {
-                "asin": "B1",
+                "asin": child,
                 "product_type": "BATHROOM_CABINET",
                 "color": "soft white",
                 "size": "",
@@ -185,13 +177,3 @@ def current_prompt_artifact(
     row = _prompt_row(Path(job), task)
     validate_image_prompt(row)
     return {"schema_version": IMAGE_PROMPT_SCHEMA_VERSION, "prompts": [row]}
-
-
-def write_observation_images(sources):
-    from PIL import Image
-    from core.io import file_sha256
-    for source in sources:
-        source['path'].parent.mkdir(parents=True, exist_ok=True)
-        with Image.new('RGB', (200, 200), 'white') as image:
-            image.save(source['path'])
-        source['sha256'] = file_sha256(source['path'])

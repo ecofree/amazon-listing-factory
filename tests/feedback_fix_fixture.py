@@ -3,128 +3,6 @@ from copy import deepcopy
 import json
 
 
-def verify_reference_structure_context(test):
-    """Confirmation keeps cross-view evidence without attaching or importing that view."""
-    import time
-    from unittest.mock import patch
-    from core.planning_feedback import prepare_tool_request,request_planner_tool_decisions
-    from core.planning_contract import response_row_schema,work_capabilities
-    from tests.test_visual_flow_contract import workspace,feedback_payload,accept_response
-    with workspace() as (job,sources,raw,regions):
-        reference=deepcopy(sources[0]);reference.update(source_id='source_01',source_index=1,
-            source_path='unattached_reference.png',source_sha256='b'*64)
-        feature=reference['observation']['product_features'][0]
-        feature.update(feature_id='roof_accent',physical_facts=['Visible chimney on the roof'])
-        reference['observation']['evidence_gaps']=['Rear surface is hidden']
-        sources.append(reference)
-        rejected=deepcopy(reference);rejected.update(source_id='source_02',source_index=2)
-        rejected['observation']['variant_identity']={'status':'contradiction','reason':'Different variant'}
-        sources.append(rejected);before=deepcopy(sources);draft=deepcopy(raw['image_briefs'][-1])
-        context=dict(role='func',key='k',draft=draft,work_kind='decide_region',issues=[],
-            writable_fields=[],field_specs={},capabilities=work_capabilities('decide_region',0,1,selection_available=False))
-        context['response_schema']=response_row_schema(context)
-        def answer(prompt,images,**kwargs):
-            data=feedback_payload(prompt)
-            test.assertEqual(['source_00'],[s['source_id'] for s in data['source_evidence']])
-            refs=data['reference_structure'];test.assertEqual(1,len(refs))
-            test.assertEqual('source_01',refs[0]['source_id']);test.assertEqual('b'*64,refs[0]['source_sha256'])
-            test.assertEqual(reference['observation']['product_features'],refs[0]['product_features'])
-            test.assertEqual(reference['observation']['evidence_gaps'],refs[0]['evidence_gaps'])
-            test.assertEqual(1,len(images));test.assertEqual(draft['region_intent'],data['roles'][0]['draft']['region_intent'])
-            test.assertEqual(draft['display_copy'],data['roles'][0]['draft']['display_copy'])
-            return accept_response(prompt,images,**kwargs)
-        with patch('core.planning_feedback.gemini_stream_generate',side_effect=answer) as remote:
-            prepared=prepare_tool_request([context],job=job,child='B1',source_manifest=sources,
-                product_claims=[],shared_design=raw['family_art_direction'])
-            request_planner_tool_decisions(prepared,job=job,trace_dir=job/'reference_check',deadline_monotonic=time.monotonic()+5)
-        test.assertEqual(1,remote.call_count);test.assertEqual(before,sources)
-        snapshot=deepcopy(prepared)
-        sources[0]['observation']['product_features'][0]['physical_facts'].append('A later observation')
-        context['draft']['image_direction']['visual_goal']='A later planner draft'
-        with test.subTest(frozen='evidence_basis'):test.assertEqual(snapshot['basis'],prepared['basis'])
-        with test.subTest(frozen='role_contexts'):test.assertEqual(snapshot['contexts'],prepared['contexts'])
-
-
-def verify_scoped_repair_recovery(test):
-    """A rejected external repair keeps its sealed issue/write set across resume."""
-    import time
-    from unittest.mock import patch
-    from core.io import read_json
-    from core.planning_contract import field_specs,response_row_schema,work_capabilities
-    from core.planning_feedback import prepare_tool_request,request_planner_tool_decisions,parse_decisions
-    from core.planning_journal import PlanningJournal
-    from core.visual_design_kit import _finish_image_briefs
-    from core.visual_design_kit_compiler import plan_key
-    from tests.test_visual_flow_contract import workspace,finish,accept_response,feedback_payload,role_row
-    from core.image_task_inputs import initial_output_inventory
-    with patch('core.planning_journal.DEFAULT_LIMITS',{'plan':4,'tool_calls':2}),workspace() as (job,sources,raw,regions):
-        with patch('core.planning_feedback.gemini_stream_generate',side_effect=accept_response):
-            finish(job,sources,raw,regions)
-        journal=PlanningJournal(job/'attempt_budget.json',child='B1',scope_key='test')
-        state=journal.read();before=deepcopy(state);draft=state['roles']['func']['draft']
-        context=dict(role='func',key=plan_key(draft,raw['family_art_direction'],sources),
-            content_id=plan_key(draft,raw['family_art_direction'],sources),draft=deepcopy(draft),
-            work_kind='repair_contract',source_ids=['source_00'],design_context_id='test',
-            capabilities=work_capabilities('repair_contract',0,0,selection_available=False),
-            issues=[dict(kind='semantic',code='authorized_visual_detail_recheck',path='/region_intent',message='Include both visible dark foot pads')],
-            writable_fields=['region_intent'],field_specs={'region_intent':field_specs('func',sources,raw['family_art_direction'])['region_intent']},
-            brief_schema=None,removable_fields={})
-        context['response_schema']=response_row_schema(context)
-        corrected=deepcopy(draft['region_intent']);corrected['targets'][0]['crop']['bottom']=.95
-        bad=deepcopy(corrected);bad.pop('editable_objects');bad.pop('special_surfaces')
-        malformed=dict(role='func',action='patch_plan',field_updates={'region_intent':bad})
-        diagnostics=parse_decisions({'decisions':[malformed]},[context])['func']['issue']['actual']
-        test.assertEqual({'required'},{e['code'] for e in diagnostics})
-        test.assertEqual(2,len(diagnostics))
-        test.assertTrue(all(e['path']=='/field_updates/region_intent' for e in diagnostics))
-        test.assertTrue(any('editable_objects' in e['message'] for e in diagnostics))
-        test.assertTrue(any('special_surfaces' in e['message'] for e in diagnostics))
-        # An unresolved external repair cannot be completed by accepting the old mask.
-        test.assertIn('issue',parse_decisions({'decisions':[dict(role='func',action='accept')]},[context])['func'])
-        dispatch=job/'repair_initial';state['roles']['func'].update(phase='dispatched',dispatch_context=context,dispatch_trace='repair_initial')
-        request=journal.reserve('tool_calls',context={'roles':['func']},roles=state['roles'],records=state['tool_records'])
-        with patch('core.planning_feedback.gemini_stream_generate',return_value=json.dumps({'decisions':[malformed]})):
-            prepared=prepare_tool_request([context],job=job,child='B1',source_manifest=sources,product_claims=[],shared_design=raw['family_art_direction'])
-            request_planner_tool_decisions(prepared,job=job,trace_dir=dispatch,deadline_monotonic=time.monotonic()+30)
-        journal.settle(request,result_path='repair_initial/response.json')
-        failed_receipt=(dispatch/'response.json').read_bytes()
-        saved_requests=deepcopy(journal.read()['requests'])
-        def resume():
-            return _finish_image_briefs(raw,source_manifest=sources,category_id='bed_frame',output_inventory=initial_output_inventory(sources),
-                job=job,child='B1',trace_dir=job/'retry',deadline_monotonic=time.monotonic()+30,journal=journal,product_regions=regions)
-        with patch('core.planning_feedback.gemini_stream_generate',side_effect=AssertionError('No calls without allowance')):
-            waiting=resume()
-        test.assertEqual('pending',role_row(waiting)['status'])
-        test.assertEqual(draft['region_intent'],journal.read()['roles']['func']['draft']['region_intent'])
-        test.assertIn('retry_packet',journal.read()['roles']['func'])
-        test.assertEqual(2,journal.read()['tool_calls'])
-        journal.grant(kind='tool_calls',additional=2,grant_id='offline-approved',reason='Explicit fixture recovery allowance')
-        calls=[]
-        def answer(prompt,images,**kwargs):
-            rows=feedback_payload(prompt)['roles'];test.assertEqual(['func'],[r['role'] for r in rows]);row=rows[0];calls.append(row)
-            if len(calls)==1:
-                test.assertEqual('repair_contract',row['work_kind'])
-                test.assertEqual(context['issues'],row['issues'])
-                test.assertEqual(['region_intent'],row['writable_fields'])
-                test.assertIn('editable_objects',json.dumps(row['last_operation_error']))
-                return json.dumps({'decisions':[dict(role='func',action='patch_plan',field_updates={'region_intent':corrected})]})
-            test.assertIn(row['work_kind'],{'decide_region','confirm_region'})
-            return json.dumps({'decisions':[dict(role='func',action='accept')]})
-        with patch('core.planning_feedback.gemini_stream_generate',side_effect=answer):
-            completed=resume()
-        test.assertEqual(2,len(calls));test.assertEqual('ready',role_row(completed)['status'])
-        current=journal.read();test.assertEqual(corrected,current['roles']['func']['draft']['region_intent'])
-        test.assertNotIn('retry_packet',current['roles']['func'])
-        from core.product_region import read_region
-        test.assertEqual(0,read_region(current['roles']['func']['draft']['product_region'],job=job)['repair_round'])
-        test.assertEqual(4,current['tool_calls'])
-        test.assertTrue(all(current['requests'][k]==v for k,v in saved_requests.items()))
-        for sibling in ('main','scene'):test.assertEqual(before['roles'][sibling],current['roles'][sibling])
-        test.assertEqual(failed_receipt,(dispatch/'response.json').read_bytes())
-        with patch('core.planning_feedback.gemini_stream_generate',side_effect=AssertionError('Completed work must not repeat')):
-            test.assertEqual('ready',role_row(resume())['status'])
-
-
 def verify_nested_patch(test):
     from core.planning_contract import apply_updates, obj, text
     draft={'role':'scene_04','evidence_assessment':{'status':'supported','reason':'One selected cabinet','extra':'diagnostic'},'sibling':'untouched'}
@@ -221,11 +99,11 @@ def verify_parent_count(test):
 
 
 def verify_scene_quantity(test):
-    from tests.test_visual_flow_contract import source,draft,protect
+    from tests.test_visual_flow_contract import source,draft
     from tests.current_image_contract_fixture import current_art_direction,current_image_task
     from core.visual_design_kit_compiler import collect_brief_issues
     from core.image_prompt_compiler import compile_task_prompt
-    s=source('scene');p=draft('scene');p['region_intent']=protect();art=current_art_direction()
+    s=source('scene');p=draft('scene');art=current_art_direction()
     claims=[{'type':'fact_resolution','field_path':'product.fact_resolutions.sold_unit_count','text':json.dumps({'status':'confirmed','value':1})}]
     def issues(plan,base=s,category='bathroom_cabinet',facts=claims):return collect_brief_issues(plan,base,art,[base],category,product_claims=facts)
     for phrase in ('Two tall cabinets arranged side by side.','Showcase a pair of cabinets placed side by side.'):
@@ -255,63 +133,29 @@ def verify_scene_quantity(test):
         test.assertTrue(issues(row),'An affirmative count after a negative clause still needs validation')
     # Selecting an alternate edit base must permit its physical target in the same transaction.
     from core.planning_contract import field_specs,writable_fields,apply_updates
-    from core.planning_provenance import effective_decision,PlanningOperationError
     unknown['observation']['objects'][-1]['kind']='cabinet'
     alternate=source('scene','source_01')
     alternate['observation']['objects'][0]['object_id']='alternate_cabinet'
     alternate['observation']['product_features'][0]['object_id']='alternate_cabinet'
     catalog=[unknown,alternate]
     errors=collect_brief_issues(p,unknown,art,catalog,'bathroom_cabinet',product_claims=claims)
-    allowed=writable_fields(errors);test.assertEqual(['product_sources','region_intent'],allowed)
+    allowed=writable_fields(errors);test.assertEqual(['product_sources','retained_object_ids'],allowed)
     specs=field_specs('scene',catalog,art,claims)
     context={'role':'scene','draft':deepcopy(p),'writable_fields':allowed,
              'field_specs':{key:specs[key] for key in allowed},'removable_fields':{}}
-    intent=deepcopy(p['region_intent']);intent['targets'][0]['object_id']='alternate_cabinet'
-    updates={'product_sources':['source_01'],'region_intent':intent}
+    updates={'product_sources':['source_01'],'retained_object_ids':['alternate_cabinet']}
     after=apply_updates(p,updates,context)
     test.assertFalse(collect_brief_issues(after,unknown,art,catalog,'bathroom_cabinet',product_claims=claims))
     with test.assertRaises(ValueError):apply_updates(p,{**updates,'visual_goal':'Unauthorized change'},context)
-    context['draft']['product_region']={'path':'old-region.json','input_key':'a'*64,'content_key':'b'*64,'sha256':'c'*64}
-    basis={'sources':catalog,'art':art,'claims':claims,'design_references':[]}
-    after=effective_decision(context,{'action':'patch_plan','field_updates':updates},basis)
-    test.assertNotIn('product_region',after,'Changed base cannot keep the old region approval')
-    before=deepcopy(context['draft'])
-    with test.assertRaises(PlanningOperationError) as rejected:
-        effective_decision(context,{'action':'patch_plan','field_updates':updates,'accept_current_region':True},basis,category_id='bathroom_cabinet')
-    error=rejected.exception.issue
-    test.assertEqual('acceptance_basis_changed',error['code'])
-    test.assertIn('/source/source_id',[item['path'] for item in error['actual']])
-    test.assertIn('/intent/targets/0/object_id',[item['path'] for item in error['actual']])
-    test.assertEqual([],error['staged_issues']);test.assertEqual(before,context['draft'])
-    # Correcting two-to-one text cannot approve the old region or conceal an unresolved second cabinet.
-    physical=deepcopy(context);physical['draft']['image_direction']['presentation']['state']='Two cabinets side by side'
-    physical.update(writable_fields=['product_state'],field_specs={'product_state':specs['product_state']})
-    before=deepcopy(physical['draft'])
-    with test.assertRaises(PlanningOperationError) as rejected:
-        effective_decision(physical,{'action':'patch_plan','field_updates':{'product_state':'One cabinet standing upright'},
-            'accept_current_region':True},basis,category_id='bathroom_cabinet')
-    error=rejected.exception.issue
-    test.assertEqual([{'path':'/presentation/state'}],error['actual'])
-    test.assertTrue(any(item['path']=='/image_direction/product_sources' and 'second' in item['message'] for item in error['staged_issues']))
-    test.assertEqual(before,physical['draft'],'Rejected transaction cannot partially change the saved draft or region')
-    # Copy-only changes with unchanged physical targets can accept the current region.
-    copied=draft('func');copied['region_intent']=protect();copied['product_region']=deepcopy(before['product_region'])
-    copy_basis={**basis,'sources':[s]};copy_specs=field_specs('func',[s],art,claims)
-    copy_context={'role':'func','draft':copied,'writable_fields':['display_copy'],'field_specs':{'display_copy':copy_specs['display_copy']}}
-    changed_copy=deepcopy(copied['display_copy']);changed_copy['labels'][0]['text']='Central compartment: four storage spaces'
-    accepted=effective_decision(copy_context,{'action':'patch_plan','field_updates':{'display_copy':changed_copy},'accept_current_region':True},copy_basis)
-    test.assertEqual(copied['product_region'],accepted['product_region'])
-    test.assertEqual(changed_copy,accepted['display_copy']);test.assertNotEqual(changed_copy,copied['display_copy'])
-    test.assertFalse(collect_brief_issues(accepted,s,art,[s],'bathroom_cabinet',product_claims=claims))
     # Legal two-piece set and representative one-unit scene remain possible.
     trees=deepcopy(s);trees['observation']['objects'][0]['kind']='tree'
     trees['observation']['objects'].append({**deepcopy(trees['observation']['objects'][0]),'object_id':'second'})
-    row=deepcopy(p);row['region_intent']['targets'].append({**deepcopy(row['region_intent']['targets'][0]),'object_id':'second'})
+    row=deepcopy(p);row['retained_object_ids'].append('second')
     row['image_direction']['presentation']['state']='Two artificial trees positioned side by side.'
     tree_claims=[{**claims[0],'text':json.dumps({'status':'confirmed','value':2})},
                  {'field_path':'product.title','text':'2 Pack Artificial Rose Flower Trees'}]
     test.assertFalse(issues(row,trees,'artificial_tree',tree_claims))
-    row['region_intent']['targets']=row['region_intent']['targets'][:1]
+    row['retained_object_ids']=row['retained_object_ids'][:1]
     row['image_direction']['presentation']['state']='Show one tree from the set of two trees beside a sofa.'
     test.assertFalse(issues(row,trees,'artificial_tree',tree_claims))
     # Func compares depicted independent units, never package quantity or number of views.
@@ -320,16 +164,16 @@ def verify_scene_quantity(test):
     func['image_direction']['presentation']['state']='Two artificial trees positioned side by side.'
     mismatch=issues(func,trees,'artificial_tree',tree_claims)
     test.assertTrue(mismatch)
-    test.assertEqual({'product_state','region_intent'},set(writable_fields(mismatch)))
+    test.assertEqual({'product_state','retained_object_ids'},set(writable_fields(mismatch)))
     func['image_direction']['presentation']['state']='Two artificial rose trees showing attached ground spikes ready for outdoor soil or planter installation.'
     func['image_direction']['visual_goal']='Highlight the ground spike attachment system supporting both tree units.'
     mismatch=issues(func,trees,'artificial_tree',tree_claims)
     test.assertTrue(mismatch,'The actual WhiteRose goal must not escape the quantity check')
-    test.assertIn('region_intent',writable_fields(mismatch))
+    test.assertIn('retained_object_ids',writable_fields(mismatch))
     test.assertIn('product_state',writable_fields(mismatch),'Catalog name modifiers must preserve the explicit state count')
-    func['region_intent']['targets'].append({**deepcopy(func['region_intent']['targets'][0]),'object_id':'second'})
+    func['retained_object_ids'].append('second')
     test.assertFalse(issues(func,trees,'artificial_tree',tree_claims))
-    func['region_intent']['targets']=func['region_intent']['targets'][:1]
+    func['retained_object_ids']=func['retained_object_ids'][:1]
     func['image_direction']['visual_goal']='Explain the selected functional view.'
     for state in ('Two tree views show the same unit.','One tree from the two-tree set demonstrates the spike.',
                   'One tree shown in three installation steps.','Both tree views show the same unit.','Both tree branches remain visible.'):
@@ -342,15 +186,27 @@ def verify_scene_quantity(test):
     test.assertFalse(issues(func,owned,'artificial_tree',tree_claims))
     feature['object_id']='second'
     mismatch=issues(func,owned,'artificial_tree',tree_claims)
-    test.assertEqual({'display_copy','region_intent'},set(writable_fields(mismatch)))
+    test.assertEqual({'display_copy','retained_object_ids'},set(writable_fields(mismatch)))
     func['display_copy']['labels'][0]['target']=None
     test.assertFalse(issues(func,owned,'artificial_tree',tree_claims),'Standalone heading has no region obligation')
-    root=func['region_intent']['targets'][0]
-    root['parts']=[{'part_id':feature['feature_id']+'/detail',**{k:deepcopy(root[k]) for k in ('query','crop','positive_points','negative_points')}}]
-    test.assertTrue(issues(func,owned,'artificial_tree',tree_claims),'An explicitly named feature view must have the correct owner')
-    root['parts'][0]['part_id']='ordinary_structural_part'
-    test.assertFalse(issues(func,owned,'artificial_tree',tree_claims),'Unrelated structural parts need no feature ID')
     task=current_image_task('scene');task['product_facts']['product_type']='BATHROOM_CABINET'
     task['edit_contract']['product_selection']={'source_id':'source_00','selected':[{'object_id':'frame','sale_membership':'product'}],'excluded':[]}
     task['image_direction']['presentation']['state']='Two tall cabinets arranged adjacent along the wall.'
     with test.assertRaises(ValueError):compile_task_prompt(task=task)
+
+def verify_joint_repair_fields(test):
+    from tests.test_visual_flow_contract import source,draft,current_art_direction
+    from core.visual_design_kit_compiler import collect_brief_issues
+    from core.planning_contract import writable_fields
+    item=source();plan=draft('scene')
+    item['observation']['product_extent']='detail'
+    errors=collect_brief_issues(plan,item,current_art_direction(),[item],category_id='artificial_tree')
+    coupled=[e for e in errors if e['message'].startswith('Whole-product output')]
+    test.assertTrue(coupled)
+    test.assertIn('presentation_scope', writable_fields(coupled))
+    from core.planning_contract import brief_schema,schema_issues
+    wire=deepcopy(plan);wire.pop('source_id');wire['image_direction']['presentation']['components']=[]
+    schema=brief_schema('scene',[item],art=current_art_direction())
+    test.assertTrue(schema_issues(wire,schema))
+    wire['image_direction']['presentation']['scope']='detail_only'
+    test.assertFalse(schema_issues(wire,schema))

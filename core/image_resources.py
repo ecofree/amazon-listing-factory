@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import shutil
-import tempfile
+import time
 import threading
 import uuid
 from pathlib import Path
@@ -26,6 +26,8 @@ _LOCAL_MIN_PEAK = 1536 * 1024**2
 
 
 def _process(row):
+    if row.get('pid')==0:  # Only retained response bytes remain in this reservation.
+        return None
     try:
         process = psutil.Process(row['pid'])
         return process if process.create_time() == row['process_start'] else None
@@ -96,14 +98,7 @@ def _estimated_peak(task: dict[str, Any], *, local: bool = False) -> int:
     if local:
         return max(_LOCAL_MIN_PEAK, _input_bytes(task) * 12, decoded * 3 + 512 * 1024**2)
     # Bounded HTTP envelopes/copies plus attachment decode/encoding; no local model here.
-    mask_pixels = 0
-    mask = (task.get("generation_references") or [{}])[0].get("protected_mask")
-    if isinstance(mask, dict) and mask.get("path"):
-        try:
-            with Image.open(root / mask["path"]) as image:mask_pixels = image.width * image.height * 4
-        except OSError:pass  # Reference validation still owns missing/invalid masks.
-    return max(_REMOTE_MIN_PEAK, _input_bytes(task) * 6 + mask_pixels * 2,
-               (decoded + mask_pixels) * 2 + 256 * 1024**2)
+    return max(_REMOTE_MIN_PEAK, _input_bytes(task) * 6, decoded * 2 + 256 * 1024**2)
 
 
 def _memory_budget(rows: dict[str, Any], *, exclude: str = '') -> dict[str, int]:
@@ -135,36 +130,71 @@ def image_memory_capacity(tasks: list[dict[str, Any]]) -> int:
         keys = {str(response_directory(task)).casefold() for task in tasks if task.get('job_dir')}
         own = sum(identity in keys and row['peak'] > 0 and row['pid'] == os.getpid() for identity, row in rows.items())
         peak = max([_REMOTE_MIN_PEAK, *(_estimated_peak(task) for task in tasks)])
-        return max(0, min(8, budget['total'] // (8 * _GIB), own + budget['usable'] // peak))
+        backlog = max(1,min(8,budget['total'] // (8 * _GIB)))
+        occupied = sum(_process(row) is not None for row in rows.values())
+        return max(0,min(own + backlog - occupied,own + budget['usable'] // peak))
+
+
+def _reservation_version():
+    try:
+        return _LEDGER.stat().st_mtime_ns
+    except FileNotFoundError:
+        return 0
+
+
+def _admission_terms(task,local,rows,key):
+    current = rows.get(key)
+    if current and current['peak'] and _process(current):
+        raise ProviderQueueUnavailable('host_image_memory', 'This image request is already in flight')
+    budget = _memory_budget(rows, exclude=key)
+    input_bytes = _input_bytes(task)
+    peak = _estimated_peak(task, local=local)
+    if budget['usable'] < peak:
+        raise ProviderQueueUnavailable('host_image_memory',
+            'Host memory reserved: ' + ', '.join(f'{name}={value // 1024**2}MiB' for name, value in
+                                                {**budget, 'estimated_peak': peak}.items()))
+    directory = response_directory(task)
+    volume = directory.anchor.casefold()
+    disk = max(512 * 1024**2, input_bytes * 4)
+    disk_promised = sum(row['disk'] for identity, row in rows.items() if identity != key and row['volume'] == volume and row['peak'])
+    if shutil.disk_usage(next(p for p in (directory,*directory.parents) if p.exists())).free - disk_promised < disk + _GIB:
+        raise ProviderQueueUnavailable('host_image_storage', 'Insufficient response-volume headroom')
+    capacity = max(1, min(8, budget['total'] // (8 * _GIB)))
+    active_count = sum(_process(row) is not None for row in rows.values())
+    if not local and key not in rows and active_count >= capacity:
+        raise ProviderQueueUnavailable('host_image_storage', 'In-flight and saved responses occupy the bounded host backlog')
+    return directory, volume, disk, peak, budget
+
+
+def image_capacity_waiting(error,task,local):
+    if not hasattr(error,'observed_ledger'):
+        return False
+    version=_reservation_version()
+    if version==error.observed_ledger and time.monotonic()<error.next_probe:
+        return True
+    # Observe the shared ledger and external memory/disk. Do not dispatch any
+    # work until the same admission condition that failed actually clears.
+    with _LOCK, process_file_lock(_LEDGER.with_suffix('.lock')):
+        try:
+            _admission_terms(task,local,_reservations(),str(response_directory(task)).casefold())
+        except ProviderQueueUnavailable:
+            error.observed_ledger=_reservation_version()
+            error.next_probe=time.monotonic()+5
+            return True
+    return False
 
 
 def reserve_image(task: dict[str, Any], *, local: bool = False) -> str:
     key = str(response_directory(task)).casefold()
     with _LOCK, process_file_lock(_LEDGER.with_suffix('.lock')):
         rows = _reservations()
-        current = rows.get(key)
-        if current and current['peak'] and _process(current):
-            raise ProviderQueueUnavailable('host_image_memory', 'This image request is already in flight')
-        budget = _memory_budget(rows, exclude=key)
-        input_bytes = _input_bytes(task)
-        peak = _estimated_peak(task, local=local)
-        if budget['usable'] < peak:
-            raise ProviderQueueUnavailable('host_image_memory',
-                'Host memory reserved: ' + ', '.join(f'{name}={value // 1024**2}MiB' for name, value in
-                                                    {**budget, 'estimated_peak': peak}.items()))
-        directory = response_directory(task)
-        directory.mkdir(parents=True, exist_ok=True)
-        volume = directory.anchor.casefold()
-        disk = max(512 * 1024**2, input_bytes * 4)
-        disk_promised = sum(row['disk'] for identity, row in rows.items() if identity != key and row['volume'] == volume and row['peak'])
-        if shutil.disk_usage(directory).free - disk_promised < disk + _GIB:
-            raise ProviderQueueUnavailable('host_image_storage', 'Insufficient response-volume headroom')
-        if local and shutil.disk_usage(tempfile.gettempdir()).free < _GIB:
-            raise ProviderQueueUnavailable('host_image_storage', 'Insufficient upscale temporary-volume headroom')
-        capacity = max(1, min(8, budget['total'] // (8 * _GIB)))
-        active_count = sum(_process(row) is not None for row in rows.values())
-        if not local and key not in rows and active_count >= capacity:
-            raise ProviderQueueUnavailable('host_image_storage', 'In-flight and saved responses occupy the bounded host backlog')
+        try:
+            directory,volume,disk,peak,budget=_admission_terms(task,local,rows,key)
+        except ProviderQueueUnavailable as exc:
+            exc.observed_ledger=_reservation_version()
+            exc.next_probe=time.monotonic()+5
+            raise
+        directory.mkdir(parents=True,exist_ok=True)
         process = psutil.Process()
         lease = uuid.uuid4().hex
         rows[key] = {'pid': process.pid, 'process_start': process.create_time(), 'rss': _rss(process),

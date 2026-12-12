@@ -15,6 +15,12 @@ search_terms:
   preserve_tokens: []
   excluded_all_tokens: []
 
+# Room usage is descriptive, not product geometry. Only unconsumed additions
+# may be locally revalidated; existing values and cited facts stay bound.
+recovery_fact_policy:
+  unconsumed_additions: [room_type]
+  preserved_value_fields: []
+
 template:
   allowed_item_type_hints: ["Storage Cabinets (cabinets)"]
   engine: template_field_plan
@@ -65,6 +71,7 @@ extractors:
       - Product Dimensions
       - Item Dimensions
       - Item Dimensions L x W x H
+      - Item Dimensions D x W x H
     number_of_doors:
       - Number of Doors
       - Door Count
@@ -84,7 +91,6 @@ extractors:
       - Product Weight
     room_type:
       - Room Type
-      - Recommended Uses For Product
 
 category_match:
   require_positive_match: true
@@ -157,28 +163,33 @@ image_generation:
   replaceable_staging:
     - target_id: room.wall
       physical_scope: Non-sold room wall surfaces
-      roles: [main, scene, func, size]
+      roles: [scene, func, size]
       environment_modes: [designed_environment]
       non_sold_required: true
     - target_id: room.floor
       physical_scope: Non-sold room floor or rug surfaces
-      roles: [main, scene, func, size]
+      roles: [scene, func, size]
       environment_modes: [designed_environment]
       non_sold_required: true
     - target_id: bath.towels
       physical_scope: Loose towels not sold with the cabinet
-      roles: [main, scene, func, size]
-      environment_modes: [designed_environment]
+      roles: [scene, func, size]
+      environment_modes: [designed_environment, graphic_canvas, source_setting]
       non_sold_required: true
     - target_id: bath.toiletries
       physical_scope: Loose toiletries not sold with the cabinet
-      roles: [main, scene, func, size]
-      environment_modes: [designed_environment]
+      roles: [scene, func, size]
+      environment_modes: [designed_environment, graphic_canvas, source_setting]
       non_sold_required: true
     - target_id: decor.loose_props
       physical_scope: Independent non-sold flowers, baskets and wall or floor decor
-      roles: [main, scene, func, size]
-      environment_modes: [designed_environment]
+      roles: [scene, func, size]
+      environment_modes: [designed_environment, graphic_canvas, source_setting]
+      non_sold_required: true
+    - target_id: cabinet.contents
+      physical_scope: Non-sold loose contents on visibly occupied cabinet shelves and cabinet top. Choose visibly different items for each occupied surface in this child's palette.
+      roles: [main]
+      environment_modes: [source_setting, graphic_canvas]
       non_sold_required: true
   forbidden_additions: []
   visual_context:
@@ -198,11 +209,9 @@ image_generation:
       - empty showroom styling with no believable storage use
   role_specific_rules:
     main:
-      - Use a white external canvas while allowing reasonable contents inside the cabinet
+      - Preserve the assigned cabinet's open or closed storage state on white. Keep originally empty surfaces clear, with no change to sold fittings or accessories.
     scene:
-      - Show storage use without hiding doors, drawers, handles, or cabinet proportions
-      - Scene props must remain visibly separate from the product and must not imply included accessories
+      - Compose the bathroom around the storage use before choosing decor. Choose a new relationship between the cabinet, the room opening and the foreground, using only evidenced product faces. A front-only reference can stay frontal in a different room arrangement.
+      - Keep doors, drawers and handles visible. Place separate non-sold fixtures and props where this room needs them; the photographed vanity and its side of the cabinet are optional.
     size:
       - Preserve confirmed cabinet dimensions and dimension endpoints
-    func:
-      - Show only source-supported doors, drawers, shelves, mounting, or storage features

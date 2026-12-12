@@ -8,7 +8,7 @@ from typing import Any
 from .candidate_state import CandidateStateError, commit_candidate_output
 from .image_provider_common import (
     ImageGenerationError,
-    CandidateCommitError, ImageOutputRejected,
+    CandidateCommitError, ImageOutputRejected, ReceiptDispositionRequired,
     PromptCompileError,
     ProviderConfigurationError,
     ProviderTransportError,
@@ -28,8 +28,6 @@ from .model_call_health import open_provider_run_circuit, provider_run_circuit_o
 from .image_provider_transport import assert_imagegen_prompt_preflight
 from .image_task_inputs import EXECUTION_PROFILES
 from .image_reference_context import (
-    generation_attachment_count,
-    generation_reference_region_map_bytes,
     generation_reference_primary_path,
     generation_reference_sources,
 )
@@ -39,7 +37,7 @@ from .paths import resolve_job_owned_path
 from .provider_policy import assert_provider_allowed, load_provider_policy
 from .progress_trace import record_progress
 from .status import input_revision_id
-from .image_response import recover_response, response_binding, response_directory, finish_response, materialize_response, authorize_unknown_resend, unknown_result_resend_limit
+from .image_response import recover_response, response_binding, response_directory, finish_response, materialize_response, authorize_unknown_resend
 from .image_resources import reserve_image, release_image
 
 
@@ -86,14 +84,12 @@ def _generate_admitted(task: dict[str, Any], *, plugin: ProductPlugin) -> dict[s
         raise CandidateStateError(f"Immutable candidate output already exists without a current manifest: {output_path}")
     reference_sources = generation_reference_sources(task, plugin=plugin)
     image_input_paths = [str(row["path"]) for row in reference_sources]
-    attachment_count = generation_attachment_count(reference_sources)
+    attachment_count = len(reference_sources)
     if attachment_count > 1:
         compatible = [name for name in providers if image_provider_supports_multiple_references(name, attachment_count)]
         if not compatible:
             raise ProviderConfigurationError(providers[0], "No assigned provider supports the required reference set; no request sent")
         providers = compatible
-    region_map_bytes = (generation_reference_region_map_bytes(task, plugin=plugin)
-                        if attachment_count > len(reference_sources) else None)
     execution_profile = str(task.get("execution_profile") or "")
     if execution_profile not in EXECUTION_PROFILES:
         raise ImageGenerationError(f"Unsupported generated-image execution profile: {execution_profile}")
@@ -111,17 +107,18 @@ def _generate_admitted(task: dict[str, Any], *, plugin: ProductPlugin) -> dict[s
     except Exception as exc:
         raise PromptCompileError(f"ImageTask prompt preflight failed: {exc}") from exc
     last_error: Exception | None = None
+    queue_waits: list[tuple[str | None, float]] = []
     attempted_failures: list[dict[str, Any]] = []
     global_policy = load_provider_policy()
     attempted_providers: list[str] = []
     circuit_skipped_providers: list[str] = []
-    # Budget follows the bounded resend policy, never the size of the model pool.
-    default_role_budget = min(1800.0, max(float(provider_timeout_seconds(name)) for name in providers) * (1 + unknown_result_resend_limit()) + 120.0)
+    # Bound the invocation by its worker deadline; each eligible provider has its own timeout.
+    default_role_timeout = sum(float(provider_timeout_seconds(name)) for name in providers) + 120.0
     try:
-        role_budget_seconds = max(60.0, float(os.environ.get("AMAZON_FACTORY_IMAGEGEN_ROLE_DEADLINE_SECONDS") or default_role_budget))
+        role_timeout_seconds = max(60.0, float(os.environ.get("AMAZON_FACTORY_IMAGEGEN_ROLE_DEADLINE_SECONDS") or default_role_timeout))
     except ValueError:
-        role_budget_seconds = default_role_budget
-    role_deadline = task.get("role_deadline_monotonic", time.monotonic() + role_budget_seconds)
+        role_timeout_seconds = default_role_timeout
+    role_deadline = task.get("role_deadline_monotonic", time.monotonic() + role_timeout_seconds)
     if task.get("deadline_monotonic") is not None:
         role_deadline = min(role_deadline, float(task["deadline_monotonic"]))
     if time.monotonic() >= role_deadline:
@@ -130,11 +127,9 @@ def _generate_admitted(task: dict[str, Any], *, plugin: ProductPlugin) -> dict[s
     normal = [name for name in providers if name not in backups]
     if task.get('request_outcome') == 'unknown' and not backups:
         raise ProviderConfigurationError(providers[0], 'Authorized resend requires an eligible fallback model')
-    providers = normal + backups
-    for provider in providers:
-        if backups and (attempted_failures or task.get('request_outcome') == 'unknown') and provider not in backups:
-            continue
-        if provider in backups and normal and not attempted_failures and task.get('request_outcome') != 'unknown':
+    providers = list(backups) if task.get('request_outcome') == 'unknown' else normal + backups
+    for index, provider in enumerate(providers):
+        if task.get('request_outcome') == 'unknown' and provider not in backups:
             continue
         if provider_run_circuit_open(provider_runtime_circuit_key(provider)):
             circuit_skipped_providers.append(provider)
@@ -155,7 +150,7 @@ def _generate_admitted(task: dict[str, Any], *, plugin: ProductPlugin) -> dict[s
                 failure_class: str = "",
             ) -> None:
                 if status == "started":
-                    task.setdefault("role_deadline_monotonic", time.monotonic() + role_budget_seconds)
+                    task.setdefault("role_deadline_monotonic", time.monotonic() + role_timeout_seconds)
                     counts = dict(task.get("provider_attempts") or {})
                     counts[current_provider] = int(counts.get(current_provider) or 0) + 1
                     task["provider_attempts"] = counts
@@ -194,29 +189,20 @@ def _generate_admitted(task: dict[str, Any], *, plugin: ProductPlugin) -> dict[s
                 "request_id": request_id, "provider": provider,
                 'response_binding': response_binding(task),
                 'logical_task_id': task['logical_task_id'],
+                'task_fingerprint': task['task_fingerprint'],
                 "revision_mode": task.get("revision_mode") or "initial",
                 "reference_count": attachment_count,
                 "coordinate_frame": "candidate_in_place" if task.get("revision_mode") == "targeted_edit" else "original_source",
                 "design_transfer": (task.get("image_direction") or {}).get("design_transfer", []),
                 "reference_effect": "not_visually_evaluated",
                 "references": [{"attachment_number": index, **{key: row[key] for key in
-                    ("kind", "source_id", "sha256", "purpose", "evidence_ids")}}
+                    ("kind", "source_id", "sha256", "purpose", "evidence_ids", "measurement_panel","detail_panel") if key in row}}
                     for index, row in enumerate(reference_sources, 1)],
             }
-            if region_map_bytes is not None:
-                import hashlib
-                request_audit['references'].append({
-                    'attachment_number': attachment_count, 'kind': 'region_map',
-                    'source_id': reference_sources[0]['source_id'],
-                    'sha256': hashlib.sha256(region_map_bytes).hexdigest(),
-                    'source_mask_sha256': reference_sources[0]['protected_mask']['sha256'],
-                    'purpose': 'White preserves product; black permits only contracted edits.', 'evidence_ids': [],
-                })
             receipt = generate_with_provider_retries(
                 provider_name=provider,
                 image_input_paths=image_input_paths,
                 prompt=prompt,
-                region_map_bytes=region_map_bytes,
                 attempt_observer=observe_transport_attempt,
                 total_timeout_seconds=provider_budget,
                 request_id=request_id,
@@ -264,9 +250,10 @@ def _generate_admitted(task: dict[str, Any], *, plugin: ProductPlugin) -> dict[s
                 task["request_audit"] = request_audit
                 task["request_outcome"] = "unknown"
             failure_class = provider_failure_class(exc)
-            if failure_class in {'candidate_commit','budget'}:
+            if failure_class in {'candidate_commit','admission'}:
                 raise
             if failure_class == "queue":
+                queue_waits.extend(getattr(exc, 'retry_routes', ((None, getattr(exc, 'retry_at', 0)),)))
                 if attempted_providers and attempted_providers[-1] == provider:
                     attempted_providers.pop()
                 _record_generation_progress(
@@ -276,8 +263,6 @@ def _generate_admitted(task: dict[str, Any], *, plugin: ProductPlugin) -> dict[s
                     status="queue_unavailable",
                     error=f"{type(exc).__name__}: {exc}",
                 )
-                # Capacity waits may use another normal route; failure-only
-                # backups remain reserved for an actual failure or authorized unknown resend.
                 continue
             attempted_failures.append({
                 "provider": provider,
@@ -312,12 +297,31 @@ def _generate_admitted(task: dict[str, Any], *, plugin: ProductPlugin) -> dict[s
                     providers.append(replacement)
                     continue
                 break
-            if failure_class == "contract" or (provider in backups and failure_class != "configuration"):
-                # Neither an immutable task-contract failure nor a local
-                # artifact-commit failure can be repaired by spending a backup
-                # provider call.
+            if failure_class == "contract":
                 break
+            # A refused call has no result to duplicate. Prefer a different
+            # gateway, then a different account/line, within the same edit contract.
+            from urllib.parse import urlsplit
+            from .api_registry import image_provider_physical_identity, image_provider_resource_group
+
+            def route(name):
+                identity = image_provider_physical_identity(name)
+                url = urlsplit(str(identity.get('url') or ''))
+                gateway = (url.scheme, url.hostname, url.port or (443 if url.scheme == 'https' else 80))
+                account = identity.get('key_env') or image_provider_resource_group(name)
+                return gateway, account
+
+            failed_gateway, failed_account = route(provider)
+
+            def failover_priority(name):
+                gateway, account = route(name)
+                return gateway == failed_gateway, account == failed_account, name not in backups
+
+            providers[index + 1:] = sorted(providers[index + 1:], key=failover_priority)
     if last_error is not None:
+        if isinstance(last_error, ProviderQueueUnavailable) and queue_waits:
+            last_error.retry_routes = tuple(queue_waits)
+            last_error.retry_at = min(when for _, when in queue_waits)
         try:
             setattr(last_error, "attempted_providers", list(attempted_providers))
             setattr(last_error, "attempted_provider_failures", list(attempted_failures))
@@ -355,6 +359,10 @@ def finalize_candidate(task: dict[str, Any], *, plugin: ProductPlugin) -> dict[s
                     return result['task']
                 if result.get('waiting'):
                     raise ProviderQueueUnavailable('host_image_finalize', result['error'])
+                if result.get('rejected'):
+                    raise ImageOutputRejected(result['error'])
+                if result.get('disposition'):
+                    raise ReceiptDispositionRequired(result['error'])
                 raise CandidateCommitError(result['error'])
             except queue.Empty:
                 if not process.is_alive():
@@ -374,6 +382,8 @@ def _finalize_worker(task, output):
         output.put({'ok': True, 'task': _finalize_local(task, plugin=None)})
     except Exception as exc:
         output.put({'ok': False, 'waiting': isinstance(exc, ProviderQueueUnavailable),
+                    'rejected': isinstance(exc, ImageOutputRejected),
+                    'disposition': isinstance(exc, ReceiptDispositionRequired),
                     'error': f'{type(exc).__name__}: {exc}'})
 
 

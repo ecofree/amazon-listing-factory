@@ -23,8 +23,8 @@ def verify_workspace_setup(test):
         from core import production_batch as batch
         env=root/'synthetic.env';env.write_text('AMAZON_FACTORY_API_REGISTRY={"providers":[]}\n')
         with patch.object(batch,'FACTORY_ROOT',root):
-            ledger=batch.create_batch(root/'runtime/production.sqlite',{'policy':{'workers':1,'job_timeout_seconds':60,'max_attempts':1,'max_paid_calls':0},
-                'jobs':[{'category':'bathroom_cabinet','seed_asin':'B000000001','seller_id':'fixture','brand':'Fixture','sku_prefix':'FIX','config_path':str(env)}]})
+            ledger=batch.create_batch(root/'runtime/production.sqlite',{
+                'jobs':[{'category':'bathroom_cabinet','purpose':'family_production','seed_asin':'B000000001','seller_id':'fixture','brand':'Fixture','sku_prefix':'FIX','config_path':str(env)}]})
         ledger.require_workspace();test.assertTrue(ledger.settings()['paused'])
         test.assertEqual(0,ledger.cost()['admitted_requests'])
         test.assertEqual('accepted',ledger.enrollment_results[0]['status'])
@@ -34,11 +34,11 @@ def verify_workspace_setup(test):
         ledger.require_workspace()
         ledger.pause(False)
         with patch.object(batch,'FACTORY_ROOT',root):
-            second=batch.create_batch(root/'runtime/production.sqlite',{'policy':ledger.settings()['policy'],
-                'jobs':[{'category':'bathroom_cabinet','seed_asin':'B000000002','seller_id':'fixture','brand':'Fixture','sku_prefix':'NEW','config_path':str(env)}]})
+            second=batch.create_batch(root/'runtime/production.sqlite',{
+                'jobs':[{'category':'bathroom_cabinet','purpose':'family_production','seed_asin':'B000000002','seller_id':'fixture','brand':'Fixture','sku_prefix':'NEW','config_path':str(env)}]})
         test.assertEqual('accepted',second.enrollment_results[0]['status'])
         test.assertEqual(b'{"status":"unknown"}',historical.read_bytes())
-        test.assertEqual(0,second.settings()['policy']['max_paid_calls'])
+        test.assertEqual({},second.settings()['policy'])
         test.assertEqual(2,len(second.rows()))
     for anchor in ('configs/production_workspace.json','runtime/production.sqlite','jobs/known-history/marker'):
         with TemporaryDirectory() as tmp,patch.object(paths,'FACTORY_ROOT',Path(tmp)):
@@ -59,10 +59,10 @@ def verify_workspace_setup(test):
     # Creating the database publishes only a complete schema, never an empty target.
     with TemporaryDirectory() as tmp:
         target=Path(tmp)/'ledger.sqlite';ledger=budgets.BatchLedger(target)
-        with patch.object(budgets.os,'link',side_effect=OSError('Synthetic interruption before database publication')):
-            with test.assertRaises(OSError):ledger.create(policy={'max_paid_calls':0},source_revision='fixture')
+        with patch('core.io.install_file_exclusively',side_effect=OSError('Synthetic interruption before database publication')):
+            with test.assertRaises(OSError):ledger.create(policy={},source_revision='fixture')
         test.assertFalse(target.exists())
-        ledger.create(policy={'max_paid_calls':0},source_revision='fixture')
+        ledger.create(policy={},source_revision='fixture')
         test.assertEqual(0,ledger.cost()['admitted_requests'])
-        with test.assertRaises(FileExistsError):ledger.create(policy={'max_paid_calls':99,'fee_mode':'count_only_trial'},source_revision='not-a-reset')
-        test.assertEqual(0,ledger.settings()['policy']['max_paid_calls'])
+        with test.assertRaises(FileExistsError):ledger.create(policy={},source_revision='not-a-reset')
+        test.assertEqual({},ledger.settings()['policy'])

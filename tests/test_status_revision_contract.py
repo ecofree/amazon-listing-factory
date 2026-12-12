@@ -96,8 +96,8 @@ class StatusRevisionContractTests(unittest.TestCase):
                 "at": utc_now(),
             }]
             write_json(status.status_path(job), data)
-            self.assertEqual("awaiting_review", status.finish_run_state(job, "awaiting_review"))
-            self.assertEqual("awaiting_review", status.load_status(job)["status"])
+            self.assertEqual("partial_success", status.finish_run_state(job, "partial_success"))
+            self.assertEqual("partial_success", status.load_status(job)["status"])
             from scripts.factory import cmd_status
             with status.job_run_lock(job), patch("core.status.mark_interrupted_running") as repair:
                 with self.assertRaises(status.JobLockError):
@@ -106,7 +106,7 @@ class StatusRevisionContractTests(unittest.TestCase):
             image = job / 'images/generated/B1/main/fixture.candidate0.png'
             image.parent.mkdir(parents=True)
             image.write_bytes(b'physical file, not a validated image')
-            write_json(job / 'reports/release_manifest_v6.json', {'updated_at': 'snapshot',
+            write_json(job / 'reports/release_manifest_v7.json', {'updated_at': 'snapshot',
                 'diagnostics': {'current_candidate_count': 0, 'image_branch_error': 'stale branch'}})
             with patch('builtins.print') as printed:
                 cmd_status(argparse.Namespace(job=str(job), repair_running=False))
@@ -116,13 +116,13 @@ class StatusRevisionContractTests(unittest.TestCase):
             self.assertEqual(0, snapshot['release_diagnostics']['current_candidate_count'])
             self.assertEqual('snapshot', snapshot['release_snapshot_at'])
 
-        for mode, expected in (("draft", ["qa", "template"]), ("submit_ready", ["qa"])):
+        for mode, expected in (("draft", ["template"]), ("submit_ready", [])):
             with self.subTest(template_mode=mode), tempfile.TemporaryDirectory() as tmp:
                 job = Path(tmp)
                 _job(job)
                 write_json(job / "job.json", {})
                 request = production.JobRunRequest(job_dir=job, plugin=object(), template_mode=mode)
-                release = {"status": "awaiting_review", "rows": []}
+                release = {"status": "failed", "rows": []}
                 with (
                     patch("core.job.load_job"),
                     patch.object(production, "load_env"),
@@ -134,9 +134,9 @@ class StatusRevisionContractTests(unittest.TestCase):
                     patch.object(production, "_release_if_available", return_value=release),
                     patch.object(production, "_finish", side_effect=lambda request, **kwargs: kwargs),
                 ):
-                    result = production.run_job(request, stages=["qa", "publish", "template"])
+                    result = production.run_job(request, stages=["publish", "template"])
                 self.assertEqual(expected, [call.args[0] for call in run.call_args_list])
-                self.assertEqual("awaiting_review", result["status"])
+                self.assertEqual("success" if mode == "draft" else "partial_success", result["status"])
 
     def test_new_revision_success_resolves_older_errors_for_same_logical_task(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -160,7 +160,7 @@ class StatusRevisionContractTests(unittest.TestCase):
             self.assertEqual({"a" * 64, "b" * 64}, {row["input_revision_id"] for row in data["resolved_errors"]})
             self.assertEqual([], data["errors"])
 
-    def test_production_summary_reports_current_task_failures(self) -> None:
+        # production summary reports current task failures
         with tempfile.TemporaryDirectory() as tmp:
             job = Path(tmp)
             _job(job)
@@ -177,8 +177,7 @@ class StatusRevisionContractTests(unittest.TestCase):
                  patch('core.api_registry.load_registry_entries', return_value=[entry]), \
                  patch('core.image_generation.image_generation_policy_versions', return_value={'prompt': 'current'}), \
                  patch('core.image_generation._generation_execution_revision', return_value='generation-revision'), \
-                 patch('core.image_provider_routing.provider_order', return_value=['fixture']), \
-                 patch('core.product_region.region_runtime_binding', return_value={'policy': 'current'}):
+                 patch('core.image_provider_routing.provider_order', return_value=['fixture']):
                 environment = production._run_environment(request, ['generate'])
                 source.write_text('revision = 2\n', encoding='utf-8')
                 changed = production._run_environment(request, ['generate'])
@@ -221,21 +220,20 @@ class StatusRevisionContractTests(unittest.TestCase):
             self.assertEqual('selected_stages_completed_downstream_not_requested', fetched['workflow_reason'])
             self.assertEqual(0, fetched['active_task_failure_count'])
             selected = ('fetch', 'download', 'classify', 'brief', 'generate')
-            scope_state = {'stages': {name: {'status': 'success'} for name in (*selected, 'copy', 'qa')}, 'tasks': {}}
-            scope_release = {'status': 'failed', 'rows': [{'candidate_sha256': 'a'*64, 'automatic_decision': 'not_run'}]}
+            scope_state = {'stages': {name: {'status': 'success'} for name in (*selected, 'copy')}, 'tasks': {}}
+            scope_release = {'status': 'failed', 'rows': [{'candidate_sha256': 'a'*64}]}
             with patch.object(production, 'load_status', return_value=scope_state):
                 completed = production._write_summary(request, status='success', timings=dict.fromkeys(selected, 1.0),
                     started=time.monotonic(), release=scope_release)
                 self.assertEqual('success', completed['workflow_status'])
                 self.assertEqual('generate', completed['completed_through_stage'])
                 self.assertEqual('failed', completed['release_status'])
-                self.assertEqual({'not_run': 1}, completed['qa_decision_counts'])
                 self.assertEqual('selected_stages_completed_downstream_not_requested', completed['workflow_reason'])
                 fetch_only = production._write_summary(request, status='success', timings={'fetch': 1.0},
                     started=time.monotonic(), release=scope_release)
                 self.assertEqual('fetch', fetch_only['completed_through_stage'])
                 scope_state['stages']['brief']['status'] = 'partial_success'
-                scope_state['tasks']['brief:B1:size'] = {'status': 'retryable'}
+                scope_state['tasks']['brief:B1:size'] = {'status': 'retryable', 'owner_stage': 'brief'}
                 scope_release['rows'].append({'candidate_sha256': '', 'final_decision': 'blocked_task'})
                 coverage = {**production._source_scope_counts(request), 'source_unresolved_count': 1}
                 with patch.object(production, '_source_scope_counts', return_value=coverage):
@@ -253,11 +251,9 @@ class StatusRevisionContractTests(unittest.TestCase):
                 started=time.monotonic(),
                 release={"rows": [{
                     "final_decision": "blocked_task",
-                    "automatic_decision": "fail",
                     "candidate_sha256": "c" * 64,
                 }, {
                     "final_decision": "awaiting_generation",
-                    "automatic_decision": "not_run",
                     "candidate_sha256": "",
                 }]},
             )
@@ -287,27 +283,26 @@ class StatusRevisionContractTests(unittest.TestCase):
             self.assertEqual(1, summary["image_capacity_requeue_count"])
             self.assertEqual(1, summary["candidate_commit_count"])
             self.assertEqual(environment, summary['run_environment'])
-            review_summary = production._write_summary(
+            candidate_summary = production._write_summary(
                 request,
-                status="awaiting_review",
+                status="success",
                 timings={},
                 started=time.monotonic(),
-                release={"status": "awaiting_review", "rows": [{
-                    "final_decision": "awaiting_review",
-                    "automatic_decision": "pass",
+                release={"status": "success", "rows": [{
+                    "final_decision": "approved",
                     "candidate_sha256": "d" * 64,
                 }]},
             )
-            self.assertEqual("success", review_summary["planned_image_completion_status"])
-            self.assertEqual(0, review_summary["planned_image_unresolved_count"])
+            self.assertEqual("success", candidate_summary["planned_image_completion_status"])
+            self.assertEqual(0, candidate_summary["planned_image_unresolved_count"])
             coverage = {'source_count': 18, 'excluded_count': 0, 'unresolved_count': 3,
-                        'authority_errors': [], 'rows': [{'status': 'classified_not_selected'}]}
+                        'authority_errors': [], 'rows': [{'status': 'outside_slot_selection'}]}
             with patch('core.image_tasks.read_image_tasks', return_value={'tasks': []}), patch(
                     'core.release_manifest.source_inventory_coverage', return_value=coverage):
                 counts = production._source_scope_counts(request)
                 self.assertEqual(18, counts['source_input_count'])
                 self.assertEqual(3, counts['source_unresolved_count'])
-                self.assertEqual(1, counts['classified_not_selected_count'])
+                self.assertEqual(1, counts['source_outside_selection_count'])
                 coverage.update(excluded_count=1, unresolved_count=2)
                 counts = production._source_scope_counts(request)
                 self.assertEqual(1, counts['source_excluded_count'])
@@ -318,8 +313,7 @@ class StatusRevisionContractTests(unittest.TestCase):
                     self.assertEqual(18, classified['source_input_count'])
                     self.assertEqual(1, classified['source_excluded_count'])
                     self.assertEqual(2, classified['source_unresolved_count'])
-            self.assertEqual('', review_summary['completed_through_stage'])
-            self.assertEqual({"pass": 1}, review_summary["qa_decision_counts"])
+            self.assertEqual('', candidate_summary['completed_through_stage'])
             self.assertEqual("local_export_only", summary["publish_mode"])
             image_dir = job / "images"
             image_dir.mkdir()
@@ -339,15 +333,14 @@ class StatusRevisionContractTests(unittest.TestCase):
                 started=time.monotonic(), release={"rows": []},
             )
             self.assertEqual("object_storage_upload", uploaded_summary["publish_mode"])
-            self.assertEqual({"fail": 1}, summary["qa_decision_counts"])
-            self.assertIsNone(summary["classified_not_selected_count"])
+            self.assertIsNone(summary["source_outside_selection_count"])
             self.assertEqual(
                 {"blocked": 1, "success": 1},
                 summary["task_status_counts"],
             )
 
             write_json(job / 'reports' / 'run_scope_v5.json', {'selected_children': ['B1', 'B2']})
-            only_one = {'rows': [{'child': 'B1', 'candidate_sha256': 'a'*64, 'automatic_decision': 'not_run'}]}
+            only_one = {'rows': [{'child': 'B1', 'candidate_sha256': 'a'*64}]}
             with patch('core.run_scope.read_run_scope', return_value={'selected_children': ['B1', 'B2']}), patch.object(
                     production, 'load_status', return_value={'stages': {'generate': {'status': 'success'}}, 'tasks': {}}):
                 incomplete = production._write_summary(request, status='success', timings={'generate': 1},
@@ -356,11 +349,10 @@ class StatusRevisionContractTests(unittest.TestCase):
                 self.assertEqual(['B2'], incomplete['planned_image_missing_children'])
                 self.assertEqual('partial_success', incomplete['workflow_status'])
                 self.assertEqual(1, incomplete['candidate_count'])
-                only_one['rows'].append({'child': 'B2', 'candidate_sha256': 'b'*64, 'automatic_decision': 'not_run'})
+                only_one['rows'].append({'child': 'B2', 'candidate_sha256': 'b'*64})
                 complete = production._write_summary(request, status='success', timings={'generate': 1},
                     started=time.monotonic(), release=only_one)
                 self.assertEqual('success', complete['planned_image_completion_status'])
-                self.assertEqual({'not_run': 2}, complete['qa_decision_counts'])
 
             tasks = [dict(child='B1', role='main', input_revision_id='m' * 64),
                      dict(child='B1', role='func_02', input_revision_id='c' * 64)]
@@ -417,6 +409,7 @@ class StatusRevisionContractTests(unittest.TestCase):
                 self.assertEqual(1, missing['active_task_failure_count'])
                 self.assertEqual(['B2'], missing['planned_image_missing_children'])
                 self.assertEqual('partial_success', missing['workflow_status'])
+
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -43,19 +44,19 @@ class ApifyClient:
 
     def __post_init__(self) -> None:
         raw_tokens = [self.tokens] if isinstance(self.tokens, str) else list(self.tokens)
-        self.tokens = [str(token).strip() for token in raw_tokens if str(token).strip()]
+        self.tokens = list(dict.fromkeys(str(token).strip() for token in raw_tokens if str(token).strip()))
         if not self.tokens:
             raise RuntimeError("At least one Apify token is required")
 
-    def _next_token(self) -> str:
+    def _next_token(self, *, exclude=()) -> str:
         with self._token_lock:
             now = time.time()
             for _ in range(len(self.tokens)):
                 token = self.tokens[self._token_index % len(self.tokens)]
                 self._token_index += 1
-                if self._token_cooldowns.get(token, 0.0) <= now:
+                if token not in exclude and self._token_cooldowns.get(token, 0.0) <= now:
                     return token
-            token = min(self.tokens, key=lambda item: self._token_cooldowns.get(item, 0.0))
+            token = min((item for item in self.tokens if item not in exclude), key=lambda item: self._token_cooldowns.get(item, 0.0))
             self._token_index += 1
             return token
 
@@ -86,10 +87,11 @@ class ApifyClient:
         if not re.fullmatch('[A-Z0-9]{10}', asin):
             raise RuntimeError('Requested ASIN must be ten alphanumeric characters')
         items = self.fetch_items(asin)
-        matched = [item for item in items if returned_asin(item) == asin]
+        matched = {json.dumps(item, sort_keys=True, ensure_ascii=False): item
+                   for item in items if returned_asin(item) == asin}
         if len(matched) != 1:
             raise RuntimeError(f'Apify needs exactly one returned product matching {asin}; found {len(matched)}')
-        return matched[0]
+        return next(iter(matched.values()))
 
     def fetch_items(self, asin: str) -> list[dict[str, Any]]:
         payload = {
@@ -97,47 +99,57 @@ class ApifyClient:
             "startUrls": [{"url": self.product_url(asin)}],
             "asins": [asin],
         }
-        actor_or_task = urllib.parse.quote(self.actor_id, safe="~")
-        endpoints = [
-            f"https://api.apify.com/v2/acts/{actor_or_task}/runs",
-            f"https://api.apify.com/v2/actor-tasks/{actor_or_task}/runs",
-        ]
-        last_status = 0
-        last_body = ""
-        for _token_attempt in range(max(1, len(self.tokens))):
-            token = self._next_token()
-            rate_limited = False
+        from ..service_response import LocalResponseUnavailable, RequestRejected
+
+        resource, _, identifier = self.actor_id.partition("/")
+        if resource in {"acts", "actor-tasks"} and identifier:
+            kinds = (resource,)
+        else:
+            identifier, kinds = self.actor_id, ("acts", "actor-tasks")
+        encoded = urllib.parse.quote(identifier, safe="~")
+        endpoints = [f"https://api.apify.com/v2/{kind}/{encoded}/runs" for kind in kinds]
+
+        # Recover the exact original run before a new account or endpoint gets a POST.
+        if not self.refresh_received:
             for endpoint in endpoints:
-                status, response = self._post_run(endpoint, payload, token=token)
-                if status == 429:
-                    last_status = status
-                    last_body = str(response)
-                    rate_limited = True
-                    break
-                if status == 404:
-                    last_status = status
-                    last_body = str(response)
+                try:
+                    run, token = self._post_run(endpoint, payload, token=self.tokens[0], saved_only=True)
+                except LocalResponseUnavailable:
                     continue
-                if status >= 400:
-                    raise RuntimeError(f"Apify request failed HTTP {status}: {str(response)[:500]}")
-                run = response.get("data", {})
-                completed = self._wait_for_run(run["id"], token=token)
-                if completed.get("status") != "SUCCEEDED":
-                    raise RuntimeError(f"Apify run ended with status {completed.get('status')} for {completed.get('id')}")
-                dataset_id = completed.get("defaultDatasetId")
-                if not dataset_id:
-                    return []
-                items = self._json_request(f"https://api.apify.com/v2/datasets/{dataset_id}/items?clean=true", token=token)
-                return items if isinstance(items, list) else []
-            if rate_limited:
-                continue
-            break
-        if last_status == 429:
-            raise RuntimeError(f"Apify request failed HTTP 429 after trying available tokens: {last_body[:500]}")
-        raise RuntimeError(
-            "Apify actor/task was not found. Use an actor name like 'username~actor-name' "
-            f"or a valid task id. Last status: {last_status}. {last_body[:500]}"
-        )
+                return self._run_items(run, token)
+
+        last_refusal = None
+        tried = set()
+        for _ in self.tokens:
+            token = self._next_token(exclude=tried)
+            tried.add(token)
+            for endpoint in endpoints:
+                try:
+                    run, run_token = self._post_run(endpoint, payload, token=token)
+                except RequestRejected as exc:
+                    last_refusal = exc
+                    if exc.code == 404:
+                        continue
+                    if exc.code in {401, 403, 429}:
+                        cooldown = exc.retry_at - time.time() if exc.code == 429 else float("inf")
+                        self._mark_token_cooldown(token, seconds=cooldown)
+                        break
+                    raise
+                return self._run_items(run, run_token)
+            else:
+                from ..image_provider_common import ProviderConfigurationError
+                raise ProviderConfigurationError("apify", "Configured Apify actor/task was not found")
+        raise last_refusal
+
+    def _run_items(self, run: dict, token: str) -> list[dict[str, Any]]:
+        completed = self._wait_for_run(run["id"], token=token)
+        if completed.get("status") != "SUCCEEDED":
+            raise RuntimeError(f"Apify run ended with status {completed.get('status')} for {completed.get('id')}")
+        dataset_id = completed.get("defaultDatasetId")
+        if not dataset_id:
+            return []
+        items = self._json_request(f"https://api.apify.com/v2/datasets/{dataset_id}/items?clean=true", token=token)
+        return items if isinstance(items, list) else []
 
     def _headers(self, token: str | None = None) -> dict[str, str]:
         return {"Authorization": f"Bearer {token or self._next_token()}", "Accept": "application/json"}
@@ -172,12 +184,24 @@ class ApifyClient:
                     if method.upper() == 'POST':
                         from ..batch_ledger import admit_paid_request
                         admit_paid_request('fetch')
-                start_submission()
+                checkpoint=start_submission()
                 with urllib.request.urlopen(request, timeout=timeout) as response:
                     body = response.read().decode("utf-8", errors="replace")
                 return json.loads(body) if body else {}
             except urllib.error.HTTPError as exc:
                 last_exc = exc
+                if method.upper() == "POST" and exc.code in {401, 403, 404, 429}:
+                    from ..service_response import rejected_submission
+
+                    body = exc.read(65537)
+                    headers = exc.headers or {}
+                    length = headers.get("Content-Length")
+                    complete = len(body) <= 65536 and (length is None or str(length).strip() == str(len(body)))
+                    if complete and exc.url == url and _run_refused(exc.code, body):
+                        retry_at = time.time() + _retry_after_seconds(headers.get("Retry-After")) if exc.code == 429 else None
+                        refusal = rejected_submission(checkpoint, body, http_status=exc.code, retry_at=retry_at)
+                        if refusal is not None:
+                            raise refusal from exc
                 if exc.code == 429 and token:
                     self._mark_token_cooldown(token, seconds=_retry_after_seconds(exc.headers.get("Retry-After")))
                 if exc.code not in {429, 500, 502, 503, 504} or attempt >= attempts:
@@ -193,8 +217,8 @@ class ApifyClient:
             raise last_exc
         return {}
 
-    def _post_run(self, endpoint: str, payload: dict[str, Any], *, token: str) -> tuple[int, Any]:
-        from ..service_response import perform_request, known_unsent
+    def _post_run(self, endpoint: str, payload: dict[str, Any], *, token: str, saved_only=False) -> tuple[dict, str]:
+        from ..service_response import perform_request
         self._request_timeout()
         if self.receipt_root is None or not payload.get('asins'):
             raise RuntimeError('Apify POST requires durable request context and explicit ASIN owners')
@@ -202,15 +226,15 @@ class ApifyClient:
         identity = {'operation': 'apify_create_run', 'endpoint': endpoint, 'marketplace': self.marketplace, 'payload': payload}
         def send():
             return json.dumps(self._json_request(endpoint, method='POST', payload=payload, token=token, retry_attempts=1), ensure_ascii=False).encode()
-        def rejected(exc):
-            return known_unsent(exc) or (isinstance(exc, urllib.error.HTTPError) and exc.code in {400, 401, 402, 403, 404, 422, 429})
-        try:
-            raw = perform_request(self.receipt_root, owners, identity, send, known_not_executed=rejected, retry_received=self.refresh_received)
-            return 200, json.loads(raw)
-        except urllib.error.HTTPError as exc:
-            return exc.code, exc.read().decode('utf-8', errors='replace')
-        except urllib.error.URLError as exc:
-            return 599, str(exc.reason)
+        receipt = {}
+        raw = perform_request(self.receipt_root, owners, identity, None if saved_only else send,
+                              retry_received=self.refresh_received, connection_revision=hashlib.sha256(token.encode()).hexdigest(),
+                              receipt_observer=receipt.update)
+        from ..io import read_json
+        connection = read_json(Path(receipt['receipt'])).get('connection_revision')
+        # A rotated credential may read a saved run. Poll failure never buys a new run.
+        run_token = next((candidate for candidate in self.tokens if hashlib.sha256(candidate.encode()).hexdigest() == connection), token)
+        return json.loads(raw)['data'], run_token
 
     def _wait_for_run(self, run_id: str, *, token: str) -> dict[str, Any]:
         deadline = time.time() + self.timeout_seconds
@@ -243,6 +267,23 @@ def returned_asin(item: Any) -> str:
             if match:
                 values.add(match[1].upper())
     return next(iter(values)) if len(values) == 1 and re.fullmatch('[A-Z0-9]{10}', next(iter(values))) else ''
+
+
+def _run_refused(status: int, body: bytes) -> bool:
+    """Only a complete Apify create-run refusal can authorize another POST."""
+    try:
+        message = json.loads(body)
+    except (ValueError, UnicodeError):
+        # A complete response from the original endpoint can refuse authentication without JSON.
+        return status in {401, 403}
+    if isinstance(message, dict) and message.get("data"):
+        return False
+    if status in {401, 403}:
+        return True
+    error = message.get("error") if isinstance(message, dict) else None
+    code = error.get("type") if isinstance(error, dict) else None
+    return (status == 404 and code in ("record-not-found", "actor-not-found", "actor-task-not-found")
+            or status == 429 and code in ("rate-limit-exceeded", "rate-limit-reached", "too-many-requests"))
 
 
 def _retry_after_seconds(value: str | None) -> float:

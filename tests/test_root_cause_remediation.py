@@ -16,8 +16,8 @@ from core.url_safety import UrlResolutionError, UnsafeUrlError, assert_public_ht
 class RootCauseRemediationTests(unittest.TestCase):
     def test_apify_normalized_facts_match_product_family_schema(self) -> None:
         from tests.continuity_flow_fixture import verify_partial_scope
-        from tests.continuity_contract_fixture import verify_scope_promotion
-        verify_partial_scope(self); verify_scope_promotion(self)
+        from tests.audit_remediation_fixture import verify_order_scope_and_standalone_workbook
+        verify_partial_scope(self); verify_order_scope_and_standalone_workbook(self)
         from tests.unit_work_fixture import verify_fetch_unit
         verify_fetch_unit(self)
         from tests.four_category_fixture import verify_identity_and_variants
@@ -37,10 +37,10 @@ class RootCauseRemediationTests(unittest.TestCase):
         from core.product_family import PRODUCT_FAMILY_POLICY_VERSION
         family = {"protocol_version": "3.0", "product_type": "bed_frame", "category_id": "bed_frame", "source": {"type": "apify", "seed_asin": "B000000001", "fetched_at": "2026-06-30T00:00:00Z", "policy_version": PRODUCT_FAMILY_POLICY_VERSION, "raw_dir": "source/apify_raw", "raw_dirs": {"apify": "source/apify_raw"}, "child_fetch_errors": [], "expected_child_count": 1}, "family": {"parent_asin": "B000000001", "brand": "Giantex", "sku_prefix": "TEST", "marketplace": "US", "variation_theme": "Size", "variation_dimensions": ["Size"], "children": [child]}, "product_specific": {"bed_frame": {"extractor": "test"}}}
         family['source'].update(request_identity={'seed_asin':'B000000001','marketplace':'US','category_id':'bed_frame','extractor_sha256':'a'*64}, raw_sha256={'B000000001':'a'*64})
-        validate_data(family, "product_family.schema.json", label="ProductFamilyV3")
+        validate_data(family, "product_family.schema.json", label="ProductFamilyV3", parsed_json=True)
         family["family"]["children"][0]["asin"] = "../escaped"
         with self.assertRaises(SchemaValidationError):
-            validate_data(family, "product_family.schema.json", label="ProductFamilyV3")
+            validate_data(family, "product_family.schema.json", label="ProductFamilyV3", parsed_json=True)
         self.assertEqual(
             (None, "apify_invalid_pack_count", []),
             apify._source_sold_unit_count({}, {"number_of_items": "not stated"}, {}),
@@ -140,6 +140,23 @@ class RootCauseRemediationTests(unittest.TestCase):
         counts = apify._resolve_structured_facts(title='3 Door Cabinet', bullets=['2-Door Lower Cabinet'],
                     description='', variation={}, specs={'number_of_doors': 3}, specific={})
         self.assertEqual([3], counts['number_of_doors']['candidates'])
+        table = 'Storage cabinet\nTwo adjustable shelves\n2 doors 31.5 inch\n3 doors 39.4 inch\nAdd to Cart\nAdd to Cart\nNumber of Doors 2\t3'
+        description = apify._source_description({'description':table})
+        self.assertIn('Two adjustable shelves',description)
+        self.assertNotIn('39.4',description)
+        for count in (2,3):
+            facts=apify._resolve_structured_facts(title=f'{count} Door Cabinet',bullets=[],description=description,
+                specs={'number_of_doors':count},specific={},variation={})
+            self.assertEqual([count],facts['number_of_doors']['candidates'])
+        for value,expected in [('2 doors',[2]),('2.0',[2]),('2–3',[]),('N/A',[])]:
+            facts=apify._resolve_structured_facts(title='Cabinet',bullets=[],description='',
+                specs={'number_of_doors':value,'color':'White'},specific={},variation={})
+            self.assertEqual(expected,facts['number_of_doors']['candidates'])
+            self.assertEqual('White',facts['color']['value'])
+        for suffix in ('More choices\nThe larger cabinet has 3 doors.',
+                       'Walnut Cabinet\nSilver Cabinet\nAdd to Cart\nAdd to Cart'):
+            self.assertEqual('This cabinet has two doors and an anti-tip bracket.',
+                apify._source_description({'description':'This cabinet has two doors and an anti-tip bracket.\n'+suffix}))
 
     def test_proxy_fake_ip_is_allowed_only_for_hostname_resolution(self) -> None:
         with patch('core.url_safety._resolved_addresses',return_value={'198.18.0.106','fdfe:dcba:9876::106'}):
@@ -169,7 +186,7 @@ class RootCauseRemediationTests(unittest.TestCase):
         from core.source_fetch.apify_client import ApifyClient
         from core.asset_manager import _download_once
         from core.vision_gemini_client import gemini_stream_generate
-        from core.vision_errors import VisionQAError
+        from core.vision_errors import VisionError
         from core.copy_writer import CopyWriterConfig, CopyWriterError, _post_chat_completion
         from core.publish import _put_file_once, PublishError
         with patch("urllib.request.urlopen") as http, patch("requests.put") as upload:
@@ -177,7 +194,7 @@ class RootCauseRemediationTests(unittest.TestCase):
                 ApifyClient(tokens="test", actor_id="test", deadline_monotonic=0)._json_request("https://example.test")
             with self.assertRaises(TimeoutError):
                 _download_once("https://example.test", Path("unused"), deadline_monotonic=0)
-            with self.assertRaises(VisionQAError):
+            with self.assertRaises(VisionError):
                 gemini_stream_generate("test", [], deadline_monotonic=0)
             with self.assertRaises(CopyWriterError) as error:
                 _post_chat_completion(CopyWriterConfig(True, "test", "https://example.test", "test", 30, deadline_monotonic=0), {})
@@ -201,12 +218,36 @@ class RootCauseRemediationTests(unittest.TestCase):
             self.assertEqual("SUCCEEDED", client._wait_for_run("run", token="token")["status"])
 
     def test_download_authority_invalidates_policy_and_unsafe_paths(self) -> None:
+        import os
+        if os.name=='nt':
+            import msvcrt
+            from concurrent.futures import ThreadPoolExecutor
+            from threading import Event
+            from core.process_lock import process_file_lock
+            with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(1) as pool:
+                path=Path(tmp)/'.download-rechecks.lock'
+                started=Event()
+                def contender():
+                    started.set()
+                    with process_file_lock(path):return True
+                with path.open('w+b') as owner:
+                    msvcrt.locking(owner.fileno(),msvcrt.LK_NBLCK,1)
+                    future=pool.submit(contender)
+                    try:
+                        self.assertTrue(started.wait(2))
+                        with self.assertRaises(TimeoutError):future.result(timeout=.1)
+                    finally:msvcrt.locking(owner.fileno(),msvcrt.LK_UNLCK,1)
+                self.assertTrue(future.result(timeout=2))
+        from core.asset_manager import ReferenceResolutionError,_download_once,_download_url_matches
+        url='https://m.media-amazon.com/images/I/51asset._AC_SL1500_.jpg'
+        with tempfile.TemporaryDirectory() as directory, patch('core.asset_manager._read_reference_bytes',
+                side_effect=[ReferenceResolutionError('308x1500'),(b'native','image/jpeg')]) as request:
+            out=_download_once(url,Path(directory)/'original')
+            self.assertTrue(_download_url_matches(out,url))
+            self.assertEqual([url,'https://m.media-amazon.com/images/I/51asset.jpg'],[c.args[0] for c in request.call_args_list])
+
         from tests.continuity_flow_fixture import verify_download_recheck
         verify_download_recheck(self)
-        from core.ocr_scanner import scan_image
-        with patch('core.ocr_scanner.requests.post') as submitted:
-            self.assertEqual('timeout', scan_image('unused', deadline_monotonic=0).error)
-            submitted.assert_not_called()
         from core.asset_manager import _download_input_revision, read_download_manifest
         from core.asset_manager import download_artifacts_current, _inventory_fingerprint
         from core.status import input_revision_id
@@ -287,10 +328,14 @@ class RootCauseRemediationTests(unittest.TestCase):
             self.assertEqual(safe_base.with_suffix(".jpg"), output)
             self.assertTrue(output.is_file())
 
+    def test_original_initial_plan_arriving_before_first_archive_finishes_order(self) -> None:
+        from tests.unit_work_fixture import verify_formal_family
+        verify_formal_family(self,with_lost_initial=True)
+
     def test_pipeline_stops_only_when_a_stage_has_no_usable_output(self) -> None:
         from tests.continuity_contract_fixture import verify_admission
-        from tests.unit_work_fixture import verify_controller_units,verify_cached_unit_with_zero_budget
-        verify_admission(self); verify_controller_units(self);verify_cached_unit_with_zero_budget(self)
+        from tests.unit_work_fixture import verify_formal_family
+        verify_admission(self);verify_formal_family(self)
         failed = {"tasks": [{"status": "failed"}], "failures": [{"error": "DNS failed"}]}
         partial = {"tasks": [{"status": "failed"}, {"status": "ok", "source_sha256": "a" * 64}], "failures": [{"error": "one child failed"}]}
         blocked = {"image_tasks": {"tasks": [{"formation_status": "blocked"}]}, "failures": [{"error": "no image input"}]}

@@ -1,4 +1,4 @@
-"""Model-first publication sizing and confirmed artifact-only local derivation."""
+"""Source-pixel publication sizing and recovery of previously published artifacts."""
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
@@ -25,86 +25,16 @@ def verify_publication_sizing(test):
     source=Image.new('RGB',(1024,1024),'white');ImageDraw.Draw(source).rectangle((200,200,800,800),outline='green',width=3)
     raw=BytesIO();source.save(raw,format='PNG');expected=BytesIO()
     source.resize((1600,1600),Image.Resampling.LANCZOS).save(expected,format='PNG',optimize=True)
-    with patch('core.image_upscale._realesrgan_resize',return_value=(expected.getvalue(),fixture_model_execution())) as model:
-        output,record=upscale_for_publication(raw.getvalue())
-        test.assertEqual('realesrnet-x4plus',record['backend']);model.assert_called_once()
-        test.assertEqual('model_enlargement',record['branch'])
-    with patch('core.image_upscale._realesrgan_resize',side_effect=AssertionError('No model for confirmed artifact fallback')):
-        output,record=upscale_for_publication(raw.getvalue(),artifact_confirmation={'parent_candidate_sha256':'a'*64,'reason':'Observed artifact'})
-        test.assertEqual('pillow-lanczos-v1',record['backend']);test.assertEqual(expected.getvalue(),output)
-        test.assertEqual('explicit_artifact_recovery',record['branch']);test.assertNotIn('model_execution',record)
-        again,record=upscale_for_publication(output);test.assertEqual(output,again);test.assertEqual('passthrough',record['branch'])
-        large=BytesIO();source.resize((2048,2048)).save(large,format='PNG')
-        downsampled,record=upscale_for_publication(large.getvalue())
-        test.assertEqual('downsample',record['branch']);test.assertNotIn('model_execution',record)
-        test.assertEqual((1600,1600),publication_dimensions(downsampled))
+    output,record=upscale_for_publication(raw.getvalue())
+    test.assertEqual('resample_enlargement',record['branch'])
+    test.assertEqual('pillow-lanczos-v1',record['backend']);test.assertEqual(expected.getvalue(),output)
+    again,record=upscale_for_publication(output);test.assertEqual(output,again);test.assertEqual('passthrough',record['branch'])
+    large=BytesIO();source.resize((2048,2048)).save(large,format='PNG')
+    downsampled,record=upscale_for_publication(large.getvalue())
+    test.assertEqual('downsample',record['branch']);test.assertEqual((1600,1600),publication_dimensions(downsampled))
     test.assertEqual((1600,1600),publication_dimensions(output))
     with test.assertRaises(ImageUpscaleError):upscale_for_publication(b'not an image')
     with test.assertRaises(ImageUpscaleError):upscale_for_publication(raw.getvalue(),artifact_confirmation='yes')
-    # GPU process/asset/4x contracts do not require repeatedly encoding 16MP
-    # mock outputs. Production-size publication is exercised above.
-    from tests.image_boundary_fixture import native_bytes
-    verify_gpu_upscale_contract(test,native_bytes((32,32)))
-
-
-def verify_gpu_upscale_contract(test,data):
-    import tempfile,subprocess
-    from contextlib import nullcontext
-    from core.image_upscale import upscale_for_publication,ImageUpscaleError
-    with tempfile.TemporaryDirectory() as tmp:
-        exe=Path(tmp)/'upscale.exe';exe.touch();models=Path(tmp)/'models';models.mkdir()
-        for suffix in ('bin','param'):(models/f'realesrnet-x4plus.{suffix}').write_bytes(b'fixture')
-        env={'AMAZON_FACTORY_UPSCALE_BACKEND':'auto','AMAZON_FACTORY_REALESRGAN_EXE':str(exe),
-            'AMAZON_FACTORY_REALESRGAN_MODEL_DIR':str(models),'AMAZON_FACTORY_REALESRGAN_GPU_ID':'1',
-            'AMAZON_FACTORY_REALESRGAN_GPU_NAME':'NVIDIA GeForce RTX 2060',
-            'AMAZON_FACTORY_REALESRGAN_TILE_SIZE':'256','AMAZON_FACTORY_REALESRGAN_TIMEOUT_SECONDS':'120'}
-        log=b'[0 Intel(R) UHD Graphics 770]  queueC=0[1]\n[1 NVIDIA GeForce RTX 2060]  queueC=2[8]\n'
-        def model(command,**kwargs):
-            test.assertEqual('realesrnet-x4plus',command[command.index('-n')+1])
-            test.assertEqual('1',command[command.index('-g')+1]);test.assertEqual('256',command[command.index('-t')+1])
-            test.assertEqual('1:1:1',command[command.index('-j')+1])
-            test.assertGreater(kwargs['timeout'],0);test.assertLessEqual(kwargs['timeout'],120)
-            with Image.open(command[command.index('-i')+1]) as source:
-                source.resize((source.width*4,source.height*4)).save(command[command.index('-o')+1])
-            return subprocess.CompletedProcess(command,0,stdout=log)
-        with patch.dict('os.environ',env),patch('core.image_upscale.provider_concurrency_slot',return_value=nullcontext()) as slot,patch('core.image_upscale.subprocess.run',side_effect=model) as external:
-            _,record=upscale_for_publication(data);test.assertEqual('realesrnet-x4plus',record['backend'])
-            from core.io import file_sha256
-            test.assertEqual(file_sha256(exe),record['model_execution']['assets']['exe']['sha256'])
-            previous=record['model_execution']['assets']['bin']['sha256']
-            (models/'realesrnet-x4plus.bin').write_bytes(b'different weight')
-            _,changed=upscale_for_publication(data)
-            test.assertNotEqual(previous,changed['model_execution']['assets']['bin']['sha256'])
-            def changed_during_execution(command,**kwargs):
-                result=model(command,**kwargs);(models/'realesrnet-x4plus.bin').write_bytes(b'changed while running');return result
-            external.side_effect=changed_during_execution
-            with test.assertRaisesRegex(ImageUpscaleError,'assets changed') as error:upscale_for_publication(data)
-            test.assertIsNotNone(error.exception.partial_output)
-            test.assertEqual('host_gpu_auto',slot.call_args.args[0],'Must serialize with SAM on the same host GPU resource')
-            for error in (subprocess.TimeoutExpired('fixture',120),subprocess.CalledProcessError(1,'fixture',output=b'Vulkan OOM'),OSError('GPU launch failure')):
-                external.side_effect=error
-                with test.assertRaises(ImageUpscaleError):upscale_for_publication(data)
-            def broken_output(command,**kwargs):
-                Path(command[command.index('-o')+1]).write_bytes(b'bad png')
-                return subprocess.CompletedProcess(command,0,stdout=log)
-            def wrong_size(command,**kwargs):
-                Image.new('RGB',(64,64),'white').save(command[command.index('-o')+1])
-                return subprocess.CompletedProcess(command,0,stdout=log)
-            for invalid_output in (broken_output,wrong_size):
-                external.side_effect=invalid_output
-                with test.assertRaises(ImageUpscaleError):upscale_for_publication(data)
-            external.side_effect=model
-            with patch.dict('os.environ',{'AMAZON_FACTORY_REALESRGAN_GPU_NAME':'wrong GPU'}):
-                with test.assertRaisesRegex(ImageUpscaleError,'GPU'):upscale_for_publication(data)
-            for key,value in [('AMAZON_FACTORY_REALESRGAN_GPU_ID','-1'),('AMAZON_FACTORY_REALESRGAN_GPU_ID',''),
-                              ('AMAZON_FACTORY_REALESRGAN_GPU_NAME',''),('AMAZON_FACTORY_REALESRGAN_TILE_SIZE','0'),
-                              ('AMAZON_FACTORY_REALESRGAN_TIMEOUT_SECONDS','0'),('AMAZON_FACTORY_UPSCALE_BACKEND','lanczos')]:
-                external.reset_mock()
-                with patch.dict('os.environ',{key:value}),test.assertRaises(ImageUpscaleError):upscale_for_publication(data)
-                external.assert_not_called()
-            (models/'realesrnet-x4plus.bin').unlink();external.reset_mock()
-            with test.assertRaises(ImageUpscaleError):upscale_for_publication(data)
-            external.assert_not_called()
 
 
 def verify_local_publication_revision(test):
@@ -120,7 +50,7 @@ def verify_local_publication_revision(test):
     from tests.image_boundary_fixture import native_bytes
     from scripts.factory import build_parser
     command=['revise','--job','fixture','--child','B1','--role','main','--reason','Observed upscale streaks',
-        '--mode','publication_reprocess','--candidate-sha256','a'*64]
+        '--mode','publication_reprocess','--candidate-sha256','a'*64,'--decision-id','publication-once']
     test.assertFalse(build_parser().parse_args(command).upscale_artifact_confirmed)
     test.assertTrue(build_parser().parse_args(command+['--upscale-artifact-confirmed']).upscale_artifact_confirmed)
     with tempfile.TemporaryDirectory() as tmp,ExitStack() as stack:
@@ -142,7 +72,13 @@ def verify_local_publication_revision(test):
         submit_response(receipt,audit);save_response(receipt,data,audit)
         bad=Image.new('RGB',(1600,1600),'white');ImageDraw.Draw(bad).line((100,100,100,1000),fill='red',width=10)
         fake=BytesIO();bad.save(fake,format='PNG')
-        with patch('core.image_upscale._realesrgan_resize',return_value=(fake.getvalue(),fixture_model_execution())):
+        # An immutable candidate produced by the retired model is still eligible for local recovery.
+        from core.image_upscale import upscale_for_publication
+        import hashlib
+        _,past=upscale_for_publication(data)
+        past.update(output_sha256=hashlib.sha256(fake.getvalue()).hexdigest(),branch='model_enlargement',
+                    backend='realesrnet-x4plus',model_execution=fixture_model_execution())
+        with patch('core.candidate_state.upscale_for_publication',return_value=(fake.getvalue(),past)):
             parent=commit_candidate_output(job,runtime,data)
         from core.candidate_state import _validate_postprocess,CandidateStateError
         from copy import deepcopy
@@ -168,7 +104,6 @@ def verify_local_publication_revision(test):
             reprocess_candidate_publication(job,task,candidate_sha256=parent['candidate_sha256'],reason=args['reason'],task_prompt_fingerprint=prompt['prompt_sha256'])
         args['upscale_artifact_confirmed']=True
         with test.assertRaisesRegex(ValueError,'publication_reprocess'):run_image_revision(**{**args,'revision_mode':'targeted_edit'})
-        stack.enter_context(patch('core.image_upscale._realesrgan_resize',side_effect=AssertionError('Artifact recovery must not run neural inference')))
         with patch('core.candidate_state.publish_staged_imagegen_output',side_effect=OSError('Interrupted before immutable publish')):
             with test.assertRaises(OSError):run_image_revision(**args)
         test.assertEqual(before,receipt.read_bytes())
@@ -180,8 +115,7 @@ def verify_local_publication_revision(test):
         manifest=read_json(manifest_path);binding=manifest['publication_reprocess']
         test.assertEqual('explicit_artifact_recovery',manifest['postprocess']['branch'])
         test.assertNotIn('model_execution',manifest['postprocess'])
-        with patch('core.image_upscale._realesrgan_settings',side_effect=AssertionError('History must not read current model assets')):
-            test.assertEqual(manifest['postprocess'],current_candidate(job,task)['postprocess'])
+        test.assertEqual(manifest['postprocess'],current_candidate(job,task)['postprocess'])
         original_record=manifest_path.read_bytes()
         from core.candidate_state import CandidateStateError
         from core.io import write_json

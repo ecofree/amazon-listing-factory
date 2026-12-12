@@ -54,7 +54,9 @@ def write_plan_package(
             original_package=template, generated_package=temporary, sheet_name=sheet_name,
             mutable_cells=mapped_output_cells(fields, rows, data_start_row),
         )
-        os.replace(temporary, output)
+        with temporary.open('r+b') as handle:os.fsync(handle.fileno())
+        from .io import replace_file_with_retries
+        replace_file_with_retries(temporary, output, activation=True)
     finally:
         if temporary.exists():
             try:

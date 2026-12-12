@@ -1,4 +1,5 @@
 """Default test boundary: synthetic configuration, no external DNS or sockets."""
+from contextlib import contextmanager
 import ipaddress
 import os
 import sys
@@ -8,6 +9,8 @@ from urllib.parse import urlparse
 def install():
     if getattr(sys, '_factory_offline_tests', False):return
     sys._factory_offline_tests = True
+    # Synthetic failures must never notify the operator on the host desktop.
+    os.environ.setdefault('FACTORY_ALERT_CHANNEL', 'unconfigured')
     # Do not inherit Windows system proxies into an allegedly offline child.
     # Explicit environment-proxy routing remains testable without using a real proxy.
     import urllib.request
@@ -39,3 +42,38 @@ def install():
                     if proxy.hostname and local(proxy.hostname) and proxy.port==address[1]:
                         raise OSError('Live loopback proxy disabled by production test isolation')
     sys.addaudithook(audit)
+
+
+@contextmanager
+def mock_transport_loop():
+    """Run mocked async transports with timers and cancellation, without a TCP wakeup socket."""
+    if os.name != 'nt':
+        yield
+        return
+    import asyncio
+    import threading
+    from unittest.mock import patch
+
+    class MemoryLoop(asyncio.BaseEventLoop):
+        def __init__(self):
+            super().__init__()
+            self._wake = threading.Event()
+            self._selector = self
+
+        def select(self, timeout):
+            self._wake.wait(timeout)
+            self._wake.clear()
+            return ()
+
+        def _process_events(self, events):
+            assert not events
+
+        def _write_to_self(self):
+            self._wake.set()
+
+    def run(coroutine):
+        with asyncio.Runner(loop_factory=MemoryLoop) as runner:
+            return runner.run(coroutine)
+
+    with patch.object(asyncio, 'run', run):
+        yield

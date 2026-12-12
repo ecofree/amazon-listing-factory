@@ -169,7 +169,7 @@ def is_transient_imagegen_error(exc: Exception) -> bool:
 def provider_failure_code(exc: Exception) -> str:
     from .batch_ledger import AdmissionDenied
     if isinstance(exc, AdmissionDenied):
-        return 'budget_denied'
+        return 'admission_denied'
     if isinstance(exc, PromptCompileError):
         return "prompt_compile_failed"
     if isinstance(exc, CandidateCommitError):
@@ -188,7 +188,7 @@ def provider_failure_code(exc: Exception) -> str:
 def provider_failure_status(exc: Exception) -> str:
     from .batch_ledger import AdmissionDenied
     if isinstance(exc, AdmissionDenied):
-        return 'budget_denied'
+        return 'admission_denied'
     if isinstance(exc, CandidateCommitError):
         return "candidate_commit_failure"
     if isinstance(exc, ProviderFailure):
@@ -207,12 +207,12 @@ def provider_failure_class(exc: Exception) -> str:
     """Classify retry authority, not provider quality.
 
     Transport, configuration, and provider-output failures belong to physical
-    providers and may move to another provider inside the role budget. Only a
+    providers and may move to another provider before the worker deadline. Only a
     locally compiled prompt/contract failure belongs to the immutable task.
     """
     from .batch_ledger import AdmissionDenied
     if isinstance(exc, AdmissionDenied):
-        return 'budget'
+        return 'admission'
     if isinstance(exc, PromptCompileError):
         return "contract"
     if isinstance(exc, CandidateCommitError):

@@ -3,11 +3,11 @@ from __future__ import annotations
 from typing import Any
 
 
-class VisionQAError(RuntimeError):
+class VisionError(RuntimeError):
     pass
 
 
-class VisionRequestError(VisionQAError):
+class VisionRequestError(VisionError):
     def __init__(
         self,
         scope: str,

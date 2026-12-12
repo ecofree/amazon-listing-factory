@@ -15,6 +15,12 @@ search_terms:
   preserve_tokens: []
   excluded_all_tokens: []
 
+# Room usage is descriptive, not product geometry. Only unconsumed additions
+# may be locally revalidated; existing values and cited facts stay bound.
+recovery_fact_policy:
+  unconsumed_additions: [room_type]
+  preserved_value_fields: []
+
 template:
   allowed_item_type_hints: ["Medical Cabinets (medicine-cabinets)"]
   engine: template_field_plan
@@ -60,6 +66,7 @@ extractors:
       - Product Dimensions
       - Item Dimensions
       - Item Dimensions L x W x H
+      - Item Dimensions D x W x H
     shape:
       - Shape
     frame_material:
@@ -84,7 +91,6 @@ extractors:
       - Load Capacity
     room_type:
       - Room Type
-      - Recommended Uses For Product
 
 category_match:
   require_positive_match: true
@@ -137,8 +143,20 @@ image_generation:
       label: Declared cabinet depth
       source_fields: [Item Depth, Product Depth]
       tuple_fields: [Item Dimensions D x W x H, Product Dimensions, Item Dimensions]
+    width:
+      subject: product
+      axis: width
+      label: Declared cabinet width
+      source_fields: [Item Width, Product Width]
+      tuple_fields: [Item Dimensions D x W x H, Item Dimensions L x W x H, Product Dimensions, Item Dimensions]
+    height:
+      subject: product
+      axis: height
+      label: Declared cabinet height
+      source_fields: [Item Height, Product Height]
+      tuple_fields: [Item Dimensions D x W x H, Item Dimensions L x W x H, Product Dimensions, Item Dimensions]
   planning_guidance:
-    - "A medicine cabinet may have mirror, clear glass or opaque doors. Only an observed mirror surface has an environment reflection; changing that reflection does not change its frame, hinges or door count."
+    - "A medicine cabinet may have mirror, clear glass or opaque doors. On an observed mirror keep a recognizable reflected environmental edge or tonal boundary; changing it does not change the frame, hinges or door count."
     - "Bind side cubbies, interior shelves and whole-cabinet totals separately. Preserve source-visible fixing plates, handles and metal colors; do not hardcode a historical example's compartment count."
     - "Use observed door swing and surface/recessed mounting, without inventing hidden support or recess depth. Lighting, power and battery facts require evidence; kitchen or entryway use is allowed only when this child supports it."
   main_image_policy: white_background
@@ -154,28 +172,33 @@ image_generation:
   replaceable_staging:
     - target_id: room.wall
       physical_scope: Non-sold room wall surfaces
-      roles: [main, scene, func, size]
+      roles: [scene, func, size]
       environment_modes: [designed_environment]
       non_sold_required: true
     - target_id: room.floor
       physical_scope: Non-sold room floor or rug surfaces
-      roles: [main, scene, func, size]
+      roles: [scene, func, size]
       environment_modes: [designed_environment]
       non_sold_required: true
     - target_id: bath.towels
       physical_scope: Loose towels not sold with the cabinet
-      roles: [main, scene, func, size]
-      environment_modes: [designed_environment]
+      roles: [scene, func, size]
+      environment_modes: [designed_environment, graphic_canvas, source_setting]
       non_sold_required: true
     - target_id: bath.toiletries
       physical_scope: Loose toiletries not sold with the cabinet
-      roles: [main, scene, func, size]
-      environment_modes: [designed_environment]
+      roles: [scene, func, size]
+      environment_modes: [designed_environment, graphic_canvas, source_setting]
       non_sold_required: true
     - target_id: decor.loose_props
       physical_scope: Independent non-sold flowers, containers, countertop props and wall decor
-      roles: [main, scene, func, size]
-      environment_modes: [designed_environment]
+      roles: [scene, func, size]
+      environment_modes: [designed_environment, graphic_canvas, source_setting]
+      non_sold_required: true
+    - target_id: cabinet.contents
+      physical_scope: Non-sold loose contents on visibly occupied cabinet shelves and cabinet top. Choose visibly different items for each occupied surface in this child's palette.
+      roles: [main]
+      environment_modes: [source_setting, graphic_canvas]
       non_sold_required: true
   forbidden_additions:
     - part: lights
@@ -200,10 +223,11 @@ image_generation:
       - decorative props that hide the mirror, doors, or storage state
   role_specific_rules:
     main:
-      - Use a white external canvas and preserve the source-visible frame, door or panel face, hinge, and shelf geometry
+      - Preserve the assigned cabinet's open or closed storage state on white. Keep originally empty surfaces clear, with no change to sold fittings or accessories.
     scene:
       - Preserve the source-visible mounting, door or panel face and opening orientation in the planned evidenced setting
+    func:
+      - For a multi-feature original, design a sequence the buyer can follow from one operation to the next. Show which part moves and where it meets its counterpart. Use the most revealing view at that moment as the largest photograph; build the other views around it with each short label beside its own mechanism. The source poster's cells supply photographs only.
+      - Frame supplementary evidence inside the individual photograph where the complete subject fits. Keep both hinge plates, the shelf on its guide, the bumper contact or a demonstrated face and its reflection as applicable. Use the wider original whenever a tighter crop loses evidence.
     size:
       - Preserve confirmed cabinet dimensions and any source-visible face dimensions
-    func:
-      - Show only source-supported face, shelf, door, mounting, or lighting features

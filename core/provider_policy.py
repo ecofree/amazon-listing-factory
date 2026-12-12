@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import re
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +24,24 @@ def load_provider_policy(path: str | Path | None = None) -> dict[str, Any]:
     if not policy_path.exists():
         raise ProviderPolicyError(f"Provider policy file not found: {policy_path}")
     return read_json(policy_path)
+
+
+def forbidden_registry_account(entry, accounts: dict[str, list[str]]) -> bool:
+    """Identify a supplier on shared gateways, including a renamed account in a frozen registry."""
+    if not accounts:
+        return False
+    for label in (entry.name, entry.display, entry.key_env, entry.bearer_env, entry.raw.get("resource_group")):
+        prefix = ""
+        for word in re.findall(r"[a-z0-9]+", str(label or "").casefold()):
+            prefix += word
+            if prefix in accounts:
+                return True
+    for credential in (entry.api_key, entry.bearer_token):
+        if credential:
+            digest = hashlib.sha256(credential.encode()).hexdigest()
+            if any(digest in fingerprints for fingerprints in accounts.values()):
+                return True
+    return False
 
 
 def assert_provider_allowed(provider: str, policy: dict[str, Any]) -> None:

@@ -1,4 +1,5 @@
 """Role-local policy revisions on the real plan/task/prompt chain."""
+from tests.reliability_fixture import registered_calls
 from copy import deepcopy
 import json
 from unittest.mock import patch
@@ -7,8 +8,8 @@ from unittest.mock import patch
 def verify_role_policy_scope(test):
     from tests.test_image_branch_v1 import classified_workspace,_Plugin,_planner_payload
     from tests.current_image_contract_fixture import planner_wire
-    from tests.test_visual_flow_contract import feedback_payload,accept_response,protect
-    from tests.role_restore_fixture import _candidate,_infer
+    from tests.test_visual_flow_contract import feedback_payload,accept_response
+    from tests.role_restore_fixture import _candidate
     from core import visual_design_kit as kits
     from core.image_tasks import build_image_tasks
     from core.image_prompt_compiler import build_image_prompts
@@ -17,17 +18,19 @@ def verify_role_policy_scope(test):
     from core.planning_journal import PlanningJournal,journal_path
     from core.io import file_sha256
     config=deepcopy(load_plugin('bathroom_cabinet').merged_config());original_config=ProductPlugin.merged_config
-    with classified_workspace() as (job,intents):
+    def effective(plugin):return config if plugin.category_id=='bathroom_cabinet' else original_config(plugin)
+    config['image_generation']['replaceable_staging'].append({
+        'target_id':'demo.loose_props', 'physical_scope':'Function-only loose demonstration objects',
+        'roles':['func'], 'environment_modes':['source_setting'], 'non_sold_required':True})
+    with patch.object(ProductPlugin,'merged_config',effective), classified_workspace() as (job,intents):
         raw=_planner_payload(intents)
-        next(b for b in raw['image_briefs'] if b['role']=='func')['region_intent']=protect()
+        raw['family_art_direction']['palette_direction']={'demo':{'loose_props':'#778877'}}
         def initial(prompt,images,**kw):
             text=json.dumps(planner_wire(raw));observe=kw['attempt_observer']
-            observe({'event':'request_budget','physical_request_count':1})
+            observe({'event':'request_count','physical_request_count':1})
             observe({'status':'success','provider':'fixture','model':'fixture','response_text':text});return text
         with (patch.object(kits,'gemini_stream_generate',side_effect=initial),
-              patch('core.planning_feedback.gemini_stream_generate',side_effect=accept_response),
-              patch('core.product_region.ProductRegions._backend',return_value={'fixture':'cpu'}),
-              patch('core.product_region.ProductRegions._infer',side_effect=_infer)):
+              patch('core.planning_feedback.gemini_stream_generate',side_effect=accept_response)):
             result=kits.build_visual_design_kits(job_dir=job,plugin=_Plugin(),workers=1)
         test.assertFalse(result['failures'],result['failures']);old=result['tasks'][0];child=old['child']
         tasks=build_image_tasks(job_dir=job,plugin=_Plugin(),include_optional=True)['tasks']
@@ -40,9 +43,11 @@ def verify_role_policy_scope(test):
         journal=PlanningJournal(journal_path(job,child),child=child,scope_key='fixture-owned-scope',initialize=False)
         unknown=journal.reserve('tool_calls',context={'roles':['scene']});journal.physical(unknown,1);journal.settle(unknown)
         before=journal.read();requests=[]
-        config['image_generation']['role_specific_rules']['func'].append('ROLE_SCOPE_SENTINEL preserve source-visible mounting screws.')
+        # The original main receipt and its unknown scene sibling predate this
+        # role-specific staging change. Only the function slot may be dispatched.
+        config['image_generation']['replaceable_staging'].pop()
+        config['image_generation']['role_specific_rules'].setdefault('func',[]).append('ROLE_SCOPE_SENTINEL preserve source-visible mounting screws.')
         config['image_generation'].setdefault('role_visual_direction',{})['func']='ROLE_DIRECTION_SENTINEL explain only this source-supported function.'
-        def effective(plugin):return config if plugin.category_id=='bathroom_cabinet' else original_config(plugin)
         def confirm(prompt,images,**kw):
             data=feedback_payload(prompt);requests.append(data)
             test.assertEqual(['func'],data['required_roles'])
@@ -51,6 +56,8 @@ def verify_role_policy_scope(test):
             test.assertEqual({'func'},set(policy['role_specific_rules']))
             test.assertEqual({'func'},set(policy['role_visual_direction']))
             test.assertIn('ROLE_SCOPE_SENTINEL',json.dumps(policy))
+            test.assertNotIn('demo.loose_props', json.dumps(data['child_gallery_direction']))
+            test.assertNotIn('cabinet.contents', {s['target_id'] for s in policy['replaceable_staging']})
             return accept_response(prompt,images,**kw)
         with patch.object(ProductPlugin,'merged_config',effective):
             updated=build_image_tasks(job_dir=job,plugin=_Plugin(),include_optional=True)['tasks']
@@ -70,19 +77,17 @@ def verify_role_policy_scope(test):
             test.assertEqual(manifest_ref['sha256'],file_sha256(job/manifest_ref['path']))
             selection=[{'child':child,'role':'func','visual_design_kit_id':old['visual_design_kit_id']}]
             with (patch.object(kits,'gemini_stream_generate',side_effect=AssertionError('A role rule cannot repurchase the shared plan')),
-                  patch('core.planning_feedback.gemini_stream_generate',side_effect=confirm),
-                  patch('core.product_region.ProductRegions._infer',side_effect=AssertionError('Policy-only change cannot repeat SAM inference'))):
+                  patch('core.planning_feedback.gemini_stream_generate',side_effect=confirm)):
                 result=kits.build_visual_design_kits(job_dir=job,plugin=_Plugin(),work_children=(child,),work_roles=('func',),workers=1)
             test.assertFalse(result['failures'],result['failures']);test.assertEqual(1,len(requests))
             current=kits.read_visual_design_kits(job,plugin=_Plugin())['children'][child]
-            test.assertEqual(old_art,current['family_art_direction'])
+            test.assertEqual({**old_art,'palette_direction':{}},current['family_art_direction'])
             test.assertNotEqual(old_origin['func'],current['planner']['role_origins']['func'])
             for role in ('main','scene','size'):
                 test.assertEqual(old_origin[role],current['planner']['role_origins'][role])
                 test.assertEqual(before['roles'][role],journal.read()['roles'][role])
             for name,digest in frozen.items():test.assertEqual(digest,file_sha256(job/name))
-            test.assertEqual(before['plan'],journal.read()['plan']);test.assertEqual(before['tool_calls']+1,journal.read()['tool_calls'])
-            for key in ('limits','carry','grants'):test.assertEqual(before[key],journal.read()[key])
+            test.assertEqual(registered_calls(before,'plan'),registered_calls(journal.read(),'plan'));test.assertEqual(registered_calls(before,'tool_calls')+1,registered_calls(journal.read(),'tool_calls'))
             test.assertEqual(before['requests'][unknown],journal.read()['requests'][unknown])
             restored=build_image_tasks(job_dir=job,plugin=_Plugin(),include_optional=True)['tasks']
             new_prompts={p['role']:p for p in build_image_prompts(job_dir=job,plugin=_Plugin())['prompts']}
@@ -95,7 +100,7 @@ def verify_role_policy_scope(test):
                 again=kits.build_visual_design_kits(job_dir=job,plugin=_Plugin(),workers=1)
             test.assertFalse(again['failures']);test.assertEqual(current_before,journal.path.read_bytes())
             # A declined func revision cannot reopen just because a size rule changed later.
-            config['image_generation']['role_specific_rules']['func'].append('A second func-only policy revision')
+            config['image_generation']['role_specific_rules'].setdefault('func',[]).append('A second func-only policy revision')
             current=kits.read_visual_design_kits(job,plugin=_Plugin())['children'][child]
             selection=[{'child':child,'role':'func','visual_design_kit_id':current['visual_design_kit_id']}]
             def decline(prompt,images,**kw):

@@ -6,7 +6,7 @@ from typing import Any
 from . import api_registry
 
 
-MODEL_SCOPES = {"visual_planning", "vision_qa"}
+MODEL_SCOPES = {"visual_planning"}
 
 
 class ModelRouterError(RuntimeError):

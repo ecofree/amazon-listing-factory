@@ -1,4 +1,4 @@
-"""Behavior checks for semantic field use, selected measurements and QA attribution."""
+"""Behavior checks for semantic field use, selected measurements."""
 import json
 from copy import deepcopy
 from pathlib import Path
@@ -23,8 +23,10 @@ def verify_fields_prices(test):
         sold_unit_count=1,package_quantity=1,title=raw['title'],bullets=raw['bulletPoints'])
     child={'asin':raw['asin'],'specs':specs,'normalized_facts':normalized,'raw':raw}
     facts=effective_product_facts(child)
-    test.assertEqual(('7ft','82','Indoor','160'),tuple(facts[k] for k in ('size','height','indoor_outdoor','light_count')))
-    test.assertIn('6ft 10in',normalized['resolved_facts']['size']['candidates'])
+    test.assertEqual(('82','Indoor','160'),tuple(facts[k] for k in ('height','indoor_outdoor','light_count')))
+    test.assertEqual('7ft',facts['size'])
+    test.assertEqual('confirmed',normalized['resolved_facts']['size']['status'])
+    test.assertEqual(['7ft'],normalized['resolved_facts']['size']['candidates'])
     for text,expected in [('Christmas Tree',''),('Indoor and Outdoor','Indoor, Outdoor'),
                           ('Not for outdoor use',''),('Indoor use only, not outdoor','Indoor'),
                           ('No assembly required for indoor use','Indoor'),('Indoor or outdoor use is not recommended',''),
@@ -66,32 +68,12 @@ def verify_selected_measurements(test):
     direction={'measurement_ids':['source_00:m1']}
     authority=measurement_authority('size',direction,[source],facts)
     group=authority['measurement_groups'][0]
-    test.assertEqual(('82 in','product.specs.height'),(group['render_text'],group['fact_value_evidence']['field_path']))
+    test.assertEqual('84 in',group['render_text']);test.assertNotIn('fact_value_evidence',group)
     test.assertEqual('84 in',source['measurements'][0]['text'])
     source['measurements'][0]['source_label']='tree'
-    test.assertEqual('82 in',measurement_authority('size',direction,[source],facts)['render_text'][0])
-    source['measurements'][0].update(source_label='Stand width',axis_hint='width',text='16 in')
+    test.assertEqual('84 in',measurement_authority('size',direction,[source],facts)['render_text'][0])
+    source['measurements'][0].update(source_label='Stand width',axis_hint='width',text='16 in',canonical_pair=extract_measurements('16 in')[0]['canonical_pair'])
     group=measurement_authority('size',direction,[source],facts)['measurement_groups'][0]
-    test.assertEqual('18 in',group['render_text'])
+    test.assertEqual('16 in',group['render_text'])
     source['measurements'][0].update(source_label='Unknown bracket width')
     test.assertEqual('16 in',measurement_authority('size',direction,[source],facts)['render_text'][0])
-
-
-def verify_qa_attribution(test):
-    from core.image_qa import _parse_factual_gates
-    from core.release_manifest import _validate_resolutions, ReleaseManifestError
-    check={'check':'unauthorized_text','status':'fail','candidate_observation':'','reference_observation':'Source banner',
-           'source_ids':['source_00'],'reason':'Banner detected','candidate_text':['Merry Christmas'],
-           'text_issue':{'kind':'unexpected_text','attachment':2,'text':'Merry Christmas','location':'top banner'}}
-    parse=lambda row:_parse_factual_gates(json.dumps({'checks':[row]}),['unauthorized_text'],{'source_00'})[0]
-    test.assertEqual('inconclusive',parse(check)['status'])
-    check['text_issue']['attachment']=1
-    test.assertEqual('fail',parse(check)['status'])
-    check.update(status='pass',candidate_text=[],text_issue={})
-    test.assertEqual('pass',parse(check)['status'])
-    target={'candidate_sha256':'c'*64,'source_sha256':'s'*64,'failed_checks':['unauthorized_text']}
-    with test.assertRaises(ReleaseManifestError):_validate_resolutions([],target)
-    resolution={'candidate_sha256':'c'*64,'source_sha256':'s'*64,'check':'unauthorized_text',
-        'conclusion':'confirmed','evidence':'Attachment 1 has no authored text; banner occurs only in source.'}
-    _validate_resolutions([resolution],target)
-    with test.assertRaises(ReleaseManifestError):_validate_resolutions([resolution],{**target,'failed_checks':['image_integrity']})

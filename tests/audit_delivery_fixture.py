@@ -1,6 +1,7 @@
 """Reachable safety/delivery regressions, folded into existing production cases."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from tests.offline_guard import mock_transport_loop
 from unittest.mock import patch
 from types import SimpleNamespace
 from io import BytesIO,StringIO
@@ -9,7 +10,7 @@ from contextlib import redirect_stdout
 import hashlib,json,threading,urllib.error
 
 
-def provider_candidate_fixture(job, role='main'):
+def provider_candidate_fixture(job, role='main', *, child='B1'):
     """Real local candidate/receipt producers; pixels and remote identity are synthetic."""
     from tests.current_image_contract_fixture import current_image_task,current_prompt_artifact
     from tests.image_boundary_fixture import native_bytes
@@ -19,7 +20,7 @@ def provider_candidate_fixture(job, role='main'):
     from core.candidate_state import write_candidate_manifest
     from core.imagegen_artifacts import assert_native_image
     from core.image_response import response_binding,response_directory,begin_response,submit_response,save_response,finish_response
-    task=current_image_task(role);data=native_bytes((1600,1600))
+    task=current_image_task(role,child=child);data=native_bytes((1600,1600))
     for name in [task['source_path'],*[r['path'] for r in task['generation_references']]]:
         p=job/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(data)
     task['source_sha256']=file_sha256(job/task['source_path'])
@@ -43,6 +44,54 @@ def provider_candidate_fixture(job, role='main'):
     return task,manifest,receipt
 
 
+def successful_get(url, *, timeout, expected_sha256, audit):
+    audit.update(http_status=200, complete=True, received_sha256=expected_sha256)
+    return True
+
+
+def record_public_get(job, row, policy):
+    from core.publish import verify_publication_row
+    with patch('core.publish.load_job',return_value={'publication_policy':policy}), \
+         patch('core.batch_ledger.admit_paid_request'),patch('core.publish.published_url_accessible',side_effect=successful_get):
+        assert verify_publication_row(job,row,force=True)
+    row.pop('replacement_safe');row.pop('verification_audit')
+
+
+def verify_interrupted_get(test,ledger,worker,job):
+    from core import publish
+    from core.service_response import start_submission,ServiceOutcomeUnknown
+    from core.io import read_json,write_json,file_sha256,utc_now
+    from core.production_batch import _settle
+    from core.release_manifest import RELEASE_ARTIFACT
+    policy={'retention_mode':'operator_managed','verification_max_age_seconds':3600,'source':'fixture'}
+    write_json(job/'job.json',{'publication_policy':policy})
+    key='family/A/main.png';row={'child':'A','role':'main','object_key':key,'candidate_sha256':'a'*64,'url':'https://fixture.invalid/'+key}
+    seen=[]
+    def get(url,**kw):
+        seen.append(url);start_submission()
+        if len(seen)==1:raise TimeoutError('read interrupted https://fixture.invalid/p/secret-value')
+        return successful_get(url,**kw)
+    with patch.object(publish,'load_job',return_value={'publication_policy':policy}),patch.object(publish,'published_url_accessible',side_effect=get):
+        with test.assertRaises(ServiceOutcomeUnknown) as failure:publish.verify_publication_row(job,row)
+        error=publish._publish_failure(row,failure.exception,'GET')
+        test.assertEqual('retryable',error['task_status']);test.assertIn('GET A/main',error['error'])
+        test.assertNotIn('secret-value',error['error'])
+        root,_,_=publish._verification_request(job,row,policy)
+        original=next(root.glob('*.json'));sha=file_sha256(original)
+        test.assertIn('receipt='+original.stem,error['error']);test.assertIn('object='+row['object_key'],error['error'])
+        test.assertTrue(publish.verify_publication_row(job,row));test.assertEqual(sha,file_sha256(original))
+        with ledger.transaction() as db:
+            test.assertEqual(['storage_get','storage_get'],[r['service'] for r in db.execute('SELECT service FROM admissions WHERE job=? ORDER BY rowid',(worker['id'],))])
+        test.assertEqual([row['url']]*2,seen)
+        test.assertEqual(original.stem,read_json(root/row['verification_receipt'])['replaces'])
+    extra='generate:B:scene_03'
+    write_json(job/'reports'/RELEASE_ARTIFACT,{'rows':[{'child':'B','role':'scene_03','required_slot':False}]})
+    write_json(job/'job_state.json',{'tasks':{'publish:A:main':{**error,'owner_stage':'publish','logical_task_id':'publish:A:main','updated_at':utc_now(),'status':'retryable'},
+        extra:{'owner_stage':'generate','logical_task_id':extra,'status':'blocked','request_outcome':'unknown'}}})
+    _settle(ledger,worker)
+    test.assertEqual('retry',ledger.rows()[0]['state'])
+
+
 def verify_final_exports(test):
     from core import publish
     from core.io import file_sha256
@@ -56,11 +105,17 @@ def verify_final_exports(test):
         with patch('core.product_family.read_product_family',return_value=family),patch.object(publish,'FACTORY_ROOT',root):
             paths=publish._export_final_pics([row],job_path=job,shared=False)
             target=job/'Fianl_pics'/parent/child/'main.png'
-            test.assertEqual([str(target)],paths);test.assertEqual(file_sha256(source),file_sha256(target))
+            test.assertEqual([target],list(map(Path,paths)));test.assertEqual(file_sha256(source),file_sha256(target))
             before={p.relative_to(job).as_posix():p.read_bytes() for p in job.rglob('*') if p.is_file()}
             publish._export_final_pics([row],job_path=job,shared=False)
             test.assertEqual(before,{p.relative_to(job).as_posix():p.read_bytes() for p in job.rglob('*') if p.is_file()})
-            test.assertTrue(list(target.parent.glob('image_urls*.json')))
+            test.assertFalse(list(target.parent.glob('image_urls*.json')))
+            remote = {**row, 'url': 'https://fixture.invalid/main.png'}
+            with patch.object(publish, 'load_job', return_value={}), patch.object(publish, 'url_record_current', return_value=True):
+                shared = Path(publish._export_final_pics([remote], job_path=job, shared=True)[0])
+            test.assertEqual(root/'Fianl_pics'/parent/child/'main.png', shared)
+            test.assertEqual(file_sha256(target), file_sha256(shared))
+            test.assertTrue(list(shared.parent.glob('image_urls*.json')))
             with test.assertRaises(ValueError):publish._export_final_pics([{**row,'parent':'B999999999'}],job_path=job,shared=False)
             source.write_bytes(b'different-approved-version')
             publish._export_final_pics([{**row,'candidate_sha256':file_sha256(source)}],job_path=job,shared=False)
@@ -70,10 +125,22 @@ def verify_final_exports(test):
             test.assertEqual(b'foreign-later-writer',target.read_bytes())
             workbook=job/'listing.xlsm';workbook.write_bytes(b'canonical synthetic workbook')
             plan={'artifact_state':'submit_ready','template_mode':'submit_ready','parent_asin':parent,'output_path':str(workbook),'workbook_sha256':file_sha256(workbook)}
-            exported=publish.export_final_template(job,plan)
-            test.assertEqual(root/'Final_templates'/parent/workbook.name,Path(exported))
-            test.assertEqual(file_sha256(workbook),file_sha256(Path(exported)))
-            with test.assertRaises(ValueError):publish.export_final_template(job,{**plan,'artifact_state':'draft'})
+            with patch.object(publish,'load_job',return_value={}):
+                exported=Path(publish.export_final_template(job,plan))
+                test.assertEqual(root/'Final_templates'/parent/workbook.name,exported)
+                test.assertEqual(file_sha256(workbook),file_sha256(exported))
+                with test.assertRaises(ValueError):publish.export_final_template(job,{**plan,'artifact_state':'draft'})
+            fresh=root/'fresh';fresh.mkdir()
+            fresh_workbook=fresh/workbook.name;fresh_workbook.write_bytes(b'new workbook bytes')
+            fresh_image=fresh/'source.png';fresh_image.write_bytes(b'new image bytes')
+            with patch.object(publish,'load_job',return_value={'reproduce_from':'a'*64}), \
+                    patch.object(publish,'url_record_current',return_value=True):
+                fresh_export=publish.export_final_template(fresh,{**plan,'output_path':str(fresh_workbook),'workbook_sha256':file_sha256(fresh_workbook)})
+                fresh_paths=publish._export_final_pics([{**remote,'local_path':str(fresh_image),'candidate_sha256':file_sha256(fresh_image)}],job_path=fresh,shared=True)
+            test.assertEqual(fresh/'Final_templates'/parent/workbook.name,Path(fresh_export))
+            test.assertEqual([fresh/'Fianl_pics'/parent/child/'main.png'],list(map(Path,fresh_paths)))
+            test.assertEqual(b'canonical synthetic workbook',exported.read_bytes())
+            test.assertNotEqual(file_sha256(fresh_image),file_sha256(shared))
             family['family']['parent_asin']=''
             with patch.object(publish,'load_job',return_value={'seed_asin':child,'sku_prefix':'LOCAL'}):
                 source.write_bytes(b'approved-source-without-external-parent')
@@ -90,26 +157,26 @@ def verify_final_exports(test):
 
 
 def verify_safe_redirects(test):
-    from core.vision_gemini_client import _post_json_preserve_redirects
-    for target,code,allowed in [('/continue',307,True),('https://evil.invalid/collect',307,False),('http://good.invalid/collect',307,False),
-                           ('https://good.invalid:444/collect',307,False),('https://user@good.invalid/collect',307,False),('/continue',303,False)]:
+    from core.vision_gemini_client import _post_json_once
+    for target,code in [('/continue',307),('/continue',308),('https://evil.invalid/collect',307),('/continue',303)]:
         sent=[]
         class Response:
             def __init__(self,status,headers):self.status_code,self.headers=status,headers
             async def __aenter__(self):return self
             async def __aexit__(self,*args):pass
-            async def aread(self):return b'{}'
+            async def aiter_bytes(self):yield b'{}'
         class Session:
             async def __aenter__(self):return self
             async def __aexit__(self,*args):pass
             def stream(self,method,url,**kwargs):
                 sent.append((url,kwargs))
                 return Response(code,{'Location':target}) if len(sent)==1 else Response(200,{})
-        with patch('core.vision_gemini_client.httpx.AsyncClient',return_value=Session()),patch('core.url_safety.assert_public_http_url'):
-            try:_post_json_preserve_redirects('https://good.invalid/start',{'private':'sentinel'},{'Authorization':'Bearer sentinel'},timeout_seconds=2);error=None
+        with mock_transport_loop(), patch('core.vision_gemini_client.httpx.AsyncClient',return_value=Session()),patch('core.url_safety.assert_public_http_url'):
+            try:_post_json_once('https://good.invalid/start',{'private':'sentinel'},{'Authorization':'Bearer sentinel'},timeout_seconds=2);error=None
             except Exception as exc:error=exc
-        test.assertEqual(allowed,error is None,(target,error));test.assertEqual(2 if allowed else 1,len(sent))
-        if allowed:test.assertEqual(sent[0][1]['content'],sent[1][1]['content'])
+        test.assertIsInstance(error, RuntimeError)
+        test.assertIn(f'HTTP {code}', str(error))
+        test.assertEqual(['https://good.invalid/start'], [url for url, _ in sent])
 
 
 def verify_status_and_allocation(test):
@@ -173,6 +240,40 @@ def verify_zero_and_template_validation(test):
             write_json(path,value)
             with redirect_stdout(StringIO()):code=cmd_validate_template(Namespace(job=str(job),plan=str(path),rebuild=False,config='',template_mode='submit_ready'))
             test.assertNotEqual(0,code,'Unbound plan cannot pass upload validation')
+
+        from core import template_contract as contract
+        from core.production import JobRunRequest, _current_template_status
+        from core.io import file_sha256
+        master = job / 'master.xlsm'
+        master.write_bytes(b'template master')
+        metadata = {'seed_asin': 'B000000001', 'template_path': str(master)}
+        book = job / 'template' / f"filled_{plugin.product_type}_{metadata['seed_asin']}.xlsm"
+        book.write_bytes(b'committed workbook')
+        current = contract.template_job_with_defaults(metadata, env={})
+        revision = contract.template_input_fingerprint(job_path=job, template_path=master, output_path=book,
+            mode='submit_ready', write_excel=True, job=current, plugin_config=plugin.merged_config(), image_bindings={})
+        write_json(path, {'audit': [], 'template_mode': 'submit_ready', 'artifact_state': 'submit_ready',
+            'template_path': str(master), 'output_path': str(book), 'workbook_sha256': file_sha256(book),
+            'template_input_fingerprint': revision})
+        request, state = JobRunRequest(job, plugin), {'stages': {'template': {'status': 'success'}}}
+        with patch.object(contract, 'load_job', return_value=metadata), patch.object(contract, 'load_template_env', return_value={}), \
+             patch.object(contract, 'copy_artifact_current', return_value=True) as copy_current, \
+             patch('core.publish.assert_published_release_complete', return_value=[]) as published:
+            test.assertEqual('submit_ready', _current_template_status(request, state))
+            copy_current.return_value = False
+            test.assertEqual('stale', _current_template_status(request, state))
+            copy_current.return_value = True
+            from core.publish import PublishError
+            published.side_effect = PublishError('Required published role coverage is incomplete')
+            test.assertEqual('stale', _current_template_status(request, state))
+            published.side_effect = None
+            master.write_bytes(b'revised template master')
+            test.assertEqual('stale', _current_template_status(request, state))
+            master.write_bytes(b'template master')
+            book.write_bytes(b'changed workbook')
+            test.assertEqual('stale', _current_template_status(request, state))
+            book.unlink()
+            test.assertEqual('stale', _current_template_status(request, state))
 
 
 def verify_remote_content_identity(test):

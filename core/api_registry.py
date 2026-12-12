@@ -7,11 +7,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .provider_policy import forbidden_registry_account, load_provider_policy
 from .provider_profiles import profile_to_client_value
 
 
 FACTORY_ROOT = Path(__file__).resolve().parents[1]
-VALID_SCOPES = {"visual_planning", "image_generation", "vision_qa"}
+VALID_SCOPES = {"visual_planning", "image_generation"}
 IMAGE_API_TYPES = {"openai_images_edit"}
 
 
@@ -39,21 +40,29 @@ class ApiRegistryEntry:
     raw: dict[str, Any]
 
 
-def load_registry_entries() -> list[ApiRegistryEntry]:
+def configured_registry_entries(*, settings=None) -> list[ApiRegistryEntry]:
+    """Include recoverable configuration faults when observing an allowed account's connections."""
+    blocked_accounts = load_provider_policy().get("forbidden_provider_accounts", {})
     entries: list[ApiRegistryEntry] = []
-    for item in _raw_registry_items():
-        if validate_registry(items=[item])[0]:
-            continue  # An invalid backup is isolated, never selected as a fallback.
-        entry = _normalize_entry(item)
-        if entry is not None:
+    for item in _raw_registry_items(settings=settings):
+        try:
+            entry = _normalize_entry(item, settings=settings)
+        except (ValueError, TypeError, KeyError):
+            continue
+        if entry is not None and not forbidden_registry_account(entry, blocked_accounts):
             entries.append(entry)
-    return _dedupe_entries(entries)
+    return entries
 
 
-def model_clients_for_scope(scope: str) -> list[dict[str, str]]:
+def load_registry_entries(*, settings=None) -> list[ApiRegistryEntry]:
+    return _dedupe_entries([entry for entry in configured_registry_entries(settings=settings)
+                            if not validate_registry(items=[entry.raw], settings=settings)[0]])
+
+
+def model_clients_for_scope(scope: str, *, settings=None) -> list[dict[str, str]]:
     wanted = _normalize_scope(scope)
     clients: list[dict[str, str]] = []
-    for entry in _entries_for_scope(wanted, family="gemini"):
+    for entry in _entries_for_scope(wanted, family="gemini",settings=settings):
         if entry.family != "gemini" or wanted not in entry.scopes:
             continue
         if not entry.base_url or not entry.api_key:
@@ -190,11 +199,11 @@ def image_provider_physical_identity(name: str) -> dict[str, Any]:
     return {"unresolved_provider": logical_name}
 
 
-def validate_registry(*, items=None) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+def validate_registry(*, items=None,settings=None) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     errors: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
     try:
-        items = _raw_registry_items(include_disabled=True) if items is None else items
+        items = _raw_registry_items(include_disabled=True,settings=settings) if items is None else items
     except (ValueError, OSError) as exc:
         return [{'error': f'api_registry could not be read: {exc}'}], []
     for item in items:
@@ -204,7 +213,7 @@ def validate_registry(*, items=None) -> tuple[list[dict[str, str]], list[dict[st
         if _disabled(item):
             continue
         try:
-            entry = _normalize_entry(item)
+            entry = _normalize_entry(item,settings=settings)
         except (ValueError, TypeError, KeyError):
             errors.append({'error': 'api_registry entry has invalid typed configuration'})
             continue
@@ -267,9 +276,9 @@ def validate_registry(*, items=None) -> tuple[list[dict[str, str]], list[dict[st
             errors.append({"error": f"api_registry {label}: unsupported family '{entry.family}'"})
         if not entry.key_env and not entry.api_key:
             warnings.append({"warning": f"api_registry {label}: no key_env or api_key configured"})
-        if entry.key_env and not os.environ.get(entry.key_env, "").strip():
+        if entry.key_env and not (os.environ if settings is None else settings).get(entry.key_env, "").strip():
             warnings.append({"warning": f"api_registry {label}: token env {entry.key_env} is not set"})
-        if entry.bearer_env and not os.environ.get(entry.bearer_env, "").strip():
+        if entry.bearer_env and not (os.environ if settings is None else settings).get(entry.bearer_env, "").strip():
             warnings.append({"warning": f"api_registry {label}: bearer env {entry.bearer_env} is not set"})
         missing_caps = _missing_required_capabilities(entry)
         if missing_caps:
@@ -285,13 +294,13 @@ def validate_registry(*, items=None) -> tuple[list[dict[str, str]], list[dict[st
     return errors, warnings
 
 
-def _raw_registry_items(*, include_disabled: bool = False) -> list[Any]:
-    raw_env = os.environ.get("AMAZON_FACTORY_API_REGISTRY", "").strip()
+def _raw_registry_items(*, include_disabled: bool = False,settings=None) -> list[Any]:
+    raw_env = (os.environ if settings is None else settings).get("AMAZON_FACTORY_API_REGISTRY", "").strip()
     if raw_env:
         items = _items_from_payload(_loads_json(raw_env))
         return items if include_disabled else [item for item in items if not (isinstance(item, dict) and _disabled(item))]
     items: list[Any] = []
-    for path in _registry_file_paths():
+    for path in _registry_file_paths(settings=settings):
         if not path.is_file():
             raise ValueError(f'Configured API registry file is missing: {path}')
         items.extend(_items_from_payload(_loads_json(path.read_text(encoding="utf-8-sig"))))
@@ -300,9 +309,9 @@ def _raw_registry_items(*, include_disabled: bool = False) -> list[Any]:
     return [item for item in items if not (isinstance(item, dict) and _disabled(item))]
 
 
-def _registry_file_paths() -> list[Path]:
+def _registry_file_paths(*,settings=None) -> list[Path]:
     paths: list[Path] = []
-    raw = os.environ.get("AMAZON_FACTORY_API_REGISTRY_FILE", "").strip()
+    raw = (os.environ if settings is None else settings).get("AMAZON_FACTORY_API_REGISTRY_FILE", "").strip()
     for item in re.split(r"[;\r\n]+", raw):
         item = item.strip()
         if item:
@@ -340,7 +349,7 @@ def _items_from_payload(payload: Any) -> list[Any]:
     return items
 
 
-def _normalize_entry(item: Any) -> ApiRegistryEntry | None:
+def _normalize_entry(item: Any,*,settings=None) -> ApiRegistryEntry | None:
     if not isinstance(item, dict) or _disabled(item):
         return None
     model = str(item.get("model") or "").strip()
@@ -348,7 +357,7 @@ def _normalize_entry(item: Any) -> ApiRegistryEntry | None:
     family = _normalize_family(str(item.get("family") or item.get("kind") or "").strip(), model=model, api_type=api_type)
     scopes = _normalize_scopes(item.get("scope") or item.get("scopes"), family=family, model=model, api_type=api_type)
     base_url_env = str(item.get("base_url_env") or item.get("api_base_env") or "").strip()
-    base_url = str(os.environ.get(base_url_env, "") if base_url_env else item.get("base_url") or "").strip().rstrip("/")
+    base_url = str((os.environ if settings is None else settings).get(base_url_env, "") if base_url_env else item.get("base_url") or "").strip().rstrip("/")
     if not base_url:
         base_url = str(item.get("base_url") or "").strip().rstrip("/")
     url = str(item.get("url") or item.get("endpoint") or "").strip().rstrip("/")
@@ -364,7 +373,7 @@ def _normalize_entry(item: Any) -> ApiRegistryEntry | None:
     key_env = str(item.get("key_env") or item.get("api_key_env") or "").strip()
     api_key = str(item.get("api_key") or item.get("key") or "").strip()
     if key_env and not api_key:
-        api_key = os.environ.get(key_env, "").strip()
+        api_key = (os.environ if settings is None else settings).get(key_env, "").strip()
     bearer_env = str(
         item.get("bearer_env")
         or item.get("bearer_token_env")
@@ -379,7 +388,7 @@ def _normalize_entry(item: Any) -> ApiRegistryEntry | None:
         or ""
     ).strip()
     if bearer_env and not bearer_token:
-        bearer_token = os.environ.get(bearer_env, "").strip()
+        bearer_token = (os.environ if settings is None else settings).get(bearer_env, "").strip()
     protocol = str(item.get("protocol") or item.get("api") or ("gemini" if family == "gemini" else "")).strip().lower()
     name = str(item.get("name") or "").strip()
     if not name:
@@ -494,7 +503,6 @@ def _response_modalities(item: dict[str, Any]) -> list[str]:
 
 REQUIRED_SCOPE_CAPABILITIES: dict[str, set[str]] = {
     "visual_planning": {"vision_input", "json_output", "visual_planning"},
-    "vision_qa": {"vision_input", "json_output", "factual_image_qa"},
     "image_generation": {"image_edit", "reference_image", "square_output"},
 }
 
@@ -571,11 +579,11 @@ def _dedupe_entries(entries: list[ApiRegistryEntry]) -> list[ApiRegistryEntry]:
     return list(physical.values())
 
 
-def _entries_for_scope(scope: str, *, family: str) -> list[ApiRegistryEntry]:
+def _entries_for_scope(scope: str, *, family: str,settings=None) -> list[ApiRegistryEntry]:
     wanted = _normalize_scope(scope)
     entries = sorted((
         entry
-        for entry in load_registry_entries()
+        for entry in load_registry_entries(settings=settings)
         if entry.family == family and wanted in entry.scopes
     ), key=lambda entry: entry.priority, reverse=True)
     unique: list[ApiRegistryEntry] = []

@@ -6,7 +6,6 @@ from typing import Any
 
 from .copy_writer import (
     ITEM_HIGHLIGHT_MAX_COUNT,
-    ITEM_HIGHLIGHT_MIN_COUNT,
     ITEM_HIGHLIGHT_SEPARATOR,
     ITEM_HIGHLIGHT_TOTAL_LIMIT_CHARS,
 )
@@ -21,7 +20,7 @@ def item_highlights_text(copy: dict[str, Any]) -> str:
     if not isinstance(raw, list):
         return ""
     values = [str(value or "").strip() for value in raw if str(value or "").strip()]
-    if not ITEM_HIGHLIGHT_MIN_COUNT <= len(values) <= ITEM_HIGHLIGHT_MAX_COUNT:
+    if len(values) > ITEM_HIGHLIGHT_MAX_COUNT:
         return ""
     text = ITEM_HIGHLIGHT_SEPARATOR.join(values)
     return text if len(text) < ITEM_HIGHLIGHT_TOTAL_LIMIT_CHARS else ""
@@ -85,7 +84,6 @@ def compile_field_plan(
     labels: dict[str, str],
     aliases: dict[str, list[str]],
     allowed_values: dict[str, list[str]] | None = None,
-    semantic_hints: dict[str, list[str]] | None = None,
     semantic_values: dict[str, Any],
     images: dict[str, Any],
     image_fields: dict[str, str],
@@ -97,7 +95,6 @@ def compile_field_plan(
     sources: dict[str, str] = {}
     invalid_candidates: dict[str, str] = {}
     allowed_values = allowed_values or {}
-    semantic_hints = semantic_hints or {}
     for alias, value in semantic_values.items():
         legal = _legal_template_value(
             fields,
@@ -106,7 +103,6 @@ def compile_field_plan(
             allowed_values,
             str(alias),
             value,
-            hints=semantic_hints.get(str(alias)),
         )
         _record_invalid_candidate(
             invalid_candidates, fields, labels, aliases, allowed_values, str(alias), value, legal
@@ -142,6 +138,31 @@ def compile_field_plan(
         if field and field in fields:
             values[field] = url
             sources[field] = f"release:image:other{index}"
+    from .status import input_revision_id
+    from .template_conditions import row_applicability
+    row_context = dict(row_context or {})
+    workbook_applies = row_applicability(row_context.get('workbook_conditions'), values)
+    binding_context = {key: row_context.get(key) for key in (
+        'row_type','variation_theme','gtin_exempt','contains_battery','batteries_required',
+        'battery_requirement_conflict','dangerous_goods','package_level','use_default_shipping')}
+    fact_revisions = {field: input_revision_id({
+        'field':field,'value':values.get(field),'attempted_value':invalid_candidates.get(field),
+        'applicability':workbook_applies.get(field),'context':binding_context,
+        'source_conflict':row_context.get('source_conflict_values',{}).get(field),
+    }) for field in fields}
+    row_context['conditional_dispositions'] = bound_template_dispositions(
+        row_context.get('conditional_records'), template_sha256=row_context.get('template_sha256',''),
+        sku=row_context.get('sku',''), product_type=row_context.get('product_type',''), facts_revisions=fact_revisions)
+    declarations = {field:record for field,record in row_context['conditional_dispositions'].items() if 'value' in record}
+    for field,record in declarations.items():
+        if field in (pending_fields or {}):raise ValueError('A template declaration cannot replace an unfinished upstream stage')
+        value=_legal_template_value(fields,labels,aliases,allowed_values,field,record['value'])
+        if values.get(field) and values[field]!=value:
+            raise ValueError('Template declaration contradicts an existing sourced value: '+field)
+        if not value:invalid_candidates[field]=record['value']
+        else:
+            values[field]=value;sources[field]='operator:'+record['source']+': '+record['reason']
+    row_context={**(row_context or {}),'source_field_conflicts':set((row_context or {}).get('source_field_conflicts',()))-set(declarations)}
     decisions = compile_field_decisions(
         fields=fields,
         labels=labels,
@@ -154,6 +175,8 @@ def compile_field_plan(
         invalid_candidates=invalid_candidates,
         pending_fields=pending_fields,
     )
+    for decision in decisions:
+        decision['facts_revision'] = fact_revisions[decision['field']]
     return {"field_values": values, "field_sources": sources, "field_decisions": decisions}
 
 
@@ -173,7 +196,7 @@ def compile_field_requirements(
     }
     submit_ready = str(template_mode or "").strip().casefold() == "submit_ready"
     factory_requirements = {
-        "item_highlight": ("Required", "Child"),
+        "item_highlight": ("Optional", "Child"),
         "brand": ("Required", ""),
         "manufacturer": ("Required", ""),
         "item_type_keyword": ("Required", ""),
@@ -232,7 +255,7 @@ def compile_field_coverage(
     business_required = [row for row in missing_required if row.get("requirement_source") == "factory"]
     invalid_values = [
         row for row in decisions
-        if row.get("validation_status") in {"invalid_allowed_value", "invalid_numeric"}
+        if row.get("validation_status") in {"invalid_allowed_value", "invalid_numeric", "invalid_identifier"}
     ]
     optional_invalid_values = [
         row for row in decisions
@@ -252,6 +275,7 @@ def compile_field_coverage(
         "required_field_count": len(required_fields),
         "unfilled_required_field_count": len(missing_required),
         "unfilled_required_fields": missing_required,
+        "delivery_blank_fields": [row for row in decisions if row.get("validation_status") == "delivery_blank"],
         "business_required_missing_count": len(business_required),
         "business_required_missing": business_required,
         "invalid_value_count": len(invalid_values),
@@ -298,6 +322,8 @@ def compile_field_decisions(
     decisions: list[dict[str, Any]] = []
     from .template_conditions import row_applicability
     row_context = {**row_context, 'workbook_applies': row_applicability(row_context.get('workbook_conditions'), values)}
+    identifier = resolve_field(fields, labels, aliases, "product_id")
+    identifier_type = resolve_field(fields, labels, aliases, "product_id_type")
     candidates = set(values) | set(invalid_candidates) | set(requirement_by_field)
     for field in sorted(candidates, key=lambda name: fields.get(name, 10_000)):
         meta = requirement_by_field.get(field, {})
@@ -325,10 +351,13 @@ def compile_field_decisions(
             active = field in values or field in invalid_candidates
             activation_reason = "value_supplied" if active else "optional"
         disposition = (row_context.get('conditional_dispositions') or {}).get(field)
-        if disposition and scope_active and not battery_conflict and required_kind == 'conditionally_required':
+        if disposition and 'applicable' in disposition and scope_active and not battery_conflict and required_kind == 'conditionally_required':
             if active is not None and active is not disposition['applicable']:
                 raise ValueError(f'Conditional disposition contradicts current facts: {field}')
             active, activation_reason = disposition['applicable'], f"operational:{disposition['source']}: {disposition['reason']}"
+        if disposition and 'value' in disposition and scope_active and not battery_conflict:
+            if active is False:raise ValueError('A declared value contradicts an inapplicable field: '+field)
+            active,activation_reason=True,'operator_value:'+disposition['source']
         value = str(values.get(field) or "")
         attempted = str(invalid_candidates.get(field) or "")
         unknown_conditional = required_kind == "conditionally_required" and active is None
@@ -358,6 +387,14 @@ def compile_field_decisions(
                 if required_kind == "optional"
                 else "invalid_allowed_value"
             )
+        elif value and field == identifier:
+            from .job import JobError, product_identifier_key
+            try:
+                product_identifier_key(values.get(identifier_type), value)
+            except JobError as exc:
+                validation, activation_reason = "invalid_identifier", str(exc)
+            else:
+                validation = "pass"
         elif value and field_expects_number(field) and not looks_numeric(value, field=field):
             validation = "invalid_numeric"
         else:
@@ -421,7 +458,7 @@ def allowed_values_for_alias(
     return list(dict.fromkeys(values))
 
 
-def select_allowed_value(preferred: Any, allowed_values: list[str], *, hints: list[str] | None = None) -> str:
+def select_allowed_value(preferred: Any, allowed_values: list[str]) -> str:
     preferred_text = str(preferred or "").strip()
     allowed = [str(item or "").strip() for item in allowed_values if str(item or "").strip()]
     if not allowed:
@@ -429,14 +466,6 @@ def select_allowed_value(preferred: Any, allowed_values: list[str], *, hints: li
     for item in allowed:
         if item.casefold() == preferred_text.casefold():
             return item
-    for hint in hints or []:
-        hint_tokens = _allowed_match_tokens(hint)
-        if len(hint_tokens) < 2:
-            continue
-        for item in allowed:
-            item_tokens = _allowed_match_tokens(item)
-            if hint_tokens.issubset(item_tokens) or item_tokens.issubset(hint_tokens):
-                return item
     return ""
 
 
@@ -447,8 +476,6 @@ def _legal_template_value(
     allowed_values: dict[str, list[str]],
     alias: str,
     value: Any,
-    *,
-    hints: list[str] | None = None,
 ) -> Any:
     allowed = allowed_values_for_alias(allowed_values, fields, labels, aliases, alias)
     if not allowed:
@@ -456,16 +483,21 @@ def _legal_template_value(
     equivalent = _known_enum_value(alias, value, allowed)
     if equivalent:
         return equivalent
-    if alias in {'variation_theme','required_product_compliance_certificate','condition','color_map',
-                 'material','recommended_uses','included_component'} or alias in fields:
-        return select_allowed_value(value, allowed)
-    return select_allowed_value(value, allowed, hints=[*_value_hints(value), *(hints or [])])
+    return select_allowed_value(value, allowed)
 
 
 def _known_enum_value(alias: str, value: Any, allowed: list[str]) -> str:
     token = _norm(_string_value(value))
-    if alias in {'batteries_required','batteries_included','contains_battery','is_fragile'}:
+    if alias == 'size':
+        if exact := select_allowed_value(value, allowed):
+            return exact
+        groups = ({'queen', 'queenusstandard'}, {'king', 'kingusstandard'})
+    elif alias in {'batteries_required','batteries_included','contains_battery','is_fragile','assembly_required'}:
         groups=({'yes','true','1'},{'no','false','0'})
+    elif alias=='occasion_type':
+        groups=({'wedding','weddings','weddingengagement','weddingandengagement'},)
+    elif alias.startswith('included_component'):
+        groups=({'usermanual','userguide','installationmanual','instructionmanual','instructions','guidebook'},)
     else:
         groups = {
         "inventory_available": (
@@ -476,6 +508,7 @@ def _known_enum_value(alias: str, value: Any, allowed: list[str]) -> str:
             {"china", "cn", "chn", "peoplesrepublicofchina", "prc"},
         ),
         'fulfillment': ({'fbm','default','merchantfulfilled','sellerfulfilled','fulfillmentbymerchantdefault'},),
+        'record_action': ({'defaultcreateorreplace','createorreplace','createorreplacefullupdate'},),
         }.get(alias, ())
     for group in groups:
         if token in group:
@@ -516,8 +549,8 @@ def _conditional_activation(
     row_type = str(row_context.get("row_type") or "")
     theme = str(row_context.get("variation_theme") or "").upper()
     if "parent_sku_relationship" in name:
-        return row_type == "Child", "child_relationship" if row_type == "Child" else "parent_row"
-    variation_fields = set(fields_for_alias(fields, labels, aliases, "variation_theme"))
+        return row_type == "Child" and bool(theme), "child_relationship" if theme and row_type == "Child" else "no_child_relationship"
+    variation_fields = set(fields_for_alias(fields, labels, aliases, "variation_theme") + fields_for_alias(fields, labels, aliases, "parentage"))
     if field in variation_fields:
         return bool(theme), "variation_family" if theme else "no_variation_theme"
     product_id_fields = set(fields_for_alias(fields, labels, aliases, "product_id"))
@@ -580,19 +613,21 @@ def _conditional_activation(
     return None, "activation_unknown"
 
 
-def bound_conditional_dispositions(records, *, template_sha256, sku, product_type, facts_revision, fields):
+def bound_template_dispositions(records, *, template_sha256, sku, product_type, facts_revisions):
     """Consume explicit evidence in the existing template field authority, bound to this SKU/revision."""
     if records is None: return {}
     if not isinstance(records, list): raise ValueError('conditional_dispositions must be a list')
     bound = {}
-    keys = {'template_sha256','sku','product_type','facts_revision','field','applicable','reason','source'}
+    keys = {'template_sha256','sku','product_type','facts_revision','field','reason','source'}
     for record in records:
-        if (not isinstance(record,dict) or set(record) != keys or type(record['applicable']) is not bool
-                or any(not isinstance(record[k],str) or not record[k].strip() for k in keys-{'applicable'})):
-            raise ValueError('Conditional disposition requires a concrete field, applicability, reason and source')
+        if (not isinstance(record,dict) or set(record) not in (keys|{'applicable'},keys|{'value'})
+                or any(not isinstance(record[k],str) or not record[k].strip() for k in keys)
+                or ('applicable' in record and type(record['applicable']) is not bool)
+                or ('value' in record and (not isinstance(record['value'],str) or not record['value'].strip()))):
+            raise ValueError('Template disposition needs a bound field, either applicability or a value, reason and source')
         if record['sku'] != sku: continue
         if (record['template_sha256'] != template_sha256 or record['product_type'] != product_type
-                or record['facts_revision'] != facts_revision or record['field'] not in fields):
+                or record['facts_revision'] != facts_revisions.get(record['field'])):
             raise ValueError(f"Conditional disposition is stale or not applicable to this template/SKU: {record['field']}")
         if record['field'] in bound: raise ValueError(f"Duplicate conditional disposition: {record['field']}")
         bound[record['field']] = record
@@ -605,14 +640,23 @@ def group_field_blockers(rows):
     for row in rows:
         for decision in row.get('field_decisions',[]):
             status=decision['validation_status']
-            if status in {'pass','awaiting_upstream'} or status.startswith('optional_'):continue
+            if status in {'pass','awaiting_upstream','delivery_blank'} or status.startswith('optional_'):continue
             reason=decision.get('activation_reason','')
             field=decision['field'];root=re.split(r'[\[#]',field,1)[0]
-            owner='template_rule' if reason=='activation_unknown' else 'business_or_product_evidence'
+            business={'list_price','purchasable_offer','fulfillment_availability','country_of_origin',
+                'supplier_declared_dg_hz_regulation','batteries_required','is_fragile','required_product_compliance_certificate',
+                'model_name','model_number','part_number'}
+            owner=('template_rule' if reason=='activation_unknown' else 'template_mapping' if decision.get('attempted_value')
+                   else 'business_evidence' if root in business else 'product_evidence')
             key=(status,reason,root if reason=='activation_unknown' or status!='conditional_risk' else reason)
             group=groups.setdefault(key,{'status':status,'reason_code':reason,'owner':owner,'subject':key[2],
-                'action':'provide_scoped_rule_evidence' if owner=='template_rule' else 'provide_or_correct_bound_facts','affected':[]})
-            group['affected'].append({'sku':row.get('sku',''),'row_type':row.get('row_type',''),'field':field,'label':decision.get('label','')})
+                  'action':{'template_rule':'provide_scoped_rule_evidence','template_mapping':'inspect_source_to_template_enum',
+                            'business_evidence':'provide_bound_business_value','product_evidence':'provide_bound_product_fact'}[owner],
+                  'affected':[]})
+            group['affected'].append({'sku':row.get('sku',''),'row_type':row.get('row_type',''),'field':field,
+                'label':decision.get('label',''),'attempted_value':decision.get('attempted_value',''),
+                'facts_revision':decision.get('facts_revision',''),
+                'requirement_source':decision.get('requirement_source','')})
     return list(groups.values())
 
 
@@ -669,26 +713,8 @@ def _value_allowed(value: Any, allowed: list[str]) -> bool:
     return not needle or any(re.sub(r"\s+", " ", str(item or "")).strip().casefold() == needle for item in allowed)
 
 
-def _value_hints(value: Any) -> list[str]:
-    if isinstance(value, dict):
-        values = value.values()
-    elif isinstance(value, (list, tuple, set)):
-        values = value
-    else:
-        values = [value]
-    hints: list[str] = []
-    for item in values:
-        text = str(item or "").strip()
-        if not text:
-            continue
-        hints.append(text)
-        hints.extend(part for part in re.split(r"[^A-Za-z0-9]+", text) if len(part) > 2)
-    return list(dict.fromkeys(hints))
-
-
-def fit_template_image_slots(others: list[dict[str, str]], *, required_counts: dict[str, int], limit: int = 8) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    minima = {role: count for role, count in required_counts.items() if role != 'main'}
-    if sum(minima.values()) > limit:
+def fit_template_image_slots(others: list[dict[str, str]], *, limit: int = 8) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    if sum(row.get('required_slot') is True for row in others) > limit:
         raise ValueError('Template image capacity is smaller than required role coverage')
     kept = list(others)
     omitted: list[dict[str, str]] = []
@@ -697,8 +723,7 @@ def fit_template_image_slots(others: list[dict[str, str]], *, required_counts: d
             if len(kept) <= limit:
                 break
             role = str(kept[index].get('role') or '').split('_', 1)[0]
-            count = sum(str(row.get('role') or '').split('_', 1)[0] == role for row in kept)
-            if (not prefix or role == prefix) and count > minima.get(role, 0):
+            if (not prefix or role == prefix) and not kept[index].get('required_slot'):
                 omitted.insert(0, kept.pop(index))
     return kept, omitted
 
@@ -740,14 +765,6 @@ def _string_value(value: Any) -> str:
 
 def _norm(value: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(value or "").casefold())
-
-
-def _allowed_match_tokens(value: Any) -> set[str]:
-    return {
-        token
-        for token in re.findall(r"[a-z0-9]+", str(value or "").casefold())
-        if len(token) > 1
-    }
 
 
 def _validation_values(workbook: Any, formula: Any, product_type: str) -> list[str]:

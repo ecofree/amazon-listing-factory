@@ -98,7 +98,8 @@ def publish_staged_imagegen_output(staging_path: Path, output_path: Path) -> Non
         raise ImageArtifactContractError(f"Immutable image artifact already exists: {output_path}")
     if not staging_path.is_file():
         raise ImageArtifactContractError(f"Staged image artifact is missing: {staging_path}")
-    os.replace(staging_path, output_path)
+    from .io import replace_file_with_retries
+    replace_file_with_retries(staging_path, output_path, activation=True)
 
 
 def provider_model(provider: str) -> str:
@@ -115,9 +116,21 @@ def replace_output(path: Path, data: bytes) -> None:
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
-        os.link(temp, path)
+            handle.flush();os.fsync(handle.fileno())
+        from .batch_ledger import activation_guard
+        from .io import install_file_exclusively
+        with activation_guard(path, activation=False):
+            install_file_exclusively(temp, path)
     finally:
         temp.unlink(missing_ok=True)
+
+
+# Successful pixel checks depend only on the bytes and these process-local limits.
+# Retain digests, never decoded pixels. Every invocation still reads the current file.
+from collections import deque
+from threading import Lock
+_checked_outputs = deque(maxlen=512)
+_checked_lock = Lock()
 
 
 def assert_image_output(path: Path) -> None:
@@ -126,9 +139,16 @@ def assert_image_output(path: Path) -> None:
     try:
         from PIL import Image
 
-        with Image.open(path) as image:
+        from io import BytesIO
+        from hashlib import sha256
+        with path.open('rb') as handle:data=handle.read(IMAGE_OUTPUT_MAX_BYTES+1)
+        if len(data)>IMAGE_OUTPUT_MAX_BYTES:raise ImageGenerationError(f'Generated image exceeds byte limit: {path}')
+        key=(sha256(data).digest(),IMAGE_OUTPUT_MAX_DIMENSION,IMAGE_OUTPUT_MAX_PIXELS)
+        with _checked_lock:
+            if key in _checked_outputs:return
+        with Image.open(BytesIO(data)) as image:
             image.verify()
-        with Image.open(path) as image:
+        with Image.open(BytesIO(data)) as image:
             width, height = image.size
             if max(width, height) > IMAGE_OUTPUT_MAX_DIMENSION or width * height > IMAGE_OUTPUT_MAX_PIXELS:
                 raise ImageGenerationError(f'Generated image exceeds pixel limit: {path}')
@@ -139,6 +159,7 @@ def assert_image_output(path: Path) -> None:
             raise ImageGenerationError(f"Generated image must be square: {path}: {width}x{height}")
         if all(low == high for low, high in extrema):
             raise ImageGenerationError(f"Generated image is solid color: {path}")
+        with _checked_lock:_checked_outputs.append(key)
     except ImageGenerationError:
         raise
     except Exception as exc:

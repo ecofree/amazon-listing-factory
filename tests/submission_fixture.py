@@ -14,9 +14,11 @@ def verify_submission_boundaries(test):
     from tests.workspace_fixture import enroll_test_workspace
     with TemporaryDirectory() as tmp,ExitStack() as stack:
         root=Path(tmp);ledger=BatchLedger(root/'ledger.sqlite')
-        ledger.create(policy={'workers':1,'max_paid_calls':4,'fee_mode':'count_only_trial'},source_revision='fixture')
+        ledger.create(policy={'workers':1},source_revision='fixture')
         enroll_test_workspace(SimpleNamespace(enterContext=stack.enter_context),ledger)
         row=ledger.enqueue({'seed_asin':'B000000001','seller_id':'fixture'},root);ledger.initialized(row['id']);worker=ledger.claim(ttl=60)
+        import os,psutil
+        ledger.attach_process(worker,os.getpid(),psutil.Process().create_time())
         stack.enter_context(patch.dict('os.environ',{'FACTORY_BATCH_DB':str(ledger.path),'FACTORY_BATCH_JOB':row['id'],'FACTORY_BATCH_LEASE':worker['lease']}))
         calls=[]
         def before_wire():
@@ -56,31 +58,60 @@ def verify_submission_boundaries(test):
 
 
 def verify_connect_failure_trace(test):
+    from tests.offline_guard import mock_transport_loop
     from core import service_response as service
-    from core.vision_gemini_client import _post_json_preserve_redirects
+    from core.vision_gemini_client import _post_json_once
     from core.io import read_json
-    import anyio._backends._asyncio
-    import httpcore._backends.anyio
+    import os
     import httpcore
-    async def unavailable_tcp(*args,**kwargs):raise httpcore.ConnectError('Synthetic TCP connector refusal')
-    # HTTPX/httpcore generate their actual trace. Only the TCP connector is fake.
-    with TemporaryDirectory() as tmp,patch('httpcore._backends.anyio.AnyIOBackend.connect_tcp',side_effect=unavailable_tcp):
-        url='http://127.0.0.1:9/'
+    from httpcore._backends.auto import AutoBackend
+    class Wire:
+        tls=False
+        async def write(self, buffer, **kw):writes.extend(buffer)
+        async def read(self, *args, **kw):
+            if self.tls:raise httpcore.ReadError('interrupted after POST')
+            return b'HTTP/1.1 200 Connection established\r\n\r\n'
+        async def aclose(self):pass
+        async def start_tls(self, *args, **kw):
+            if failure=='tls':raise httpcore.ConnectError('handshake failed')
+            self.tls=True
+            return self
+        def get_extra_info(self, name):return None
+    async def connect(*args,**kwargs):
+        if failure=='tcp':raise httpcore.ConnectError('connector refusal')
+        return Wire()
+    with mock_transport_loop(), TemporaryDirectory() as tmp, patch.object(AutoBackend,'connect_tcp',connect):
+        url='https://test.invalid/'
+        for proxy in (False,True):
+            env={k:v for k,v in os.environ.items() if not k.lower().endswith('proxy')}
+            env.update({'HTTPS_PROXY':'http://proxy.invalid:8080'} if proxy else {'NO_PROXY':'*'})
+            for failure in ('tcp','tls','after_post'):
+                sent=failure=='after_post'
+                audit={};events=[];writes=bytearray()
+                with test.subTest(proxy=proxy,failed=failure),patch.dict(os.environ,env,clear=True),service.request_admission_scope(tmp):
+                    with test.assertRaises(OSError if sent else service.RequestNotSent):
+                        _post_json_once(url,b'only-post-body',{},timeout_seconds=2,audit=audit,
+                                        checkpoint=lambda stage,*_:events.append(stage))
+                    test.assertEqual(proxy and failure!='tcp',b'CONNECT ' in writes)
+                    test.assertEqual(sent,b'only-post-body' in writes)
+                    test.assertEqual(int(sent),events.count('uploaded'))
+                    test.assertEqual('unknown' if sent else 'not_sent',audit['request_outcome'])
+        failure='tcp'
         root=Path(tmp);audit={};attempts=[]
         def connect_failure():
             service.current_request_admission()['admitted']=True
             attempts.append('connect')
-            return _post_json_preserve_redirects(url,{}, {},timeout_seconds=2,audit=audit).encode()
+            return _post_json_once(url,{}, {},timeout_seconds=2,audit=audit).encode()
         with test.assertRaises(service.RequestNotSent):
-            service.perform_request(root,['qa:A'],{'operation':'qa'},connect_failure)
-        record=next(read_json(p) for p in root.glob('*.json') if read_json(p)['owners']==['qa:A'])
-        test.assertTrue(record['known_not_executed']);test.assertTrue(record['budget_admitted'])
+            service.perform_request(root,['observation:A'],{'operation':'observation'},connect_failure)
+        record=next(read_json(p) for p in root.glob('*.json') if read_json(p)['owners']==['observation:A'])
+        test.assertTrue(record['known_not_executed']);test.assertTrue(record['request_registered'])
         test.assertEqual('connect_failed_before_headers',audit['submission_proof'])
         def after_prior_post():
             service.start_submission()  # Earlier POST boundary in this same owner, not a new request.
             return connect_failure()
         with test.assertRaises(service.ServiceOutcomeUnknown):
-            service.perform_request(root,['qa:B'],{'operation':'qa'},after_prior_post)
+            service.perform_request(root,['observation:B'],{'operation':'observation'},after_prior_post)
         with test.assertRaises(service.ServiceOutcomeUnknown):
-            service.perform_request(root,['qa:B'],{'operation':'changed'},connect_failure)
+            service.perform_request(root,['observation:B'],{'operation':'changed'},connect_failure)
         test.assertEqual(2,len(attempts))

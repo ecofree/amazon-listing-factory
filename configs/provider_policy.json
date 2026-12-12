@@ -1,20 +1,27 @@
 {
+  "forbidden_provider_accounts": {
+    "modelshare": [
+      "26f2887db1f8e6e83237a381aff0d03ba72b67ed509c954e627f05594a2a283d"
+    ]
+  },
   "image_generation": {
-    "forbidden_image_providers": ["lz_token_gpt_image_2"],
-    "max_parallel_provider_jobs": 4,
-    "unknown_result_policy": {
-      "max_replacements": 3
-    },
+    "forbidden_image_providers": [
+      "lz_token_gpt_image_2"
+    ],
+    "max_parallel_provider_jobs": 8,
     "require_true_image_to_image": true,
     "forbid_local_final_compositing": true
   },
   "vision_analysis": {
     "provider": "gemini",
     "default_model": "gemini-3.5-flash",
-    "role": "composition_scene_soft_furnishing_lighting_and_visual_qa"
+    "role": "composition_scene_soft_furnishing_and_lighting"
   },
   "copy_polish": {
     "provider": "deepseek",
     "role": "objective_title_bullets_description_polish"
+  },
+  "retired_route_config_revisions": {
+    "2fc6ca8403a397a5557d02cf39c995e798187b49b146bbe3c1c098aa9c0ef099": "5c976d1194822764f90ffdb5fc910033b51e48998d993086dd3c8313784256d4"
   }
 }

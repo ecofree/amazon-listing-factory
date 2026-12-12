@@ -8,10 +8,10 @@
 - 新建工作区默认paused，未完成显式既有消费约束登记时不能派工／付费。
 - 配置固定绑定本次已审计的15账本清单及SHA。`reconcile-workspace`只读这些准确原文件、导入原准入约束；不扫描job目录，不清零旧费用，不认定实扣金额。
 - 每条旧job必须明确映射seller_id、listing_intent、purpose、reason，不能用品牌猜商家、把production=false自动猜成诊断。
-- `adopt-prior-order`只能登记**同一原工作目录**；多个原目录归属不清则拒绝，不自动合并／迁移。它保留原回执和planning allowance，把原准入绑定原订单，并保守承接旧派工次数／时间上界。真实采用前必须另获准确写入授权。
-- 对真实旧订单，原无法确认的时间不能算零；保守上界可能导致时间额度不足，必须另行明确处理，不通过新lease或新job绕过。
-- 价格上限必须有币种和依据。没有金额上限时，非零请求额度必须明确`fee_mode=count_only_trial`，不等于长期货币受控；已有未定价消费会阻止声称完整货币受控。
-- 除原fetch/copy/OCR/planning/image/QA，存储GET/PUT也经过准入。需要相应`storage_get`／`storage_put`上限和依据。请求预占不等于实扣，供应商账单仍须对账。
+- `adopt-prior-order`只能登记**同一原工作目录**；多个原目录归属不清则拒绝，不自动合并／迁移。它保留原回执和规划请求记录，把原准入绑定原订单，并保守承接旧派工次数／时间上界。真实采用前必须另获准确写入授权。
+- 账本累计实际运行时间。每个 worker 租约有独立到期时间，订单可使用新的租约接续。
+- 创建订单只需要任务和商品输入。金额、请求总数和图位次数均无需配置。
+- 抓取、文案、OCR、规划、生图和存储操作按原回执登记请求；可选单价仅用于估算。实际扣费以供应商账单为准。
 
 ## 接口（示意，禁止盲目在当前真实批次运行）
 
@@ -25,12 +25,12 @@
 |`batch adopt-prior-order --existing-job <准确原目录> --input <执行spec> --expected-revision <原job.json SHA> --decision-id ... --reason ...`|同目录原订单接续登记；不复制、重置或批准unknown|
 |`batch rebind-source --expected-revision <旧源码SHA> --decision-id ... --reason ...`|暂停、无在跑worker时显式切源码版本，不新建费用域|
 |`batch revise-order --order-id ... --input <完整执行spec> --expected-revision <原spec身份SHA> --decision-id ... --reason ...`|不改业务身份的显式执行修订，计数继续累积|
-|`batch authorize-budget --input <完整新policy> --expected-revision <原policy身份SHA> --decision-id ... --reason ...`|单独的明确预算授权；不是重试、分组或风险接受的副作用|
+| `batch configure-dispatch --input <worker设置> --expected-revision <原设置身份SHA> --decision-id ... --reason ...` | 调整并发、租约或指定原回执的恢复授权 |
 |`batch run`|常驻等待决定；不是队列空了即退出|
 |`batch run --drain`|明确的一次性排空模式|
 |`batch pause` / `batch resume`|停止／恢复新准入；pause不代表已提交调用取消且零消费|
 |`batch serve`|仅本地界面，不暗中启动worker|
-|`batch serve --dispatch`|明确同时托管原dispatcher；仍须工作区/预算/业务门通过|
+|`batch serve --dispatch`|明确同时托管原dispatcher；仍须工作区和业务条件通过|
 
 OS服务、自动启动、对外通知均未安装或更改。后台进程真实部署与最终长跑验收另行安排。
 
@@ -53,9 +53,9 @@ OS服务、自动启动、对外通知均未安装或更改。后台进程真实
 ## 异常处置与规划
 
 - 页面展示原receipt、SHA、unknown影响范围、旧错误与当前问题、模板根因分组，不把所有role概括成同一种失败。
-- 具体重发风险／补planning次数需要明确勾选和依据；操作本身不发请求，后续常驻worker可能在原订单预算内接续。
+- 重发未知请求需针对原回执记录处置依据。该操作只登记决定，随后由原订单的 worker 执行。
 - 已过期、已消费或无法关联原消费的旧授权不能直接借用；新的授权不增加工作区金额cap。
-- `grant-planning`和`adopt-planning-proposal`分别调用现有journal／规划authority，替代退休脚本中仅仍有效的维护动作。
+- `adopt-planning-proposal` 可以沿用已经保存的规划决定；`planning-status` 可查看原请求及其回执状态。
 - `scripts/planning_cutover.py`及旧V19转换器已经删除。旧schema/unfinished conversion marker只阻塞，不自动转成当前合同。
 - 取消仅适用于未运行订单，不退款、不删除请求记录；活跃任务先暂停并等待收尾。
 - 同decision重复回调返回原结果；如果进程在authority写入后、动作回执写入前中断，重复动作不再次执行，dispatcher可从有限authority revision补接续；界面会提示待核对，不伪报动作成功。
@@ -64,7 +64,7 @@ OS服务、自动启动、对外通知均未安装或更改。后台进程真实
 
 - 只读页面不GET供应商／对象存储，不每5秒重读全部图片ZIP。
 - `校验并下载归档`验证不可变归档本身，不要求原配置／源码存在；`检查当前资格`另查当前事实、决定、业务有效期及URL验证窗口。
-- 存储PUT只有一次物理尝试；丢结果保留原回执，先用有界GET确认目标字节。明确404/410或完整内容不符才可按原预算恢复发布，未知不盲重发。
+- 存储PUT只有一次物理尝试；丢结果保留原回执，先用有界GET确认目标字节。明确404/410或完整内容不符才可在原订单恢复发布，未知不盲重发。
 - `只刷新发布和模板`单独授权后仅调度这两个既有阶段，不调用图片生成。
 - 正式工作簿只以job/template产物为权威，不再依赖共享Final_templates副本；历史导出文件未清理。
 - 包含实际使用的原图、原始native输出、当前task/candidate、QA回执集合、业务/模板/文案/发布证据及SHA；敏感键和上传凭据不进包。归档不是供应商账单副本，也不代表URL永久可用。

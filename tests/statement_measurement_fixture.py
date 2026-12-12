@@ -9,17 +9,15 @@ from io import StringIO
 def verify_statement_measurements(test,*,annotation_mode='text_only'):
     test.assertIsNotNone(importlib.util.find_spec('core.measurement_sources'),'A typed statement source needs the existing measurement authority, not fake image measurements')
     from core.measurement_sources import configure_statement_measurements,measurement_authority
-    from tests.test_image_branch_v1 import classified_workspace,_Plugin,_family,_planner_payload,_fixture_observation
+    from tests.test_image_branch_v1 import classified_workspace,_Plugin,_family,_planner_payload,gallery_ocr
     from tests.current_image_contract_fixture import planner_wire
-    from tests.test_visual_flow_contract import draft,protect
+    from tests.test_visual_flow_contract import draft
     from core import visual_design_kit as kits
     from core.final_source_intents import build_final_source_intents,read_final_source_intents
     from core.image_tasks import build_image_tasks
     from core.image_prompt_compiler import build_image_prompts
-    from core.visual_semantics import source_fact_records
     from core.io import write_json,read_json,file_sha256
     from core.status import input_revision_id
-    from core import image_qa
     with classified_workspace() as (job,_),ExitStack() as stack:
         family=_family();child=family['family']['children'][0];asin=child['asin']
         child['specs']['item_depth']='8 in'
@@ -31,13 +29,9 @@ def verify_statement_measurements(test,*,annotation_mode='text_only'):
             'image_root':str(job/'images'),'r2_prefix':'fixture','design_inputs':{'brand_brief':{},'references':[]}})
         for module in ('core.product_family','core.final_source_intents','core.visual_design_kit','core.image_tasks'):
             stack.enter_context(patch(module+'.read_product_family',return_value=family))
-        def observe(job,child,sources,**kwargs):
-            rows=_fixture_observation(job,child,sources,**kwargs)
-            for row in rows.values():row['child_facts_revision_id']=input_revision_id(source_fact_records(child))
-            size=rows.get('source_03')
-            if size:size.update(role_guess='scene',has_dimension_lines=False,measurements=[],visible_numbers_or_units=[],text_observations=[],reference_purposes=['feature'])
-            return rows
-        with patch('core.final_source_intents.observe_child_sources',side_effect=observe):
+        def ocr(path,**kwargs):
+            return gallery_ocr(2 if path.stem.endswith('_02') else 0)
+        with patch('core.final_source_intents.ocr_evidence_for_image',side_effect=ocr):
             test.assertFalse(build_final_source_intents(job_dir=job,plugin=_Plugin())['failures'])
         intents=read_final_source_intents(job,plugin=_Plugin())
         test.assertTrue(all(not row['measurements'] for row in intents))
@@ -47,7 +41,7 @@ def verify_statement_measurements(test,*,annotation_mode='text_only'):
             test.assertIn('Follow their annotation_mode',prompt)
             test.assertNotIn('no calibrated endpoints, dimension arrows',prompt)
             text=json.dumps(planner_wire(initial_plan));observer=kw['attempt_observer']
-            observer({'event':'request_budget','physical_request_count':1});observer({'status':'success','provider':'fixture','model':'fixture','response_text':text});return text
+            observer({'event':'request_count','physical_request_count':1});observer({'status':'success','provider':'fixture','model':'fixture','response_text':text});return text
         with patch.object(kits,'gemini_stream_generate',side_effect=initial_pending),patch('core.planning_feedback.gemini_stream_generate',side_effect=AssertionError('Missing evidence cannot buy a retry')):
             first=kits.build_visual_design_kits(job_dir=job,plugin=_Plugin(),workers=1)['tasks'][0]
         test.assertEqual('pending',next(b for b in first['image_briefs'] if b['role']=='size')['status'])
@@ -145,7 +139,7 @@ def verify_statement_measurements(test,*,annotation_mode='text_only'):
             with test.assertRaises(ValueError):_statement_quantity(invalid)
         size=draft('size');size['image_direction'].update(product_sources=['source_00'],measurement_ids=[statement['id']],environment_mode='graphic_canvas',
             visual_goal='Show the declared cabinet depth as standalone text beside the unchanged product photograph.')
-        size['display_copy']={'title':None,'labels':[]};size['region_intent']['targets']=protect()['targets']
+        size['display_copy']={'title':None,'labels':[]};size['retained_object_ids']=['product']
         def supply(prompt,images,**kw):
             from tests.test_visual_flow_contract import feedback_payload
             payload=feedback_payload(prompt);test.assertEqual(['size'],payload['required_roles'])
@@ -177,37 +171,7 @@ def verify_statement_measurements(test,*,annotation_mode='text_only'):
             test.assertEqual('8"',group['render_text'])
         test.assertNotIn('Place each label and arrow on its measured object',prompt)
         test.assertIn(group['render_text'],task['renderable_text_contract']['strings'])
-        required=image_qa._factual_checks(task,{'revision_mode':'initial'})
-        test.assertIn('dimension_accuracy',required)
-        rows=[{'check':name,'status':'pass','candidate_observation':'Synthetic candidate observation for this check.',
-               'reference_observation':'Synthetic same-child reference comparison for this check.',
-               'source_ids':['source_00'],'reason':'Synthetic factual fixture only, not real image acceptance.'} for name in required]
-        with test.assertRaises(ValueError):image_qa._parse_factual_gates(json.dumps({'checks':rows}),required,{'source_00'},statement_ids={statement['id']})
-        next(r for r in rows if r['check']=='dimension_accuracy')['source_ids']=[statement['id']]
-        image_qa._parse_factual_gates(json.dumps({'checks':rows}),required,{'source_00'},statement_ids={statement['id']})
-        from tests.role_restore_fixture import _candidate
-        _,manifest=_candidate(job,task,next(p for p in prompts if p['role']=='size'))
-        candidate={'candidate_path':manifest['candidate_path'],'candidate_sha256':manifest['candidate_sha256'],'candidate_revision':0,'revision_mode':'initial'}
-        def qa(prompt,images,**kw):
-            test.assertEqual(2,len(images),'Raw statement JSON must not become an image attachment')
-            test.assertTrue(all(p.suffix=='.png' for p in images))
-            test.assertIn('NOT image measurements',prompt)
-            return json.dumps({'checks':rows})
-        with patch('core.vision_gemini_client.gemini_stream_generate',side_effect=qa) as model:
-            gates,_=image_qa._factual_gates(job,task,candidate)
-        test.assertEqual(1,model.call_count);test.assertTrue(all(g['status']=='pass' for g in gates),gates)
-        from core.measurement_sources import statement_evidence
-        from core.release_manifest import _validate_resolutions,ReleaseManifestError
-        target={'candidate_sha256':candidate['candidate_sha256'],'source_sha256':task['source_sha256'],
-                'unresolved_checks':['dimension_accuracy'],'statement_evidence':statement_evidence(task)}
-        resolution={'check':'dimension_accuracy','candidate_sha256':candidate['candidate_sha256'],'source_sha256':task['source_sha256'],
-                    'conclusion':'confirmed','evidence':'Synthetic operator checked the declared source values.'}
-        with test.assertRaises(ReleaseManifestError):_validate_resolutions([resolution],target)
-        resolution['statement_sources']={statement['id']:statement['raw_source']['sha256']};_validate_resolutions([resolution],target)
         original=raw_path.read_bytes();raw_path.write_bytes(original+b' ')
-        with patch('core.vision_gemini_client.gemini_stream_generate',side_effect=AssertionError('Changed raw evidence must stop before QA')) as model:
-            invalid,_=image_qa._factual_gates(job,task,candidate)
-        model.assert_not_called();test.assertTrue(all(g['status']=='inconclusive' for g in invalid))
         test.assertFalse(any(c.get('measurement_statements') for c in kits.compact_product_claims(child,job=job,category_id='bathroom_cabinet')))
         raw_path.write_bytes(original)
         from core.template_contract import template_input_fingerprint

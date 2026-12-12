@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import hashlib
 import mimetypes
+import re
 import os
 import time
 import urllib.error
@@ -50,16 +51,18 @@ def authorize_download_recheck(job_dir, targets, *, decision_id, reason):
             if prior['targets']!=targets or prior['reason']!=reason:raise ValueError('Recheck decision reused with different content')
             return prior
         failed={(r['child'],r['index']):r for r in read_download_manifest(job)['rows'] if r['status']=='failed'}
-        inventory={_inventory_key(r) for r in _expected_inventory(job)};requests=[];seen=set()
+        requests=[];seen=set()
         for target in targets:
             if set(target)!={'child','index'} or type(target['index']) is not int:raise ValueError('Select child/index from failed downloads')
             key=(target['child'],target['index'])
             if key in seen or key not in failed:raise ValueError('Recheck selection is repeated or not a current failure')
             seen.add(key);row=failed[key]
-            if _inventory_key(row) not in inventory:raise ValueError('Source URL changed; rebuild the current download inventory')
             requests.append({'child':row['child'],'index':row['index'],'url':row['url'],'attempts':row.get('attempts',0)})
+        inventory={_inventory_key(r) for r in _expected_inventory(job,source_children={r['child'] for r in requests})}
+        if not all(_inventory_key(r) in inventory for r in requests):
+            raise ValueError('Source URL changed; rebuild the current download inventory')
         grant={'id':decision_id,'reason':reason,'targets':targets,'requests':requests,'consumed_urls':[]}
-        grants.append(grant);write_json(job/'job.json',metadata);return grant
+        grants.append(grant);write_json(job/'job.json',metadata, activation=True);return grant
 
 
 def _download_recheck(job, rows, *, consume=False):
@@ -74,7 +77,7 @@ def _download_recheck(job, rows, *, consume=False):
                 if request['url'] in grant['consumed_urls']:continue
                 if any(all(row.get(k,0 if k=='attempts' else None)==v for k,v in request.items()) for row in rows):
                     if consume:
-                        grant['consumed_urls'].append(request['url']);write_json(path,metadata)
+                        grant['consumed_urls'].append(request['url']);write_json(path,metadata, activation=True)
                     return True
     return False
 
@@ -85,20 +88,31 @@ def download_reference_images(
     plugin: ProductPlugin,
     max_images: int = 0,
     work_children: tuple[str, ...] = (),
-    force: bool = False,
     workers: int = 0,
     deadline_monotonic: float | None = None,
 ) -> dict[str, Any]:
     job_path = Path(job_dir).resolve()
-    inventory = _expected_inventory(job_path, max_images=max_images)
-    previous = {} if force else _previous_download_rows(job_path)
     from .run_scope import execution_children
     selected=execution_children(job_path,work_children)
-    groups: dict[str, list[dict[str, Any]]] = {}
+    inventory = _expected_inventory(job_path, max_images=max_images, source_children=selected, plugin=plugin)
+    previous = _previous_download_rows(job_path)
+    url_pins: dict[str,set[str]] = {}
+    for row in previous.values():
+        if row.get('source_sha256'):
+            url_pins.setdefault(row['url'],set()).add(row['source_sha256'])
+    groups: dict[tuple[str,str], list[dict[str, Any]]] = {}
     for item in inventory:
-        if item['child'] in selected:groups.setdefault(item['url'], []).append(item)
+        if item['child'] not in selected:continue
+        url=item['url'];known=url_pins.get(url,set())
+        pin=previous.get(_inventory_key(item),{}).get('source_sha256') or (next(iter(known)) if len(known)==1 else '')
+        groups.setdefault((url,pin), []).append(item)
 
-    def execute(group: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def execute(entry) -> list[dict[str, Any]]:
+        (url,pin),group=entry
+        store=Path('images')/'source_objects'
+        canonical=store/hashlib.sha256(url.encode()).hexdigest()
+        object_path=(store/hashlib.sha256((url+'\0'+pin).encode()).hexdigest()
+                     if len(url_pins.get(url,()))>1 else canonical)
         reusable = next(
             (
                 previous.get(_inventory_key(item))
@@ -108,6 +122,17 @@ def download_reference_images(
             ),
             None,
         )
+        if reusable is None:
+            candidates=list(_existing_download_candidates(job_path/object_path))
+            if object_path!=canonical:candidates.extend(_existing_download_candidates(job_path/canonical))
+            for item in group:
+                prior=previous.get(_inventory_key(item),{})
+                if prior.get('status')!='failed' or not prior.get('source_sha256'):continue
+                for raw in candidates:
+                    restored={**prior,'status':'ok','raw_path':_job_relative(job_path,raw)}
+                    if _download_row_reusable(job_path,restored):
+                        reusable=restored;break
+                if reusable:break
         recheck = _download_recheck(job_path,[previous.get(_inventory_key(item),{}) for item in group])
         active = [
             item
@@ -135,14 +160,13 @@ def download_reference_images(
             ]
         if not active or recheck and not _download_recheck(job_path,[previous.get(_inventory_key(item),{}) for item in group],consume=True):
             return [dict(previous[_inventory_key(item)]) for item in group]
-        object_name = hashlib.sha256(group[0]["url"].encode("utf-8")).hexdigest()
         try:
             raw = _download(
-                group[0]["url"],
-                Path("images") / "source_objects" / object_name,
-                force,
+                url,
+                object_path,
                 job_path=job_path,
                 deadline_monotonic=deadline_monotonic,
+                expected_sha=pin,
             )
             source_sha = file_sha256(raw)
             return [
@@ -170,7 +194,7 @@ def download_reference_images(
             ]
 
     rows: list[dict[str, Any]] = []
-    grouped = list(groups.values())
+    grouped = list(groups.items())
     worker_count = _download_workers(workers, len(grouped))
     if worker_count > 1:
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
@@ -193,7 +217,7 @@ def download_reference_images(
         "category_id": plugin.category_id,
         "rows": rows,
     }
-    write_json(_manifest_file(job_path), artifact)
+    write_json(_manifest_file(job_path), artifact, activation=True)
     failures = [row for row in active_rows if row.get('status') != 'ok']
     return {
         "schema_version": DOWNLOAD_MANIFEST_SCHEMA_VERSION,
@@ -215,7 +239,7 @@ def download_reference_images(
     }
 
 
-def read_download_manifest(job_dir: str | Path) -> dict[str, Any]:
+def read_download_manifest(job_dir: str | Path, *, for_recovery=False) -> dict[str, Any]:
     job_path = Path(job_dir).resolve()
     path = _manifest_file(job_path)
     data = read_json(path)
@@ -230,6 +254,10 @@ def read_download_manifest(job_dir: str | Path) -> dict[str, Any]:
         raw_path = str(row.get("raw_path") or "").strip()
         if status == "ok":
             if _manifest_path(job_path, raw_path) is None:
+                if for_recovery and row.get('source_sha256'):
+                    data['rows'][index]={**row,'status':'failed','raw_path':'','retryable':True,
+                                         'error':'Restore the original source by its recorded SHA-256'}
+                    continue
                 raise ValueError(f"Download manifest row {index} has an unsafe raw_path: {raw_path!r}")
         elif status in {'failed','deferred'}:
             if raw_path:
@@ -245,20 +273,20 @@ def download_artifacts_current(job_dir: str | Path, *, max_issues: int = 20, chi
     job_path = Path(job_dir).resolve()
     try:
         artifact = read_download_manifest(job_path)
-        expected = _expected_inventory(job_path)
+        expected = _expected_inventory(job_path, source_children=children)
     except Exception as exc:
-        return False, [f"invalid download authority: {type(exc).__name__}: {exc}"]
+        from .io import local_read_issue
+        return False, [local_read_issue(exc) or f"invalid download authority: {type(exc).__name__}: {exc}"]
     issues: list[str] = []
     rows = artifact["rows"]
     if artifact.get('inventory_fingerprint') != _inventory_fingerprint(rows):
         issues.append('download inventory fingerprint does not match its recorded rows')
-    all_keys = [_inventory_key(row) for row in rows]
     def consumed(row):
         return ((children is None or row['child'] in children)
                 and (source_keys is None or (row['child'],row['index']) in source_keys))
     actual_keys = [_inventory_key(row) for row in rows if consumed(row)]
     expected_keys = [_inventory_key(row) for row in expected if consumed(row)]
-    if len(all_keys) != len(set(all_keys)):
+    if len(actual_keys) != len(set(actual_keys)):
         issues.append("download manifest contains duplicate inventory rows")
     if set(actual_keys) != set(expected_keys):
         issues.append("download inventory does not match ProductFamilyV3 image URLs")
@@ -279,12 +307,18 @@ def download_artifacts_current(job_dir: str | Path, *, max_issues: int = 20, chi
     return not issues, issues
 
 
-def _expected_inventory(job_path: Path, *, max_images: int = 0) -> list[dict[str, Any]]:
-    family = read_product_family(job_path)
+def _expected_inventory(job_path: Path, *, max_images: int = 0, source_children=None, plugin=None) -> list[dict[str, Any]]:
+    family = read_product_family(job_path, source_snapshot=True)
     children = family.get("family", {}).get("children")
     if not isinstance(children, list) or not children:
         raise ValueError("ProductFamilyV3 has no children")
-    selected = set(str(child) for child in read_run_scope(job_path)["selected_children"])
+    selected = set(str(child) for child in read_run_scope(job_path, family=family)["selected_children"])
+    if family.get('source', {}).get('type') == 'apify':
+        from .plugin import load_plugin
+        from .source_fetch.apify import verified_source_products
+        consumed = selected if source_children is None else selected.intersection(source_children)
+        verified_source_products(job_path, family, (c['asin'] for c in children if c['asin'] in consumed),
+                                 plugin=plugin or load_plugin(family['category_id']))
     rows: list[dict[str, Any]] = []
     for child in children:
         asin = str(child.get("asin") or "").strip()
@@ -325,7 +359,7 @@ def _download_failure_row(
     return {
         **item,
         "raw_path": "",
-        "source_sha256": "",
+        "source_sha256": (previous or {}).get("source_sha256",""),
         "logical_task_id": _download_task_id(item["child"], item["url"]),
         "input_revision_id": revision,
         "status": "failed",
@@ -345,6 +379,10 @@ def _download_success_row(
     job_path: Path,
 ) -> dict[str, Any]:
     revision = _download_input_revision(item["url"])
+    expected=(previous or {}).get("source_sha256")
+    if expected and source_sha!=expected:
+        return _download_failure_row(item=item,previous=previous,exc=ValueError(
+            f'Frozen reference differs from its recorded SHA-256: expected {expected}, observed {source_sha}'))
     attempts = int((previous or {}).get("attempts") or 0) if (previous or {}).get("input_revision_id") == revision else 0
     return {
         **item,
@@ -360,10 +398,8 @@ def _download_success_row(
 
 
 def _previous_download_rows(job_path: Path) -> dict[tuple[str, int, str], dict[str, Any]]:
-    try:
-        rows = read_download_manifest(job_path)["rows"]
-    except Exception:
-        return {}
+    if not _manifest_file(job_path).exists():return {}
+    rows=read_download_manifest(job_path,for_recovery=True)["rows"]
     return {_inventory_key(row): row for row in rows if isinstance(row, dict)}
 
 
@@ -419,10 +455,11 @@ def _image_url(item: Any) -> str:
 
 
 def _dedupe_urls(values: Iterable[Any]) -> list[str]:
+    from urllib.parse import urldefrag
     seen: set[str] = set()
     result: list[str] = []
     for value in values:
-        url = str(value or "").strip()
+        url = urldefrag(str(value or "").strip()).url
         identity = amazon_image_identity(url) if "amazon." in url.casefold() else ""
         key = f"amazon:{identity}" if identity else f"url:{url}"
         if url and key not in seen:
@@ -431,22 +468,21 @@ def _dedupe_urls(values: Iterable[Any]) -> list[str]:
     return result
 
 
-def _download(url: str, out_no_ext: Path, force: bool, *, job_path: Path, deadline_monotonic: float | None = None) -> Path:
+def _download(url: str, out_no_ext: Path, *, job_path: Path, deadline_monotonic: float | None = None,expected_sha='') -> Path:
     out_no_ext = resolve_job_owned_path(job_path, out_no_ext)
-    if not force:
-        for existing in _existing_download_candidates(out_no_ext):
-            if _download_url_matches(existing, url):
-                try:
-                    _validate_image_bytes(existing.read_bytes(), url)
-                    return existing
-                except RuntimeError:
-                    existing.unlink(missing_ok=True)
-                    _download_url_marker(existing).unlink(missing_ok=True)
+    for existing in _existing_download_candidates(out_no_ext):
+        if _download_url_matches(existing, url) and (not expected_sha or file_sha256(existing)==expected_sha):
+            try:
+                _validate_image_bytes(existing.read_bytes(), url)
+                return existing
+            except RuntimeError:
+                existing.unlink(missing_ok=True)
+                _download_url_marker(existing).unlink(missing_ok=True)
     attempts = _download_retry_attempts()
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
         try:
-            return _download_once(url, out_no_ext, deadline_monotonic=deadline_monotonic)
+            return _download_once(url, out_no_ext, deadline_monotonic=deadline_monotonic,**({'expected_sha':expected_sha} if expected_sha else {}))
         except Exception as exc:
             last_error = exc
             if attempt >= attempts or not _download_error_retryable(exc):
@@ -458,7 +494,11 @@ def _download(url: str, out_no_ext: Path, force: bool, *, job_path: Path, deadli
     raise last_error or RuntimeError(f"Download failed: {url}")
 
 
-def _download_once(url: str, out_no_ext: Path, *, deadline_monotonic: float | None = None) -> Path:
+class ReferenceResolutionError(RuntimeError):
+    pass
+
+
+def _read_reference_bytes(url,deadline_monotonic):
     timeout = min(90.0, deadline_monotonic - time.monotonic()) if deadline_monotonic is not None else 90.0
     if timeout <= 0:
         raise TimeoutError("Download execution deadline exhausted before request")
@@ -495,6 +535,20 @@ def _download_once(url: str, out_no_ext: Path, *, deadline_monotonic: float | No
     if content_type and (content_type.startswith("text/") or "html" in content_type.lower()):
         raise RuntimeError(f"Downloaded file is not a valid image: {url} content-type={content_type}")
     _validate_image_bytes(data, url)
+    return data,content_type
+
+
+def _download_once(url: str, out_no_ext: Path, *, deadline_monotonic: float | None = None,expected_sha='') -> Path:
+    retrieved=url
+    try:
+        data,content_type=_read_reference_bytes(url,deadline_monotonic)
+    except ReferenceResolutionError:
+        asset=re.fullmatch(r'(https://m\.media-amazon\.com/images/I/[\w%+\-]+)\._AC_SL\d+_\.(jpe?g|png|webp)',url,re.I)
+        if not asset:raise
+        retrieved=asset[1]+'.'+asset[2]
+        data,content_type=_read_reference_bytes(retrieved,deadline_monotonic)
+    if expected_sha and (observed:=hashlib.sha256(data).hexdigest())!=expected_sha:
+        raise ValueError(f'Frozen source changed at its original URL: expected {expected_sha}, observed {observed}')
     # out_no_ext was resolved once by _download. The suffix comes from the
     # fixed IMAGE_EXTS allowlist, so resolving the same derived path again can
     # only introduce a race with Windows path metadata; it adds no safety.
@@ -507,7 +561,7 @@ def _download_once(url: str, out_no_ext: Path, *, deadline_monotonic: float | No
     write_bytes_atomic(out, data)
     write_bytes_atomic(
         _download_url_marker(out),
-        url.encode("utf-8"),
+        (url if url==retrieved else url+"\n"+retrieved).encode("utf-8"),
     )
     return out
 
@@ -577,7 +631,7 @@ def _existing_download_candidates(out_no_ext: Path) -> list[Path]:
 
 def _download_url_matches(path: Path, url: str) -> bool:
     try:
-        return _download_url_marker(path).read_text(encoding="utf-8").strip() == url
+        return _download_url_marker(path).read_text(encoding="utf-8").partition("\n")[0].strip() == url
     except OSError:
         return False
 
@@ -595,7 +649,7 @@ def _validate_image_bytes(data: bytes, url: str) -> None:
         raise RuntimeError(f"Downloaded file is not a valid image: {url} bytes={len(data)}") from exc
     minimum_side, minimum_pixels = 320, 250_000
     if min(width, height) < minimum_side or width * height < minimum_pixels:
-        raise RuntimeError(
+        raise ReferenceResolutionError(
             f"Downloaded image is below usable reference resolution: {url} size={width}x{height} "
             f"minimum_side={minimum_side}px minimum_pixels={minimum_pixels}"
         )

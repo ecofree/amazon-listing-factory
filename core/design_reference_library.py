@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -16,9 +17,119 @@ ROLES = {"main", "scene", "func", "size"}
 BRIEF_FIELDS = {"audience", "positioning", "design_priorities", "avoid"}
 VISUAL_REVIEW_FIELDS = {"product_clarity", "information_hierarchy", "evidence_fit", "series_cohesion", "transfer_scope"}
 REFERENCE_INPUT_POLICY = "reviewed-reference-region-v2-scoped-approval"
+UNFRAMED_TEXT = (
+    "Reserve clear space for bare lettering; the same photograph or canvas must continue behind every letter and beyond it. "
+    "Remove decorative text backplates, rounded caption boxes, pills and promotional badges. Numbered installation steps may use a small marker. "
+    "Set a short label directly beside its own visible part or photograph. Leave the space between them clear. "
+    "Keep measured endpoints, evidenced motion arrows and the product's own shape."
+)
+STAGING = (
+    "Replace loose props in this child's palette. Keep included accessories, necessary loads and the actual contacts "
+    "on hooks, rails and supports. Preserve deliberate empty space."
+)
+PHOTO_COMPOSITION = (
+    "Plan a fresh setting for the intended use. Choose the room geometry, foreground depth, camera station and "
+    "product scale before the decor. A single evidenced face may stay frontal. Preserve the sold geometry, "
+    "installation and necessary contacts while changing the surrounding fixtures."
+)
+GRAPHIC_COMPOSITION = (
+    "Design the page around the evidence the buyer needs first. A sequence keeps its step order while the views "
+    "change size and position. Equal comparisons may stay balanced. Use one child-wide typography and graphic ink system."
+)
+MEASUREMENT_LAYOUT = (
+    "Give the measured product and its endpoints the available space. Replace decorative backplates behind typeset dimensions with the surrounding canvas and set each value beside its span in plain type. Omit a decorative detail column. "
+    "A source line drawing stays linework. Leave uncolored surfaces unfilled. A catalog finish does not supply colors for hardware. "
+    "When a close view identifies a measured part, place it at a canvas edge or a straight photo join. Keep the product's own rounded edges."
+)
+PEOPLE_DIRECTION = (
+    "Omit incidental people, their unrelated activity and human reflections of bystanders. "
+    "Photographs of hardware and movement arrows alone stay free of hands and people. "
+    "Preserve only photographed human actions and contacts selected to demonstrate use of the sold product. "
+    "Use a different person in different clothing. Match the new face, hairstyle and outfit across corresponding views and reflections."
+)
+DEMONSTRATION_LAYOUT = (
+    "Follow the planned emphasis and placement of the photographs. Keep each part with its own state, contact, "
+    "markings and motion arrows. Extend the photographic background to straight joins or open edges in place of "
+    "decorative windows. Keep round parts and functional installation diagrams, including their circles and paired joint numbers."
+)
+
+def unframed_direction(text: str) -> str:
+    """Leave prohibitions intact, including a list or a negation after its object."""
+    # Caption connectors have a per-label owner in TEXT. Historical shot prose can
+    # identify a location, but cannot authorize a second, gallery-wide connector policy.
+    def adjacent(match):
+        return match[0] if match['negation'] else 'place captions beside their subjects'
+    text = re.sub(r'\b(?P<negation>(?:do not|never|avoid|without)\s+)?(?:use|draw|add|include|using|drawing|adding)\s+'
+                  r'(?:(?:a|an|fine|thin|short|subtle|straight|caption|label|#[0-9a-f]{3,8})[ -]+)*'
+                  r'(?:leader lines?|leaders?|callout lines?)\b(?:\s+(?:where|when|if) needed)?',
+                  adjacent, text, flags=re.I)
+    def project(clause):
+        if re.search(r"\b(?:no|not|never|neither|nor|without|avoid(?:ed)?|remov(?:e|ed)|omit(?:ted)?|"
+                     r"exclude(?:d)?|eliminate(?:d)?|discard(?:ed)?|forbidden|unnecessary|instead of|"
+                     r"rather than|free (?:of|from))\b|\b\w+n['’]t\b", clause, re.I):
+            return clause
+        return _unframed_affirmative(clause)
+    parts = re.split(r'([.;!?\n]|\b(?:but|yet|however)\b|\band\s+(?=(?:do not|never|omit|avoid|remove)\b)'
+                     r'|,\s*(?=(?:do not|never|omit|avoid|remove|place|put|show|set|use|add)\b)|(?<=\s)(?=without\b))',
+                     text, flags=re.I)
+    return ''.join(project(part) if i%2==0 else part for i,part in enumerate(parts))
+
+
+_FIGURE = re.compile(r"\b(?:people|persons?|adults?|shoppers?|participants?|operators?|demonstrators?|models? wearing|"
+                     r"(?:wo)?m[ae]n|lad(?:y|ies)|gentlem[ae]n|children|child(?!(?:['’]s)?[- ](?:gallery|palette|variant|ASIN|SKU|specific|color|product|selection))|"
+                     r"boys?|girls?|kids?|(?:a|the|source) (?:family|couple)|bystanders?|"
+                     r"passers?-by|she|he|her|his|their clothing)\b",re.I)
+_WARDROBE = re.compile(r"\s+(?:in|wearing|dressed in)\s+(?:(?:his|her|their|the)\s+)?(?:same|original|source)\s+(?:outfit|clothes|clothing|uniform)\b", re.I)
+
+
+def product_view_direction(text: str) -> str:
+    """In recovered briefs, drop incidental casting without interpreting the product operation."""
+    if not _FIGURE.search(text):
+        return text
+    clauses = re.split(r'(?<=[.!?;])\s+|,\s+(?=(?:with|while|where|beside)\s)', text)
+    kept = []
+    for clause in clauses:
+        actor = _FIGURE.search(clause)
+        if actor and re.match(r'^\s*(?:with|beside)\s+', clause, re.I):
+            if re.search(r'\b(?:incidental|unrelated|bystanders?)\b',clause,re.I):
+                continue
+            # Preserve the complete plan, even if it uses unfamiliar words. The source
+            # determines whether the depicted person is needed for an operation.
+            clause = 'Include this detail only for a demonstrated product use; omit incidental staging: ' + clause
+        if actor:
+            clause = _WARDROBE.sub('', clause)
+        kept.append(clause)
+    return ' '.join(kept).strip()
+
+
+def _unframed_affirmative(text: str) -> str:
+    text = re.sub(r'\b(captions?|text|headings?|labels?)\s+(?:in|on|inside|within)\s+'
+                  r'(?:(?:a|an|small|white|dark|light|colored|coloured|rounded|pill-shaped)\s+)*'
+                  r'(?:backplates?|boxes|box|badges?|pills?|capsules?|rounded rectangles?)\b',
+                  r'\1 directly on clear space', text, flags=re.I)
+    text = re.sub(r'\b(use|add|apply) (?:a )?(?:small local|local text|caption|text) backing\b',
+                  'use clear space', text, flags=re.I)
+    # Unqualified panels may be part of the product itself.
+    layout = 'cards|panels' if re.search(r'\b(details?|insets?|steps?|demonstrations?)\b',text,re.I) else 'cards'
+    text = re.sub(r'\b(in|inside|within|on|use) (?:separate |small |large )?(?:rounded|soft[- ]cornered|framed|boxed) '
+                  rf'(?:white )?(?:(?:inset |demonstration |step |detail )(?:panels?|frames?|boxes|cards?)|{layout})\b',
+                  r'\1 open detail views', text, flags=re.I)
+    text = re.sub(r'\b(?:with|using|in) (?:small |colou?red |blue )?(?:numbered (?:step )?(?:circles?|badges?)|'
+                  r'(?:number|step)[- ](?:badges?|medallions?))\b', 'in reading order', text, flags=re.I)
+    text = re.sub(r'\b(?:as |in )(?:a |an )?(?:borderless|unframed) (?:round |circular )?'
+                  r'(?:crop|cutout|bubble|disc|disk)\b',
+                  'as a close photograph at the outer canvas edge', text, flags=re.I)
+    text = re.sub(r'\b(?:inside |within |in |using |with )(?:a |an |separate |small |large |blue |numbered )*'
+                  r'(?:circular|round|oval|ringed|outlined)[- ](?:detail |demonstration |step |zoom )?'
+                  r'(?:insets?|frames?|callouts?|crops?|bubbles?|medallions?)\b',
+                  'in open detail views', text, flags=re.I)
+    return text
+
+
+
 DEFAULT_BRAND_BRIEF = {
-    'design_priorities': 'Photo-led product communication with coherent flat text ink, icon strokes and leaders within each child; the image model designs the layout.',
-    'avoid': 'Large pill-shaped title backgrounds, capsule label systems and preset card rows. Small local backing is acceptable only for text legibility over busy pixels.',
+    'design_priorities': 'Plan a coherent gallery for this child. Coordinate materials, lighting, tonal contrast and the balance of the shot around its actual finish. Give each view a specific focal point and reading order. The image model executes that composition.',
+    'avoid': UNFRAMED_TEXT,
 }
 
 
@@ -154,7 +265,7 @@ def update_brand_design_brief(job: Path, *, brief_path: str) -> None:
     if old_fingerprint == new_fingerprint:
         return
     metadata["design_inputs"] = {**inputs, "brand_brief": brief}
-    write_json(job / "job.json", metadata)
+    write_json(job / "job.json", metadata, activation=True)
     record_progress(job, "brand_brief_updated", old_fingerprint=old_fingerprint, new_fingerprint=new_fingerprint)
 
 

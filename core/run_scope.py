@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -16,8 +17,24 @@ class RunScopeError(RuntimeError):
     pass
 
 
+def image_role_selection(roles):
+    if (not isinstance(roles, (list, tuple)) or
+            any(not isinstance(role, str) or not re.fullmatch(r'(?:main|scene|func|size)(?:_(?:0[2-9]|[1-9][0-9]+))?', role) for role in roles)
+            or len(set(roles)) != len(roles)):
+        raise RunScopeError('Image selection must name unique gallery roles such as main, size or scene_02')
+    return sorted(roles)
+
+
+def requested_image_slots(scope, minimum_counts):
+    named=scope.get('image_roles', [])
+    if not named or scope.get('mode')!='production':return list(named)
+    minimum=[family if index==1 else f'{family}_{index:02d}' for family,count in minimum_counts.items()
+             for index in range(1,count+1)]
+    return list(dict.fromkeys([*minimum,*named]))
+
+
 def ensure_run_scope(
-    *, job_dir: str | Path, limit: int = 0, production: bool = False, child_ids: tuple[str, ...] = (),
+    *, job_dir: str | Path, limit: int = 0, production: bool = False, child_ids: tuple[str, ...] = (), image_roles=(),
 ) -> dict[str, Any]:
     job_path = Path(job_dir).resolve()
     reports = job_path / "reports"
@@ -25,15 +42,20 @@ def ensure_run_scope(
     legacy = reports / "run_scope_v4.json"
     if not path.is_file() and legacy.is_file():
         raise RunScopeError("RunScopeV4 is retired; explicitly revalidate the original task scope under RunScopeV5")
-    family = read_product_family(job_path)
-    if child_ids and (production or limit):
-        raise RunScopeError('Explicit child selection cannot be combined with production or limit')
+    image_roles = image_role_selection(image_roles)
+    family = read_product_family(job_path, source_snapshot=True)
+    if limit and (production or child_ids):
+        raise RunScopeError('Production requires explicit child IDs instead of an implicit limit')
     if path.is_file():
         scope = read_run_scope(job_path, allow_source_arrival=True)
+        if image_roles and scope.get('image_roles') != image_roles:
+            raise RunScopeError('Explicit image slots differ from the frozen order')
         if child_ids and set(child_ids) != set(scope['selected_children']):
-            raise RunScopeError('selected_children differs from the original frozen scope; explicit scope revalidation is required')
+            raise RunScopeError('请求的子体和原任务冻结名单不一致')
         if production and scope.get("mode") != "production":
-            raise RunScopeError("mode is debug; production requires explicit full-family revalidation of the original frozen scope")
+            raise RunScopeError('此目录属于图片测试。正式生产使用正式订单的工作目录')
+        if production and scope['family_complete_required'] != (not child_ids):
+            raise RunScopeError('请求的生产类型和原任务冻结范围不一致')
         by_child = {row['asin']: row for row in family['family']['children']}
         arrivals = {child: _reference_source_indexes(by_child[child]) for child, indexes in scope['selected_sources'].items()
                     if not indexes and child in by_child and _reference_source_indexes(by_child[child])}
@@ -41,7 +63,7 @@ def ensure_run_scope(
             scope['selected_sources'].update(arrivals)
             scope['family_inventory_fingerprint'] = input_revision_id(_family_inventory(family, selected_children=set(scope['selected_children'])))
             scope['scope_fingerprint'] = _scope_identity(scope)
-            write_json(path, scope)
+            write_json(path, scope, activation=True)
         return scope
     children = target_children(family)
     if len(child_ids) != len(set(child_ids)) or set(child_ids) - set(children):
@@ -60,52 +82,22 @@ def ensure_run_scope(
         "selected_sources": selected_sources,
         "family_child_count": len(children),
         "family_inventory_fingerprint": inventory_fingerprint,
-        "family_complete_required": bool(production),
+        "family_complete_required": bool(production and not child_ids),
     }
+    if image_roles:
+        scope["image_roles"] = image_roles
     scope["scope_fingerprint"] = _scope_identity(scope)
-    write_json(path, scope)
+    write_json(path, scope, activation=True)
     return scope
 
 
-def promote_run_scope(job_dir: str | Path, *, decision_id: str, reason: str) -> dict[str, Any]:
-    """Explicit target expansion in this job; no new order, allowance or fact."""
-    from .status import job_run_lock
-    from .io import file_sha256
-    if not decision_id or not reason.strip():raise RunScopeError('Scope promotion requires an explicit decision and reason')
-    job=Path(job_dir).resolve();path=job/'reports'/RUN_SCOPE_ARTIFACT
-    journal=job/'reports/scope_promotions'/(input_revision_id(decision_id)+'.json')
-    with job_run_lock(job):
-        previous=read_json(journal) if journal.is_file() else None
-        if previous:
-            if previous['reason']!=reason:raise RunScopeError('Scope decision ID reused')
-            if previous['status']=='completed':return previous
-            if file_sha256(path) not in {previous['before_sha256'],previous['after_sha256']}:
-                raise RunScopeError('Scope promotion cannot overwrite unrelated changes')
-            target=previous['scope']
-        else:
-            before=read_run_scope(job);family=read_product_family(job);children=target_children(family)
-            by_child={row['asin']:row for row in family['family']['children']}
-            target={**before,'mode':'production','family_complete_required':True,'selected_children':children,
-                'selected_sources':{child:_reference_source_indexes(by_child.get(child,{})) for child in children},
-                'family_child_count':len(children),'family_inventory_fingerprint':input_revision_id(_family_inventory(family))}
-            target['scope_fingerprint']=_scope_identity(target)
-            from .io import utc_now
-            import hashlib,json,os
-            after=hashlib.sha256((json.dumps(target,indent=2,ensure_ascii=False)+'\n').replace('\n',os.linesep).encode()).hexdigest()
-            previous={'schema':'scope-promotion-v1','decision_id':decision_id,'reason':reason,'status':'prepared',
-                      'before_sha256':file_sha256(path),'after_sha256':after,'scope':target,'prepared_at':utc_now()}
-            write_json(journal,previous)
-        if file_sha256(path)!=previous['after_sha256']:write_json(path,target)
-        read_run_scope(job)
-        result={**previous,'status':'completed','requests_sent':0,'budget_changed':False}
-        write_json(journal,result);return result
-
-
-def read_run_scope(job_dir: str | Path, *, allow_source_arrival: bool = False) -> dict[str, Any]:
+def read_run_scope(job_dir: str | Path, *, allow_source_arrival: bool = False, family=None) -> dict[str, Any]:
     path = Path(job_dir) / "reports" / RUN_SCOPE_ARTIFACT
     if not path.is_file():
         raise RunScopeError(f"RunScopeV5 is missing: {path}")
-    return _validate_scope(read_json(path), read_product_family(job_dir), allow_source_arrival=allow_source_arrival)
+    if family is None:
+        family = read_product_family(job_dir, source_snapshot=True)
+    return _validate_scope(read_json(path), family, allow_source_arrival=allow_source_arrival)
 
 
 def _validate_scope(data, family, *, allow_source_arrival=False):
@@ -113,6 +105,10 @@ def _validate_scope(data, family, *, allow_source_arrival=False):
         raise RunScopeError("Unsupported RunScopeV5 schema_version; explicitly revalidate the original task scope")
     fields={'schema_version','mode','selected_children','selected_sources','family_child_count',
             'family_inventory_fingerprint','family_complete_required','scope_fingerprint'}
+    if 'image_roles' in data:
+        if not image_role_selection(data['image_roles']):
+            raise RunScopeError('Invalid frozen image slot selection')
+        fields.add('image_roles')
     if set(data) != fields:
         raise RunScopeError('RunScopeV5 fields differ: missing ' + str(sorted(fields-set(data)))
                             + '; unexpected ' + str(sorted(set(data)-fields)))
@@ -130,17 +126,16 @@ def _validate_scope(data, family, *, allow_source_arrival=False):
     count = data.get('family_child_count')
     if mode not in {'production', 'debug'} or type(data.get('family_complete_required')) is not bool:
         raise RunScopeError('RunScopeV5 has invalid mode/family_complete_required')
-    if data['family_complete_required'] != (mode == 'production'):
-        raise RunScopeError('RunScopeV5 family_complete_required contradicts mode')
+    if mode == 'debug' and data['family_complete_required']:
+        raise RunScopeError('A debug scope cannot authorize a full production family')
     if type(count) is not int or count < len(children):
         raise RunScopeError('RunScopeV5 has invalid family_child_count')
     if data.get('scope_fingerprint') != _scope_identity(data):
         raise RunScopeError('RunScopeV5 scope_fingerprint does not match frozen content')
     selected = set(children)
-    if mode == 'production':
-        targets = target_children(family)
-        if selected != set(targets) or count != len(targets):
-            raise RunScopeError('Production RunScopeV5 selected_children/family_child_count must cover the full family')
+    targets = target_children(family)
+    if selected - set(targets):
+        raise RunScopeError('RunScopeV5 members/count no longer match the evidenced source family')
     expected_inventory = input_revision_id(_family_inventory(family, selected_children=selected))
     previous_inventory = input_revision_id(_family_inventory(family, selected_children=selected,
         empty_children={child for child, indexes in sources.items() if not indexes}))
@@ -197,23 +192,32 @@ def reconcile_verified_inventory(job: Path, before: dict, after: dict) -> None:
         current = _reference_source_inventory(by_child.get(child, {}))
         if any(i >= len(current) or original[i] != current[i] for i in indexes):
             raise RunScopeError('Source reconciliation cannot replace a frozen reference image')
-    if scope['mode'] == 'production':
-        selected.extend(child for child in new_targets if child not in selected)
-        sources = {child:_reference_source_indexes(by_child.get(child,{})) for child in selected}
-    target = {**scope,'selected_children':selected,'selected_sources':sources,'family_child_count':len(new_targets),
+    # Source discovery is not authorization to enlarge this order.
+    target = {**scope,'selected_children':selected,'selected_sources':sources,
               'family_inventory_fingerprint':input_revision_id(_family_inventory(after,selected_children=set(selected)))}
     target['scope_fingerprint'] = _scope_identity(target)
     _validate_scope(target, after)
-    write_json(path, target)
+    write_json(path, target, activation=True)
 
 
 def _scope_identity(scope: dict[str, Any]) -> str:
     return input_revision_id({
         'schema': scope['schema_version'], 'mode': scope['mode'],
+        **({'image_roles': scope['image_roles']} if 'image_roles' in scope else {}),
+        **({'selection': 'explicit_members'} if scope['mode'] == 'production' and not scope['family_complete_required'] else {}),
         'selected_children': scope['selected_children'], 'selected_sources': scope['selected_sources'],
         'family_child_count': scope['family_child_count'],
         'family_inventory_fingerprint': scope.get('family_inventory_fingerprint'),
     })
+
+
+def unsettled_order_members(family: dict[str, Any], scope: dict[str, Any]) -> list[str]:
+    """A disputed or newly discovered member cannot silently change the frozen order."""
+    selected = set(scope['selected_children'])
+    disputed = set(family['family'].get('unconfirmed_variant_asins') or ())
+    if scope['family_complete_required'] and len(selected) == scope['family_child_count']:
+        return sorted(disputed | (set(target_children(family)) - selected))
+    return sorted(disputed & selected)
 
 
 def execution_children(job_dir: str | Path, work_children=()) -> set[str]:
@@ -292,11 +296,7 @@ def _family_inventory(family: dict[str, Any], *, selected_children: set[str] | N
 
 
 def _reference_source_inventory(child: dict[str, Any]) -> list[str]:
+    from urllib.parse import urldefrag
     rows = child.get("reference_images") if isinstance(child.get("reference_images"), list) else []
-    inventory: list[str] = []
-    for item in rows:
-        if isinstance(item, dict):
-            inventory.append(str(item.get("url") or item.get("media_location") or ""))
-        else:
-            inventory.append(str(item or ""))
-    return inventory
+    return [urldefrag(str((item.get("url") or item.get("media_location") or "") if isinstance(item, dict) else item or "")).url
+            for item in rows]

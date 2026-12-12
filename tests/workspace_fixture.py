@@ -1,4 +1,4 @@
-"""An isolated current workspace with explicit source and budget ownership."""
+"""An isolated current workspace with explicit source and receipt ownership."""
 from unittest.mock import patch
 from core.io import write_json,file_sha256
 

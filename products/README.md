@@ -43,12 +43,12 @@ Optional `tuple_fields` names eligible product attributes whose value or field
 must explicitly identify axes and units; it never supplies an inferred axis order.
 This declaration alone is NOT permission to use listing text instead of image
 measurements. A separate explicit child/size-role input decision is required.
-Current declarations cover frame/tree height, tree width and cabinet depth. Title-only
+Current declarations cover frame/tree height, tree width, cabinet depth, and medicine cabinet width and height. Title-only
 numbers, variation Size labels, package dimensions, conflicts and ambiguous scope
 conditions remain ineligible; add supported fields through the same declaration
 and fact authority, never through a second extractor or synthetic image evidence.
 
 Current plugins:
 
-- `bed_frame`, `artificial_tree`, `bathroom_cabinet`, and `medicine_cabinet`: engineering-integrated Apify, copy, image, QA, publish, and template plugins. The existing `lifecycle: production_ready` label declares integration support, not proof of real images, formal QA, full-family delivery, or unattended acceptance.
+- `bed_frame`, `artificial_tree`, `bathroom_cabinet`, and `medicine_cabinet`: engineering-integrated Apify, copy, image, publish, and template plugins. The existing `lifecycle: production_ready` label declares integration support, not proof of real images, human publishing decisions, full-family delivery, or unattended acceptance.
 - `office_chair`: unsupported until its listing template and a real acceptance ASIN are supplied; validation, job creation, and production reject it.

@@ -14,11 +14,15 @@ ARCHETYPES_ROOT = FACTORY_ROOT / "core" / "archetypes"
 
 def resolve_job_owned_path(job_dir: str | Path, value: str | Path) -> Path:
     """Resolve one runtime artifact path and reject traversal/symlink escape."""
-    root = Path(job_dir).resolve()
     raw = Path(value)
-    resolved = (raw if raw.is_absolute() else root / raw).resolve()
+    root = Path(job_dir)
+    try:
+        root = root.resolve()
+        resolved = (raw if raw.is_absolute() else root / raw).resolve()
+    except OSError as exc:
+        raise OSError(exc.errno, f"Resolving job artifact root={root!s} input={raw!s}: {exc}") from exc
     try:
         resolved.relative_to(root)
     except ValueError as exc:
-        raise ValueError(f"Artifact path escapes the current job: {value}") from exc
+        raise ValueError(f"Artifact path escapes the current job: {value} (root={root}, resolved={resolved})") from exc
     return resolved

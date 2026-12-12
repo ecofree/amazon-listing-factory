@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import argparse
 import urllib.error
 import tempfile
 import unittest
@@ -12,15 +11,14 @@ from PIL import Image
 
 from core import publish, template_package
 from core.source_fetch.apify_client import ApifyClient
-from scripts import factory
 
 
 class FlowRegressionTests(unittest.TestCase):
     def test_partial_release_keeps_approved_rows_for_upload(self) -> None:
         from tests.audit_delivery_fixture import verify_remote_content_identity
         verify_remote_content_identity(self)
-        from core.release_manifest import _production_task_completion, approved_release_rows
-        from core.production import _release_terminal_before_publish, _completed_family_status
+        from core.release_manifest import _production_task_completion, approved_release_rows, release_order_complete, release_submit_ready
+        from core.production import _release_terminal_before_publish
 
         rows = approved_release_rows({
             "children": {"B1": {"status": "incomplete"}, "B2": {"status": "approved"}},
@@ -33,19 +31,23 @@ class FlowRegressionTests(unittest.TestCase):
         completion = _production_task_completion([
             {"child": "B1", "role": "main", "final_decision": "approved", "required_slot": True},
             {"child": "B1", "role": "func", "final_decision": "blocked_task", "required_slot": False},
-        ])
+        ], expected_required=1)
         self.assertEqual("success", completion["status"])
+        rows = [{'child':'B1','role':'main','required_slot':True,'final_decision':'approved'}]
+        for complete in (False, True):
+            if complete:rows.append({**rows[0], 'role':'func_04','required_slot':False})
+            inventory = _production_task_completion(rows, expected_required=1, frozen={'B1':{'main','func_04'}}, source_coverage={'status':'success','rows':[]})
+            manifest = {'status':'success','rows':rows,'production_task_completion':inventory}
+            self.assertTrue(release_submit_ready(manifest))
+            self.assertEqual(complete,release_order_complete(manifest))
         self.assertEqual("terminal_partial", completion["optional"]["status"])
         self.assertEqual("", _release_terminal_before_publish({
-            "status": "awaiting_review",
+            "status": "partial_success",
             "rows": [
                 {"child": "B1", "role": "main", "final_decision": "approved"},
-                {"child": "B1", "role": "func", "final_decision": "awaiting_review"},
+                {"child": "B1", "role": "func", "final_decision": "approved"},
             ],
         }))
-        with patch("core.release_manifest.release_order_complete", return_value=True):
-            self.assertEqual("partial_success", _completed_family_status({}, run_had_failures=True))
-            self.assertEqual("success", _completed_family_status({}, run_had_failures=False))
         with tempfile.TemporaryDirectory() as tmp:
             job = Path(tmp)
             (job / "images").mkdir()
@@ -95,6 +97,7 @@ class FlowRegressionTests(unittest.TestCase):
             with (
                 patch("core.publish.load_job", return_value={"r2_prefix": "current/prefix", "category_id": "test"}),
                 patch("core.release_manifest.build_release_manifest", return_value=release),
+                patch("core.product_family.read_product_family", return_value={'family':{'parent_asin':'P','children':[{'asin':'B1'}]}}),
             ):
                 result = publish.publish_approved_release(
                     job_dir=job, plugin=SimpleNamespace(category_id="test"), upload=False,
@@ -102,8 +105,8 @@ class FlowRegressionTests(unittest.TestCase):
             self.assertEqual(["main"], [row["role"] for row in result["tasks"]])
             self.assertEqual(["func_02"], [row["role"] for row in result["warnings"]])
 
-    def test_extra_source_task_stays_visible_without_blocking_a_satisfied_required_slot(self) -> None:
-        from core.release_manifest import _assign_required_slots, _child_status, review_queue
+        # extra source task stays visible without blocking a satisfied required slot
+        from core.release_manifest import _assign_required_slots, _child_status
 
         rows = [
             {"child": "B1", "role": "func", "role_prefix": "func", "final_decision": "blocked_task", "required_slot": False},
@@ -118,70 +121,9 @@ class FlowRegressionTests(unittest.TestCase):
             [{"role": "func", "final_decision": "blocked_task"}],
             child["optional_unresolved_tasks"],
         )
-        review_rows = [
-            {**rows[0], "final_decision": "awaiting_review"},
-            {**rows[1], "final_decision": "awaiting_review"},
-        ]
-        self.assertEqual(["func_02"], [row["role"] for row in review_queue({"rows": review_rows}, scope="required")])
-        self.assertEqual(["func"], [row["role"] for row in review_queue({"rows": review_rows}, scope="optional")])
-        plugin = SimpleNamespace(category_id="bed_frame")
-        common = {
-            "job": "job", "scope": "required", "list": False,
-            "approve": True, "reject": False, "child": "", "role": "",
-            "reason": "batch approval",
-            "resolutions": "", "candidate_sha256": "",
-        }
-        with (
-            patch.object(factory, "_assert_runtime_dependencies"),
-            patch.object(factory, "load_job", return_value={}),
-            patch.object(factory, "_load_plugin_for_job", return_value=plugin),
-            patch("core.release_manifest.build_release_manifest", return_value={"rows": []}),
-            patch("core.release_manifest.review_queue", return_value=[]),
-            patch("core.release_manifest.record_human_reviews") as write_reviews,
-            patch("builtins.print") as emit,
-        ):
-            self.assertEqual(0, factory.cmd_review(argparse.Namespace(**common)))
-        write_reviews.assert_not_called()
-        self.assertIn('"status": "no_pending_reviews"', emit.call_args.args[0])
-        with (
-            patch.object(factory, "_assert_runtime_dependencies"),
-            patch.object(factory, "load_job", return_value={}),
-            patch.object(factory, "_load_plugin_for_job", return_value=plugin),
-            patch("core.release_manifest.build_release_manifest", return_value={"rows": []}),
-            patch("core.release_manifest.review_queue", return_value=[{"child": "B1", "role": "main"}]),
-            patch(
-                "core.release_manifest.record_human_reviews",
-                return_value={"status": "success", "template_readiness": "success"},
-            ) as write_reviews,
-            patch("builtins.print") as emit,
-        ):
-            self.assertEqual(0, factory.cmd_review(argparse.Namespace(**common)))
-        self.assertEqual([("B1", "main")], write_reviews.call_args.kwargs["targets"])
-        self.assertIn('"reviewed": 1', emit.call_args.args[0])
-        from core.release_manifest import ReleaseManifestError, record_human_reviews
-        warning_manifest = {"rows": [{
-            "child": "B1", "role": "main", "automatic_decision": "inconclusive",
-            "source_sha256": "d" * 64, "unresolved_checks": ["unauthorized_text"],
-            "qa_warning_gates": ["ocr_noise"], "candidate_sha256": "a" * 64,
-            "release_candidate_fingerprint": "b" * 64, "qa_policy_id": "qa-lite",
-            "qa_evidence_fingerprint": "c" * 64,
-        }]}
-        with tempfile.TemporaryDirectory() as tmp, patch(
-            "core.release_manifest.build_release_manifest", return_value=warning_manifest,
-        ):
-            with self.assertRaisesRegex(ReleaseManifestError, "Human verification"):
-                record_human_reviews(
-                    job_dir=tmp, plugin=plugin, targets=[("B1", "main")],
-                    decision="approve", reason="contact sheet checked",
-                )
-            record_human_reviews(
-                job_dir=tmp, plugin=plugin, targets=[("B1", "main")],
-                decision="approve", reason="Generic title is visible on a loose book, not the cabinet or a brand mark.",
-                resolutions=[{"check": "unauthorized_text", "source_sha256": "d" * 64,
-                              "candidate_sha256": "a" * 64, "conclusion": "confirmed", "evidence": "The text belongs to the book on the shelf, outside the cabinet surface."}],
-            )
-
     def test_source_inventory_coverage_keeps_failed_and_review_sources_visible(self) -> None:
+        from hashlib import sha256
+        main_sha, ref_sha = (sha256(data).hexdigest() for data in (b'main source', b'reference source'))
         from core.final_source_intents import (
             _current_source_intent_reviews,
             record_source_intent_review,
@@ -197,19 +139,19 @@ class FlowRegressionTests(unittest.TestCase):
 
         downloads = {
             "rows": [
-                {"child": "B1", "index": 0, "status": "ok", "source_sha256": "main-sha"},
+                {"child": "B1", "index": 0, "status": "ok", "source_sha256": main_sha},
                 {"child": "B1", "index": 1, "status": "failed", "error": "invalid image"},
                 {"child": "B1", "index": 2, "status": "ok", "source_sha256": "review-sha"},
                 {"child": "B1", "index": 3, "status": "ok", "source_sha256": "classify-sha"},
-                {"child": "B1", "index": 4, "status": "ok", "source_sha256": "reference-sha"},
-                {"child": "B1", "index": 5, "status": "ok", "source_sha256": "reference-sha"},
+                {"child": "B1", "index": 4, "status": "ok", "source_sha256": ref_sha},
+                {"child": "B1", "index": 5, "status": "ok", "source_sha256": ref_sha},
             ],
         }
         intents = [
-            {"child": "B1", "source_index": 0, "status": "success", "role": "main", "source_sha256": "main-sha", "input_revision_id": "main-rev"},
+            {"child": "B1", "source_index": 0, "status": "success", "role": "main", "source_sha256": main_sha, "input_revision_id": "main-rev"},
             {"child": "B1", "source_index": 2, "status": "success", "role": "review_required", "source_sha256": "review-sha", "input_revision_id": "review-rev", "classification_reason": "ambiguous authored content"},
             {"child": "B1", "source_index": 3, "status": "failed", "role": "failed", "source_sha256": "classify-sha", "input_revision_id": "classify-rev", "error": "image evidence unavailable"},
-            *[{"child": "B1", "source_index": index, "status": "success", "role": "reference_only", "source_sha256": "reference-sha",
+            *[{"child": "B1", "source_index": index, "status": "success", "role": "reference_only", "source_sha256": ref_sha,
                "input_revision_id": f"reference-{index}", "classification_reason": "No separate output needed"} for index in (4, 5)],
         ]
         from core import production
@@ -221,26 +163,86 @@ class FlowRegressionTests(unittest.TestCase):
             resumed = production._run_stage("classify", request=request)
         self.assertEqual(current["failures"], resumed["failures"])
         self.assertFalse(production._stage_has_usable_output("classify", {"tasks": [conflict]}))
-        self.assertEqual("retryable", _stage_failure({**conflict, "visual_evidence": {"status": "failed"}})["task_status"])
-        reference = dict(kind='product_evidence', source_id='source_04', sha256='reference-sha')
+        failure = _stage_failure(conflict)
+        self.assertEqual("blocked", failure["task_status"])
+        self.assertEqual("source_review_required", failure["task"]["reason_code"])
+        reference = dict(kind='product_evidence', source_id='source_04', sha256=ref_sha)
         tasks = [
-            {"child": "B1", "role": "main", "source_sha256": "main-sha", "source_intent_revision_id": "main-rev", 'generation_references': [reference]},
+            {"child": "B1", "role": "main", "source_index":5,"source_sha256": ref_sha, 'task_fingerprint':'a'*64,'generation_references': [reference]},
             {'child': 'B1', 'role': 'func', 'generation_references': [reference]},
             {'child': 'B2', 'role': 'scene', 'generation_references': [reference]},
             {'child': 'B1', 'role': 'scene', 'generation_references': [{**reference, 'kind': 'design_reference'}]},
         ]
         with (
+            tempfile.TemporaryDirectory() as root,
             patch("core.release_manifest.read_download_manifest", return_value=downloads),
             patch("core.release_manifest.read_final_source_intents", return_value=intents),
-            patch("core.release_manifest.row_in_scope", return_value=True),
+            patch("core.run_scope.read_run_scope",return_value={"selected_children":["B1","B2"],"selected_sources":{"B1":list(range(7)),"B2":[]}}),
         ):
-            coverage = source_inventory_coverage(job_path=Path("unused"), plugin=SimpleNamespace(), tasks=tasks)
+            from core.image_response import RESPONSE_SCHEMA
+            from core.io import write_json
+            job=Path(root)
+            attempt = '1' * 32
+            record=job/'reports/image_responses'/('b'*64)/(attempt + '.json')
+            refs=[dict(kind='edit_base',source_id='source_00',sha256=main_sha),reference]
+            audit=dict(logical_task_id='generate:B1:main',response_binding=record.parent.name,attempt_id=attempt,
+                       task_fingerprint='a'*64,references=[dict(r,attachment_number=i) for i,r in enumerate(refs,1)],
+                       inputs=[dict(original_sha256=r['sha256'],sent_sha256='c'*64) for r in refs])
+            write_json(record,dict(schema=RESPONSE_SCHEMA,binding=record.parent.name,status='finalized',raw_sha256='d'*64,request_audit=audit))
+            selection = {('B1','main'):(record.parent.name,attempt)}
+            other_attempt = '2' * 32
+            other = {**audit, 'attempt_id':other_attempt,
+                     'references':[dict(kind='product_evidence',source_id='source_05',sha256=ref_sha,attachment_number=1)],
+                     'inputs':[dict(original_sha256=ref_sha,sent_sha256='e'*64)]}
+            write_json(record.with_name(other_attempt+'.json'), dict(schema=RESPONSE_SCHEMA,binding=record.parent.name,
+                       status='finalized',raw_sha256='f'*64,request_audit=other))
+            self.assertEqual(0,source_inventory_coverage(job_path=job, plugin=SimpleNamespace(), tasks=tasks)['covered_count'])
+            coverage = source_inventory_coverage(job_path=job, plugin=SimpleNamespace(), tasks=tasks, delivered_bindings=selection)
+            # Formed jobs use their selected attachments even when the gallery
+            # proposed a different original. True receipt gaps still stay visible.
+            scene_receipt=record.parent.parent/('c'*64)/(other_attempt+'.json')
+            scene_audit={**audit,'logical_task_id':'generate:B1:scene','response_binding':scene_receipt.parent.name,
+                         'attempt_id':other_attempt,'references':audit['references'][:1],'inputs':audit['inputs'][:1]}
+            write_json(scene_receipt,dict(schema=RESPONSE_SCHEMA,binding=scene_receipt.parent.name,status='finalized',
+                                          raw_sha256='d'*64,request_audit=scene_audit))
+            scene_tasks=[
+                {**tasks[0], 'formation_status':'ready', 'generation_references':refs},
+                *tasks[1:-1],
+                {**tasks[-1], 'source_index':4, 'source_sha256':ref_sha, 'task_fingerprint':'a'*64,
+                 'formation_status':'ready', 'generation_references':refs[:1]},
+            ]
+            scene_selection={**selection,('B1','scene'):(scene_receipt.parent.name,other_attempt)}
+            scene_intents=[{**v,'role':'scene'} if v['source_index']==4 else v for v in intents]
+            with patch('core.release_manifest.read_final_source_intents',return_value=scene_intents):
+                result=source_inventory_coverage(job_path=job,plugin=SimpleNamespace(),tasks=scene_tasks,delivered_bindings=scene_selection)
+                self.assertEqual('covered',result['rows'][4]['status'])
+                self.assertEqual(['main', 'scene'], result['rows'][0]['allocated_roles'])
+                self.assertEqual('reference_only', result['rows'][5]['status'])
+                self.assertEqual([], result['rows'][5]['allocated_roles'])
+                missing=source_inventory_coverage(job_path=job,plugin=SimpleNamespace(),tasks=scene_tasks,delivered_bindings=selection)
+                self.assertEqual('covered', missing['rows'][4]['status'])
+                self.assertEqual(['scene'], missing['rows'][0]['unattached_roles'])
+            from core.release_manifest import _production_task_completion
+            complete_row = dict(child='B1',role='main',required_slot=True,final_decision='approved')
+            missing = {**coverage,'rows':[coverage['rows'][5]]}
+            outcome = _production_task_completion([complete_row],expected_required=1,source_coverage=missing,frozen={'B1':['main']})
+            self.assertFalse(outcome['full_image_delivery_complete'])
+            self.assertEqual('success',outcome['required']['status'])
+            review={**coverage,'rows':[coverage['rows'][2]],'unformed_slots':[]}
+            review['rows']=[{**review['rows'][0],'allocated_roles':['main']}]
+            outcome=_production_task_completion([complete_row],expected_required=1,source_coverage=review,frozen={'B1':['main']})
+            self.assertTrue(outcome['frozen_inventory_complete'])
+            self.assertEqual('review_required',outcome['source_inventory_issues'][0]['status'])
+            self.assertFalse(outcome['full_image_delivery_complete'])
         self.assertEqual("warnings", coverage["status"])
         self.assertEqual(
-            ["covered", "download_failed", "review_required", "source_intent_failed", "reference_only", "reference_only"],
+            ["covered", "download_failed", "review_required", "source_intent_failed", "covered", "awaiting_attachment", "download_failed"],
             [row["status"] for row in coverage["rows"]],
         )
-        self.assertEqual(['main', 'func'], coverage['rows'][4]['image_task_roles'])
+        self.assertEqual(['main'], coverage['rows'][4]['image_task_roles'])
+        self.assertEqual(['main'], coverage['rows'][5]['unattached_roles'])
+        self.assertEqual(2,coverage['covered_count'])
+        self.assertEqual('product_evidence',coverage['rows'][4]['sent_attachments'][0]['kind'])
         self.assertEqual('No separate output needed', coverage['rows'][4]['disposition_reason'])
         self.assertEqual([], coverage['rows'][5]['image_task_roles'])
         # Planning now retains unresolved source records instead of aliasing the
@@ -269,14 +271,14 @@ class FlowRegressionTests(unittest.TestCase):
             ))
         completion = _production_task_completion(
             [{"child": "B1", "role": "main", "final_decision": "approved", "required_slot": True}],
-            source_coverage=coverage,
+            expected_required=1, source_coverage=coverage,
         )
         self.assertEqual("success", completion["status"])
         self.assertEqual(
             "success",
             _production_task_completion(
                 [{"child": "B1", "role": "main", "final_decision": "approved", "required_slot": True}],
-                source_coverage={"status": "incomplete", "rows": []},
+                expected_required=1, source_coverage={"status": "incomplete", "rows": []},
             )["status"],
         )
         self.assertEqual(
@@ -317,7 +319,6 @@ class FlowRegressionTests(unittest.TestCase):
             patch("core.release_manifest.scoped_family_children", return_value=[{"asin": "B1"}]),
             patch("core.release_manifest.required_role_policy", return_value=SimpleNamespace(counts={"main": 1}, policy_id="policy")),
             patch("core.release_manifest.image_branch_currentness", return_value=(False, "FinalSourceIntent inventory mismatch")),
-            patch("core.release_manifest._optional_image_tasks", return_value=[]),
             patch("core.release_manifest.source_inventory_coverage", return_value=coverage),
             patch("core.release_manifest._persist_release_manifest", side_effect=lambda _job, payload: payload),
         ):
@@ -328,15 +329,15 @@ class FlowRegressionTests(unittest.TestCase):
         self.assertEqual(0, incomplete_release['diagnostics']['current_candidate_count'])
         self.assertEqual('FinalSourceIntent inventory mismatch', incomplete_release['diagnostics']['image_branch_error'])
         self.assertIn('repair_current_image_branch_before_generation', incomplete_release['diagnostics']['next_actions'])
-        self.assertNotIn('complete_required_generation_qa_or_review', incomplete_release['diagnostics']['next_actions'])
+        self.assertNotIn('complete_required_generation_or_publishing_review', incomplete_release['diagnostics']['next_actions'])
         self.assertEqual(coverage, incomplete_release["source_inventory_coverage"])
 
-    def test_release_missing_candidate_takes_precedence_over_other_review(self) -> None:
+    def test_release_publishes_valid_candidate_and_keeps_invalid_binding_blocked(self) -> None:
         from core.candidate_state import CandidateStateError
         from core.release_manifest import _assign_required_slots, _child_status, build_release_manifest
 
         rows = [
-            {"child": "B1", "role": "main", "role_prefix": "main", "final_decision": "awaiting_review", "required_slot": False},
+            {"child": "B1", "role": "main", "role_prefix": "main", "final_decision": "approved", "required_slot": False},
             {"child": "B1", "role": "func", "role_prefix": "func", "final_decision": "awaiting_generation", "required_slot": False},
         ]
         _assign_required_slots(rows, {"main": 1, "func": 1})
@@ -353,7 +354,7 @@ class FlowRegressionTests(unittest.TestCase):
         ]
         scene_candidate = {
             "candidate_sha256": "a" * 64, "output_path": "images/scene.png",
-            "task_prompt_fingerprint": "prompt-scene",
+            "task_prompt_fingerprint": "prompt-scene", "provider_name": "fixture-provider",
         }
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -367,16 +368,16 @@ class FlowRegressionTests(unittest.TestCase):
             ]}),
             patch("core.release_manifest.read_image_tasks", return_value={"tasks": tasks}),
             patch("core.release_manifest.validate_task_inventory"),
-            patch("core.release_manifest._review_rows", return_value={}),
             patch("core.release_manifest.current_candidate", side_effect=[CandidateStateError("manifest bytes changed"), scene_candidate]),
-            patch("core.release_manifest.task_record_current", return_value={}),
+            patch("core.release_manifest.load_status",return_value={"tasks":{}}),
+            patch("core.release_manifest.production_candidate_error", return_value=""),
+            patch("core.release_manifest.production_reference_error", return_value=""),
             patch("core.release_manifest.source_inventory_coverage", return_value={"status": "success", "rows": []}),
         ):
             release = build_release_manifest(job_dir=tmp, plugin=SimpleNamespace(category_id="test"))
         decisions = {row["role"]: row["final_decision"] for row in release["rows"]}
         self.assertEqual("blocked_candidate", decisions["main"])
-        self.assertEqual("awaiting_qa", decisions["scene"])
-        self.assertEqual("not_run", next(row for row in release["rows"] if row["role"] == "scene")["automatic_decision"])
+        self.assertEqual("approved", decisions["scene"])
         self.assertIn("CandidateStateError", next(row for row in release["rows"] if row["role"] == "main")["task_error"])
 
     def test_publish_manifest_rejects_foreign_paths(self) -> None:
@@ -429,41 +430,6 @@ class FlowRegressionTests(unittest.TestCase):
         self.assertNotIn("STALE-SKU", text)
         self.assertNotIn("STALE-PARENT", text)
 
-    def test_explicit_debug_template_stage_writes_excel_by_default(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            job_dir = Path(tmp)
-            job_dir.mkdir(exist_ok=True)
-            captured = {}
-
-            def fake_run_job(request, *, stages):
-                captured["request"] = request
-                captured["stages"] = stages
-                return {"workflow_status": "success"}
-
-            args = argparse.Namespace(
-                job=str(job_dir),
-                category="bed_frame",
-                config="",
-                stages="template",
-                workers=1,
-                limit=0,
-                upload=False,
-                write_excel=False,
-                resume=False,
-                dry_run=False,
-                production=False,
-                template_mode="draft",
-            )
-            with (
-                patch.object(factory, "load_job", return_value={"category_id": "bed_frame"}),
-                patch.object(factory, "_load_plugin_for_job", return_value=SimpleNamespace(category_id="bed_frame")),
-                patch.object(factory, "_assert_plugin_production_ready"),
-                patch.object(factory, "load_env"),
-                patch("core.production.run_job", side_effect=fake_run_job),
-            ):
-                self.assertEqual(0, factory.cmd_run(args))
-        self.assertEqual(["template"], captured["stages"])
-        self.assertTrue(captured["request"].write_excel)
 
 
 if __name__ == "__main__":

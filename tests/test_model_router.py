@@ -26,26 +26,63 @@ class ModelRouterTests(unittest.TestCase):
         directory=tempfile.TemporaryDirectory();self.addCleanup(directory.cleanup)
         self.receipts=Path(directory.name)
 
-    def test_visual_planning_keeps_registry_priority_for_primary_director(self) -> None:
+    def test_visual_planning_uses_configured_sol_route(self) -> None:
         from pathlib import Path
         registry_path = Path(__file__).resolve().parents[1] / "configs/api_registry.json"
         registry = json.loads(registry_path.read_text(encoding="utf-8"))
         planners = [row for row in registry["providers"] if row.get("scope") == "visual_planning"]
+        keys = {row["key_env"]: "synthetic-" + row["name"] for row in planners if row.get("key_env")}
         with patch.dict("os.environ", {
-            "AMAZON_FACTORY_API_REGISTRY": "", "AMAZON_FACTORY_API_REGISTRY_FILE": str(registry_path),
-            **{row["key_env"]: "synthetic-routing-key" for row in planners},
+            "AMAZON_FACTORY_API_REGISTRY": "", "AMAZON_FACTORY_API_REGISTRY_FILE": str(registry_path), **keys,
         }, clear=False):
             clients = model_router.clients_for_scope("visual_planning")
-            active = sorted((row for row in planners if row.get("enabled")), key=lambda row: row["priority"], reverse=True)
-            self.assertEqual([row["name"] for row in active], [row["name"] for row in clients])
-        self.assertEqual('zivv_gemini_38_flash_tiered_visual_planning',clients[0]['name'])
-        self.assertEqual('gemini-3.8-flash-tiered',clients[0]['model'])
-        ordered = ordered_gemini_clients(
-            clients, "prompt", [], client_scope="visual_planning", request_id="would-rotate",
+        self.assertCountEqual(
+            [(row["name"], row["model"]) for row in planners if row.get("enabled", True)],
+            [(client["name"], client["model"]) for client in clients],
         )
-        self.assertEqual(clients, ordered)
+        sol = next(client for client in clients if client["name"] == "railway_gpt_62_sol_896_visual_planning")
+        self.assertEqual("gpt-6.2-sol", sol["model"])
+        from core.planning_lookup import original_route
+        from hashlib import sha256
+        from core.provider_policy import load_provider_policy
+        import os
+        # Replay a frozen registry with a retired planner, a renamed account and a permitted peer on the same gateway.
+        base = next(row for row in planners if row['name'] == sol['name'])
+        peer = dict(base, name='independent_peer', base_url='https://gateway.example/v1', api_key='peer-fixture', key_env='')
+        retired = dict(peer, name='modelshare_gpt61_visual_planning', api_key='rotated-fixture')
+        alias = dict(retired, name='old_backup', key_env='MODEL_SHARE_FIXED_API_KEY')
+        anonymous = dict(retired, name='unnamed_backup', api_key='old-fixture')
+        policy = load_provider_policy()
+        accounts = dict(policy['forbidden_provider_accounts'])
+        accounts['modelshare'] = [sha256(b'old-fixture').hexdigest()]
+        frozen = dict(os.environ, AMAZON_FACTORY_API_REGISTRY=json.dumps([retired, alias, anonymous, peer]))
+        with patch.object(api_registry, 'load_provider_policy', return_value=dict(policy, forbidden_provider_accounts=accounts)):
+            self.assertEqual(['independent_peer'], [c['name'] for c in api_registry.model_clients_for_scope('visual_planning', settings=frozen)])
+            self.assertIsNone(original_route(retired['name'], settings=frozen))
+        import base64
+        import io
+        from PIL import Image
+        from core.vision_gemini_client import _openai_chat_payload, _openai_responses_payload
+        official = next(c for c in clients if c['name'] == 'openai_official_gpt62_sol_planning')
+        self.assertGreater(int(sol['priority']), int(official['priority']))
+        self.assertEqual(('https://api.openai.com/v1', 'openai_responses', sol['model']),
+                         (official['base_url'], official['protocol'], official['model']))
+        refs = [self.receipts / f'{color}.png' for color in ('red', 'blue')]
+        for path in refs:
+            Image.new('RGB', (1600, 1200), path.stem).save(path)
+        payload = _openai_chat_payload(sol['model'], 'Both references are required.', refs, sol)
+        parts = payload['messages'][-1]['content']
+        responses = _openai_responses_payload(official['model'], parts[0]['text'], refs, official)
+        official_parts = responses['input'][-1]['content']
+        self.assertEqual('Both references are required.', parts[0]['text'])
+        self.assertEqual(parts[0]['text'], official_parts[0]['text'])
+        for part, official_part, color in zip(parts[1:], official_parts[1:], ('red', 'blue'), strict=True):
+            self.assertTrue(part['image_url']['url'] == official_part['image_url'], 'Planning attachment bytes differ')
+            with Image.open(io.BytesIO(base64.b64decode(part['image_url']['url'].split(',', 1)[1]))) as ref:
+                self.assertEqual((896, 672), ref.size)
+                self.assertGreater(ref.getpixel((10,10))[0 if color=='red' else 2], 240)
 
-    def test_registry_requires_explicit_scope(self) -> None:
+        # registry requires explicit scope
         from tests.continuity_contract_fixture import verify_routes
         verify_routes(self)
         from tests.audit_recovery_fixture import verify_registry_contract
@@ -116,10 +153,6 @@ class ModelRouterTests(unittest.TestCase):
             with Image.new("RGB", (32, 32), color) as image:
                 image.save(buffer, format="PNG")
             images.append(buffer.getvalue())
-        buffer = io.BytesIO()
-        with Image.new("RGB", (32, 32), "white") as image:
-            image.save(buffer, format="PNG")
-        mask = buffer.getvalue()
         for response_model in (None, sunburst["model"]):
             from core.image_response import begin_response,submit_response,response_directory,response_binding
             task={'job_dir':str(self.receipts),'logical_task_id':'wire:'+str(response_model),
@@ -136,7 +169,7 @@ class ModelRouterTests(unittest.TestCase):
                     transport.urllib.request, "urlopen", return_value=response) as send, patch.object(
                     transport, "_decode_image_response", return_value=b"candidate"):
                 transport.generate_with_registry_image_provider(provider_name=spec.name, image_inputs=images,
-                    prompt="Exact fixture task", region_map_bytes=mask, request_audit=audit,
+                    prompt="Exact fixture task", request_audit=audit,
                     request_observer=lambda snapshot:submit_response(receipt,snapshot))
             request = send.call_args.args[0]
             message = BytesParser(policy=policy.default).parsebytes(
@@ -148,23 +181,25 @@ class ModelRouterTests(unittest.TestCase):
             self.assertEqual(b"high", fields["quality"])
             self.assertEqual(b"1024x1024", fields["size"])
             files = [part.get_payload(decode=True) for part in parts if part.get_filename()]
-            self.assertEqual(images, files[:2])
-            self.assertEqual(3, len(files))
+            self.assertEqual(images, files)
+            self.assertEqual(2, len(files))
             self.assertTrue(all(part.get_param("name", header="content-disposition") == "image[]" for part in parts if part.get_filename()))
-            from PIL import ImageChops
-            with Image.open(io.BytesIO(mask)) as original, Image.open(io.BytesIO(files[2])) as sent_mask:
-                self.assertIsNone(ImageChops.difference(original, sent_mask).getbbox())
             self.assertEqual("gateway-fixture", audit["remote_request_id"])
             self.assertEqual("gateway_reported_not_independently_verified" if response_model else "configured_alias_only",
                              audit["model_identity_verification"])
+
 
     def test_visual_planning_budget_keeps_cross_endpoint_fallback(self) -> None:
         clients = [
             {"name": name, "base_url": "https://subrouter.ai/v1", "protocol": "openai", "key_env": key}
             for name, key in (("cavoti", "CAVOTI_KEY"), ("stable", "STABLE_KEY"), ("lz", "LZ_KEY"), ("zero", "ZERO_KEY"))
-        ] + [{"name": "ccsub", "base_url": "https://ccsub.net/v1", "protocol": "openai", "key_env": "CCSUB_KEY"}]
+        ] + [{"name": "reserve", "base_url": "https://reserve.fixture.invalid/v1", "protocol": "openai", "key_env": "RESERVE_KEY"}]
         bounded = _bounded_visual_planning_clients(clients, 4)
-        self.assertEqual(["cavoti", "stable", "lz", "ccsub", "zero"], [row["name"] for row in bounded])
+        self.assertEqual(["cavoti", "stable", "lz", "reserve", "zero"], [row["name"] for row in bounded])
+        with patch("core.vision_gemini_client.model_health_scores", return_value={}):
+            self.assertEqual(clients, ordered_gemini_clients(clients, "prompt", [], client_scope="visual_planning"))
+        with patch("core.vision_gemini_client.model_health_scores", return_value={"cavoti": -1}):
+            self.assertEqual(clients[1:] + clients[:1], ordered_gemini_clients(clients, "prompt", [], client_scope="visual_planning"))
         self.assertNotEqual(
             _visual_transport_failure_domain(clients[0]),
             _visual_transport_failure_domain(clients[1]),
@@ -182,7 +217,7 @@ class ModelRouterTests(unittest.TestCase):
         ]
         with (
             patch("core.vision_gemini_client.gemini_clients", return_value=[client]),
-            patch("core.vision_gemini_client._post_json_preserve_redirects", side_effect=bodies) as request,
+            patch("core.vision_gemini_client._post_json_once", side_effect=bodies) as request,
             patch.dict("os.environ", {"AMAZON_FACTORY_VISUAL_PLANNER_ATTEMPTS": "1"}, clear=False),
         ):
             result = gemini_stream_generate(
@@ -194,7 +229,7 @@ class ModelRouterTests(unittest.TestCase):
         self.assertEqual("good", result)
         self.assertEqual(2, request.call_count)
 
-    def test_visual_planning_physical_request_budget_is_enforced(self) -> None:
+    def test_durable_request_submits_once_and_tracks_each_transport(self) -> None:
         from http.client import IncompleteRead
         clients = [
             {
@@ -206,23 +241,33 @@ class ModelRouterTests(unittest.TestCase):
             for name in ("primary", "fallback")
         ]
         invalid = json.dumps({"choices": [{"message": {"content": "bad"}}]})
+        def transport(*responses):
+            pending=iter(responses)
+            def send(*args,on_submit,**kwargs):
+                on_submit()
+                result=next(pending)
+                if isinstance(result,Exception):raise result
+                return result
+            return send
+        from core.service_response import request_admission_scope
         with (
+            request_admission_scope(__file__,'single-planner-receipt'),
             patch("core.vision_gemini_client.gemini_clients", return_value=clients),
             patch(
-                "core.vision_gemini_client._post_json_preserve_redirects",
-                side_effect=[invalid, invalid],
+                "core.vision_gemini_client._post_json_once",
+                side_effect=transport(invalid),
             ) as request,
         ):
             with self.assertRaises(VisionRequestError) as raised:
                 gemini_stream_generate(
                     "prompt", [], client_scope="visual_planning", attempts=2,
-                    total_timeout_seconds=10, max_physical_requests=2,
+                    total_timeout_seconds=10, 
                     response_validator=lambda _text: False,
                     request_id="physical-budget-test",
                 )
-        self.assertEqual(2, request.call_count)
+        self.assertEqual(1,request.call_count)
         self.assertEqual("validation_failure", raised.exception.failure_kind)
-        self.assertEqual(2, raised.exception.metadata["physical_request_count"])
+        self.assertEqual(1,raised.exception.metadata["physical_request_count"])
         client = {
             "name": "planner", "family": "openai_vision", "scope": "visual_planning",
             "base_url": "https://planner.example/v1", "api_key": "secret",
@@ -233,13 +278,13 @@ class ModelRouterTests(unittest.TestCase):
         good = json.dumps({"choices": [{"message": {"content": "good"}}]})
         events = []
         with patch("core.vision_gemini_client.gemini_clients", return_value=[client, fallback]), patch(
-            "core.vision_gemini_client._post_json_preserve_redirects", side_effect=[IncompleteRead(b'{"choices": [', 100), good],
+            "core.vision_gemini_client._post_json_once", side_effect=transport(IncompleteRead(b'{"choices": [', 100), good),
         ) as truncated, patch("core.vision_gemini_client._deadline_sleep"):
             self.assertEqual("good", gemini_stream_generate("prompt", [], client_scope="visual_planning",
-                total_timeout_seconds=10, max_physical_requests=2, request_id="truncated-response-test", attempt_observer=events.append))
+                total_timeout_seconds=10,  request_id="truncated-response-test", attempt_observer=events.append))
         self.assertEqual(2, truncated.call_count)
-        self.assertEqual(["transport_failure", "success"], [event['status'] for event in events if event.get('event') != 'request_budget'])
-        self.assertEqual([0, 1, 2], [event['physical_request_count'] for event in events if event.get('event') == 'request_budget'])
+        self.assertEqual(["transport_failure", "success"], [event['status'] for event in events if event.get('event') != 'request_count'])
+        self.assertEqual([0, 1, 2], [event['physical_request_count'] for event in events if event.get('event') == 'request_count'])
         self.assertEqual('{"choices": [', next(event['response_body'] for event in events if event.get('status') == 'transport_failure'))
         events.clear()
         from contextlib import nullcontext
@@ -251,13 +296,13 @@ class ModelRouterTests(unittest.TestCase):
                 side_effect=[ProviderQueueUnavailable("planner", "busy"), nullcontext()],
             ) as admission,
             patch(
-                "core.vision_gemini_client._post_json_preserve_redirects", return_value=good,
+                "core.vision_gemini_client._post_json_once", side_effect=transport(good),
             ) as request,
             patch("core.vision_gemini_client._deadline_sleep"),
         ):
             result = gemini_stream_generate(
                 "prompt", [], client_scope="visual_planning",
-                total_timeout_seconds=30, max_physical_requests=1,
+                total_timeout_seconds=30, 
                 response_validator=lambda text: text == "good",
                 request_id="queue-budget-test",
                 attempt_observer=events.append,
@@ -266,7 +311,7 @@ class ModelRouterTests(unittest.TestCase):
         self.assertEqual(2, admission.call_count)
         self.assertEqual(1, request.call_count)
         self.assertEqual(17,request.call_args.kwargs['timeout_seconds'])
-        self.assertEqual([0, 0, 1], [event['physical_request_count'] for event in events if event.get('event') == 'request_budget'])
+        self.assertEqual([0, 0, 1], [event['physical_request_count'] for event in events if event.get('event') == 'request_count'])
 
 
 if __name__ == "__main__":

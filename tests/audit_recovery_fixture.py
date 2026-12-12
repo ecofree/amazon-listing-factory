@@ -20,28 +20,25 @@ def verify_registry_contract(test):
         test.assertEqual([],model_router.validate_routes(required_scopes=())[0])
     clients=[image,*[{'name':scope,'family':'gemini','scope':[scope],'protocol':'openai','base_url':'https://example.invalid/v1',
         'api_key':'dummy','model':'fixture-vision','capabilities':list(api_registry.REQUIRED_SCOPE_CAPABILITIES[scope])}
-        for scope in ('visual_planning', 'vision_qa')]]
+        for scope in ('visual_planning',)]]
     with patch.dict(os.environ,{'AMAZON_FACTORY_API_REGISTRY':json.dumps(clients)}):
         test.assertEqual([],model_router.validate_routes()[0])
-        test.assertTrue(model_router.clients_for_scope('vision_qa'))
+        test.assertTrue(model_router.clients_for_scope('visual_planning'))
     for retired in ('async_image_generation','openai_chat_completions_image','highwayapi'):
         with patch.dict(os.environ,{'AMAZON_FACTORY_API_REGISTRY':json.dumps([{**image,'api_type':retired}])}):
             test.assertTrue(api_registry.validate_registry()[0])
             test.assertEqual([],api_registry.image_provider_names())
     from types import SimpleNamespace
-    from core.production import JobRunRequest, _assert_production_entry_requirements, _stage_input_revision
+    from core.production import JobRunRequest, _assert_production_entry_requirements
     with TemporaryDirectory() as tmp, patch('core.job.load_job', return_value={}), patch(
             'core.template_runtime.load_template_env', return_value={}), patch(
             'core.template_runtime.template_job_with_defaults', return_value={}), patch(
             'core.model_router.validate_routes', return_value=([], [])) as routes:
         request=JobRunRequest(job_dir=Path(tmp),plugin=SimpleNamespace(category_id='fixture'),production=True,dry_run=True)
-        _assert_production_entry_requirements(request,['qa'])
-        test.assertEqual(('vision_qa',),routes.call_args.kwargs['required_scopes'])
-        routes.reset_mock(); _assert_production_entry_requirements(request,['generate']); routes.assert_not_called()
-        (Path(tmp)/'job.json').write_text('{}')
-        with patch('core.run_scope.scope_input_revision', return_value='fixed-scope'), patch(
-                'core.vision_gemini_client.gemini_scope_execution_revision', side_effect=['model-one','model-two']):
-            test.assertNotEqual(_stage_input_revision('qa',request),_stage_input_revision('qa',request))
+        _assert_production_entry_requirements(request,['generate'])
+        routes.assert_not_called()
+        _assert_production_entry_requirements(request,['classify'])
+        routes.assert_not_called()
 
 
 def verify_service_receipts(test):
@@ -102,13 +99,108 @@ def verify_service_receipts(test):
         test.assertEqual(b'recovered',perform_request(root,['child:E'],identity,lambda:b'recovered'))
 
 
+def verify_apify_auth_recovery(test):
+    from tests.test_remediation_execution import enrolled
+    from core.source_fetch.apify_client import ApifyClient
+    from core.service_response import RequestRejected
+    from core.status import exception_recovery
+    from core import production_batch as batch
+    from core.io import read_json,write_json
+    import io,urllib.error
+    with enrolled() as (ledger,row,job),patch.dict(os.environ,APIFY_TOKEN='old'):
+        client=ApifyClient('old','fixture',receipt_root=job/'source/apify_requests');calls=[]
+        def refused(request,**kwargs):
+            calls.append(request.get_method())
+            raise urllib.error.HTTPError(request.full_url,401,'Unauthorized',{},io.BytesIO(b'{"error":{"type":"user-or-token-not-found"}}'))
+        with patch('core.source_fetch.apify_client.urllib.request.urlopen',side_effect=refused):
+            for _ in range(2):
+                with test.assertRaises(RequestRejected) as caught:client.fetch_product('B000000001')
+        test.assertEqual(['POST'],calls)
+        receipt=next((job/'source/apify_requests').glob('*.json'));saved=read_json(receipt)
+        test.assertEqual('known_failure',saved['status']);test.assertEqual(401,saved['http_status'])
+        test.assertTrue(saved['known_not_executed']);test.assertTrue(receipt.with_suffix('.rejection').is_file())
+        status,metadata=exception_recovery(caught.exception,'fetch')
+        test.assertEqual(('retryable','configuration_failure'),(status,metadata['reason_code']))
+        write_json(job/'job_state.json',{'tasks':{'fetch':{'owner_stage':'fetch','status':status,**metadata}}})
+        batch._settle(ledger,row,expired=False)
+        current=ledger.rows()[0];test.assertEqual('exception',current['state'])
+        test.assertFalse(ledger.requeue(row['id'],review_revision=batch.review_revision(job,ledger=ledger)))
+        os.environ['APIFY_TOKEN']='restored'
+        test.assertTrue(ledger.requeue(row['id'],review_revision=batch.review_revision(job,ledger=ledger)))
+        current=ledger.claim(ttl=120);os.environ['FACTORY_BATCH_LEASE']=current['lease']
+        def accepted(request,**kwargs):
+            method=request.get_method();calls.append(method)
+            data={'data':{'id':'original-run'}} if method=='POST' else (
+                {'data':{'status':'SUCCEEDED','defaultDatasetId':'original-data'}} if '/actor-runs/' in request.full_url else [{'asin':'B000000001'}])
+            return io.BytesIO(json.dumps(data).encode())
+        with patch('core.source_fetch.apify_client.urllib.request.urlopen',side_effect=accepted):
+            for token in ('restored','later-rotation'):
+                ApifyClient(token,'fixture',receipt_root=receipt.parent).fetch_product('B000000001')
+        test.assertEqual(2,calls.count('POST'),'Changed credential recovers once; later rotation reuses the successful original run')
+        test.assertEqual(2,ledger.cost()['admitted_requests'])
+
+    # A rejected account must not strand healthy pool members; a saved run is
+    # still read with its original account after the pool order changes.
+    with enrolled() as (ledger,row,job):
+        client=ApifyClient(['invalid','account-a','account-b'],'fixture',receipt_root=job/'source/apify_requests')
+        calls=[]
+        def pooled(request,**kwargs):
+            credential=request.get_header('Authorization');method=request.get_method()
+            calls.append((method,credential))
+            if credential=='Bearer invalid':
+                raise urllib.error.HTTPError(request.full_url,401,'Unauthorized',{},io.BytesIO(b'{"error":{"type":"user-or-token-not-found"}}'))
+            if method!='POST':test.assertEqual('Bearer account-a',credential)
+            data={'data':{'id':'original-run'}} if method=='POST' else (
+                {'data':{'status':'SUCCEEDED','defaultDatasetId':'original-data'}} if '/actor-runs/' in request.full_url else [{'asin':'B000000001'}])
+            return io.BytesIO(json.dumps(data).encode())
+        with patch('core.source_fetch.apify_client.urllib.request.urlopen',side_effect=pooled):
+            test.assertEqual('B000000001',client.fetch_product('B000000001')['asin'])
+            restored=ApifyClient(['account-b','account-a','invalid'],'fixture',receipt_root=client.receipt_root)
+            test.assertEqual('B000000001',restored.fetch_product('B000000001')['asin'])
+        test.assertEqual(2,sum(method=='POST' for method,_ in calls))
+        test.assertEqual(2,ledger.cost()['admitted_requests'])
+
+    # Only the original transport's bounded refusal permits another route.
+    for actor, status, error_type, truncated, expected_paths in [
+        ('actor-tasks/fixture', 0, '', False, ['actor-tasks']),
+        ('fixture', 404, 'record-not-found', False, ['acts','actor-tasks']),
+        ('fixture', 429, 'rate-limit-exceeded', False, ['acts','acts']),
+        ('fixture', 404, 'upstream-error', False, ['acts']),
+        ('fixture', 429, 'rate-limit-exceeded', True, ['acts']),
+    ]:
+        with enrolled() as (ledger,row,job):
+            client=ApifyClient(['first','second'],actor,receipt_root=job/'source/apify_requests')
+            paths=[]
+            def remote(request,**kwargs):
+                if request.get_method() == 'POST':
+                    paths.append(request.full_url.split('/')[4])
+                    if status and len(paths) == 1:
+                        body=json.dumps({'error':{'type':error_type}}).encode()
+                        length=str(len(body) + int(truncated))
+                        raise urllib.error.HTTPError(request.full_url,status,'fixture',{'Content-Length':length},io.BytesIO(body))
+                    data={'data':{'id':'existing-run'}}
+                else:
+                    data=({'data':{'status':'SUCCEEDED','defaultDatasetId':'items'}} if '/actor-runs/' in request.full_url
+                          else [{'asin':'B000000001'}])
+                return io.BytesIO(json.dumps(data).encode())
+            with patch('core.source_fetch.apify_client.urllib.request.urlopen',side_effect=remote):
+                if status and len(expected_paths)==1:
+                    from core.service_response import ServiceOutcomeUnknown
+                    for _ in range(2):
+                        with test.assertRaises(ServiceOutcomeUnknown):
+                            client.fetch_product('B000000001')
+                else:
+                    for _ in range(2):
+                        test.assertEqual('B000000001',client.fetch_product('B000000001')['asin'])
+            test.assertEqual(expected_paths, paths)
+            test.assertEqual(len(paths),ledger.cost()['admitted_requests'])
+
+
 def verify_upstream_unknown_post(test):
     from core.source_fetch.apify_client import ApifyClient
     from core.copy_writer import CopyWriterConfig,_post_chat_completion,CopyWriterError
-    from core import ocr_scanner
     from core.service_response import ServiceOutcomeUnknown
-    from tests.image_boundary_fixture import native_bytes
-    import urllib.error,requests
+    import urllib.error
     with TemporaryDirectory() as tmp:
         root=Path(tmp);payload={'asins':['B000000001']}
         client=ApifyClient('dummy','offline~actor',receipt_root=root/'fetch')
@@ -131,82 +223,10 @@ def verify_upstream_unknown_post(test):
             for _ in range(2):
                 with test.assertRaises(CopyWriterError):_post_chat_completion(config,{'messages':[]})
             test.assertEqual(1,send.call_count)
-        source=root/'image.png';source.write_bytes(native_bytes())
-        with patch.object(ocr_scanner,'_api_token',return_value='dummy'),patch.object(ocr_scanner,'_ocr_enabled',return_value=True),patch.object(ocr_scanner.requests,'post',side_effect=requests.ReadTimeout('Reply lost after acceptance')) as send:
-            for _ in range(2):test.assertTrue(ocr_scanner.scan_image(source,receipt_root=root/'ocr').error)
-            test.assertEqual(1,send.call_count)
-        from types import SimpleNamespace
-        response=SimpleNamespace(raise_for_status=lambda:None,close=lambda:None,iter_content=lambda **kwargs:iter([b'{"data":{"jobId":"existing-ocr"}}']))
-        with patch.object(ocr_scanner,'_api_token',return_value='dummy'),patch.object(ocr_scanner,'_ocr_enabled',return_value=True),patch.object(ocr_scanner.requests,'post',return_value=response) as send,patch.object(ocr_scanner,'_poll_result',side_effect=[ocr_scanner.OcrResult(error='timeout'),ocr_scanner.OcrResult(raw_text='Known result')]) as poll:
-            test.assertTrue(ocr_scanner.scan_image(source,receipt_root=root/'ocr-known').error)
-            with patch.object(ocr_scanner, '_OCR_REQUEST_VERSION', 'changed-parser-policy'):
-                test.assertEqual('Known result',ocr_scanner.scan_image(source,receipt_root=root/'ocr-known').raw_text)
-            test.assertEqual(1,send.call_count);test.assertTrue(all(c.args[0]=='existing-ocr' for c in poll.call_args_list))
-    verify_ocr_completeness(test)
-
-
-def verify_ocr_completeness(test):
-    from core import ocr_scanner as ocr
-    from core.image_role_ocr import _canonical_ocr_evidence, ocr_evidence_for_image, cached_ocr_evidence_for_image
-    from types import SimpleNamespace
-    inline = {'ocrResults': [{'text': 'Shelf height 12 inches', 'confidence': .96, 'bbox': [1, 2, 3, 4]}]}
-    with patch.object(ocr, '_request_with_retries', side_effect=ConnectionError('full result unavailable')):
-        result = ocr._parse_result_payload({**inline, 'resultUrl': {'jsonUrl': 'https://example.invalid/full'}})
-        test.assertEqual(('partial', True), (result.completeness, result.has_text))
-        test.assertIn('result_fetch_failed', result.completeness_reasons)
-        test.assertTrue(result.error)
-        missing = ocr._parse_result_payload({'resultUrl': {'jsonUrl': 'https://example.invalid/full'}})
-        test.assertEqual(('unavailable', False), (missing.completeness, missing.has_text))
-    with TemporaryDirectory() as tmp:
-        root = Path(tmp); path = root/'source.png'; path.write_bytes(b'fixture')
-        with patch.object(ocr, 'scan_image', return_value=result):
-            evidence = ocr_evidence_for_image(path, cache_root=root/'cache')
-        test.assertTrue(evidence['available']); test.assertEqual('partial', evidence['completeness'])
-        test.assertTrue(evidence['lines']); test.assertEqual(evidence, cached_ocr_evidence_for_image(path, cache_root=root/'cache'))
-    test.assertEqual('unknown', ocr._parse_result_payload(inline).completeness)
-    complete = ocr._parse_result_payload({'rec_texts': [], 'rec_scores': []})
-    test.assertEqual(('complete', False), (complete.completeness, complete.has_text))
-    low = ocr._parse_result_payload({'rec_texts': ['Unreliable'], 'rec_scores': [.01]})
-    test.assertEqual(('complete', 'ocr_low_confidence'), (low.completeness, low.error))
-    response = SimpleNamespace(headers={}, content=b'{"rec_texts":["12 inches"],"rec_scores":[0.95]}', close=lambda: None)
-    with patch.object(ocr, '_request_with_retries', return_value=response), patch.object(ocr, 'assert_response_peer_public'):
-        full = ocr._parse_result_payload({'resultUrl': {'jsonUrl': 'https://example.invalid/full'}})
-    test.assertEqual(('complete', '12 inches'), (full.completeness, full.raw_text))
-    oversized_inline = {'rec_texts': ['Inline preview']*2001, 'rec_scores': [.9]*2001,
-                        'resultUrl': {'jsonUrl': 'https://example.invalid/full'}}
-    with patch.object(ocr, '_request_with_retries', return_value=response), patch.object(ocr, 'assert_response_peer_public'):
-        full = ocr._parse_result_payload(oversized_inline)
-    test.assertEqual(('complete', '12 inches', []), (full.completeness, full.raw_text, full.completeness_reasons))
-    response.content = b'{"foo":"bar"}'
-    with patch.object(ocr, '_request_with_retries', return_value=response), patch.object(ocr, 'assert_response_peer_public'):
-        unsupported = ocr._parse_result_payload({'resultUrl': {'jsonUrl': 'https://example.invalid/full'}})
-    test.assertEqual('unknown', unsupported.completeness)
-    test.assertIn('unsupported_result_shape', unsupported.completeness_reasons)
-    response.content = b'{"rec_texts":[],"rec_scores":[]}'
-    with patch.object(ocr, '_request_with_retries', return_value=response), patch.object(ocr, 'assert_response_peer_public'):
-        zero = ocr._parse_result_payload({'resultUrl': {'jsonUrl': 'https://example.invalid/full'}})
-    test.assertEqual(('complete', False), (zero.completeness, zero.has_text))
-    response.content = b'{"rec_texts":["12 inches"],"rec_scores":[0.95]}\nnot-json'
-    with patch.object(ocr, '_request_with_retries', return_value=response), patch.object(ocr, 'assert_response_peer_public'):
-        full = ocr._parse_result_payload({'resultUrl': {'jsonUrl': 'https://example.invalid/full'}})
-    test.assertEqual('partial', full.completeness); test.assertIn('invalid_jsonl', full.completeness_reasons)
-    large = ocr._parse_result_payload({'rec_texts': [f'Label {i}' for i in range(2001)], 'rec_scores': [.9]*2001})
-    test.assertEqual('partial', large.completeness); test.assertIn('block_limit', large.completeness_reasons)
-    test.assertIn('raw_text_1200', large.summary_truncation)
-    nested = inline
-    for _ in range(10): nested = {'result': nested}
-    limited = ocr._parse_result_payload(nested)
-    test.assertEqual('unknown', limited.completeness); test.assertIn('depth_limit', limited.completeness_reasons)
-    projection = _canonical_ocr_evidence({'available': True, 'completeness': 'complete', 'raw_text': 'x'*1201,
-                                         'lines': [{'text': f'Label {i}', 'confidence': .95, 'box': [1, 2]} for i in range(33)]})
-    test.assertEqual('complete', projection['completeness'])
-    test.assertEqual({'raw_text_1200', 'lines_32'}, set(projection['summary_truncation']))
-
-
 def verify_unavailable_image_result(test):
     from core.image_response import (begin_response,submit_response,save_transport_response,save_response,response_directory,response_binding,
         recover_response,materialize_response,resolve_response,authorize_unknown_resend)
-    from core.image_provider_common import CandidateCommitError
+    from core.image_provider_common import CandidateCommitError, ImageOutputRejected
     from core import image_provider_transport as transport
     from core.io import read_json
     from types import SimpleNamespace
@@ -234,3 +254,20 @@ def verify_unavailable_image_result(test):
         save_response(saved,native_bytes(),new_audit)
         with test.assertRaises(ValueError):resolve_response(job,str(saved),action='approve_unavailable_result_resend',reason='A valid native result is not unavailable')
         test.assertFalse(authorize_unknown_resend(separate))
+        bad={**task,'logical_task_id':'generate:B3:func'}
+        invalid_audit={**audit,'logical_task_id':bad['logical_task_id'],'response_binding':response_binding(bad)}
+        damaged=begin_response(response_directory(bad),provider='fixture',audit=invalid_audit)
+        submit_response(damaged,invalid_audit)
+        save_transport_response(damaged,'body',b'{"data":[{"b64_json":"incomplete',invalid_audit)
+        from core.image_generation import _failure, _generation_failure_status
+        from core.status import automatic_retry_allowed
+        with test.assertRaises(ImageOutputRejected) as exc:
+            materialize_response(damaged)
+        failure=_failure(bad,owner='generation_finalize',error=str(exc.exception),
+                         status=_generation_failure_status(exc.exception),cause=exc.exception)
+        test.assertEqual('image_response_invalid',failure['task']['reason_code'])
+        test.assertFalse(automatic_retry_allowed({**failure['task'],'status':failure['task_status']}))
+        test.assertEqual('output_rejected',read_json(damaged)['status'])
+        with patch.object(transport,'_decode_image_response',side_effect=AssertionError('Same invalid body decoded again')):
+            with test.assertRaises(ImageOutputRejected):recover_response(bad)
+        test.assertFalse(authorize_unknown_resend(bad))

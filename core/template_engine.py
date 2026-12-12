@@ -3,8 +3,11 @@ from __future__ import annotations
 import os
 import re
 import shutil
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -19,17 +22,15 @@ from .io import file_sha256, read_json, write_json
 from .job import load_job
 from .paths import FACTORY_ROOT
 from .plugin import ProductPlugin
-from .product_family import read_product_family, effective_product_facts, fact_key, identity_values_equal
+from .product_family import read_product_family, effective_product_facts, fact_key, identity_values_equal, family_variation_axes
 from products.generic_extractors import theme_from_dimensions
-from .run_scope import read_run_scope, scoped_family_children, target_children
-from .required_role_policy import required_role_policy
+from .run_scope import read_run_scope, scoped_family_children
 from .template_contract import template_input_fingerprint
 from .template_field_plan import (
     _known_enum_value,
     compile_field_coverage,
     compile_field_plan,
     compile_field_requirements,
-    bound_conditional_dispositions,
     country_of_origin_value,
     fit_template_image_slots as _fit_template_image_slots,
     field_expects_number,
@@ -37,6 +38,7 @@ from .template_field_plan import (
     item_highlights_text,
     looks_numeric,
     resolve_field,
+    select_allowed_value,
     role_sort as _role_sort,
     split_weight_recommendation,
     template_allowed_values,
@@ -51,6 +53,7 @@ from .template_runtime import (
     safe_component,
     template_job_with_defaults,
     template_mode as resolve_template_mode,
+    template_output_path,
 )
 from .template_submit_ready import TemplateSubmitReadyError, assert_submit_ready_price_current, listing_prices
 from .title_quality import listing_title_quality_issues
@@ -89,6 +92,9 @@ FIELD_ALIASES = {
     "item_type_keyword": ["item_type_keyword[marketplace_id=ATVPDKIKX0DER]#1.value"],
     "model_number": ["model_number[marketplace_id=ATVPDKIKX0DER]#1.value"],
     "model_name": ["model_name[marketplace_id=ATVPDKIKX0DER][language_tag=en_US]#1.value"],
+    "assembly_required": ["is_assembly_required[marketplace_id=ATVPDKIKX0DER]#1.value"],
+    "construction_type": ["construction_type[marketplace_id=ATVPDKIKX0DER][language_tag=en_US]#1.value"],
+    "door_style": ["door[marketplace_id=ATVPDKIKX0DER]#1.style[marketplace_id=ATVPDKIKX0DER][language_tag=en_US]#1.value"],
     "occasion_type": ["occasion_type[marketplace_id=ATVPDKIKX0DER][language_tag=en_US]#1.value"],
     "required_product_compliance_certificate": ["required_product_compliance_certificate[marketplace_id=ATVPDKIKX0DER]#1.value"],
     "manufacturer": ["manufacturer[marketplace_id=ATVPDKIKX0DER][language_tag=en_US]#1.value"],
@@ -242,24 +248,32 @@ def _assert_submit_ready_job_contract(job: dict[str, Any], *, mode: str, child_c
         values = (job.get('business_input') or {}).get('sku_values', {})
         identifiers = {sku: row for sku, row in values.items() if row.get('product_id_type') and row.get('product_id')}
         if identifiers:
-            from .job import _validate_business_input
-            _validate_business_input(job['business_input'], job)
+            from .job import JobError, _validate_business_input
+            try:
+                _validate_business_input(job['business_input'], job)
+            except JobError as exc:
+                raise TemplateEngineError(str(exc)) from exc
             if child_skus is not None and set(child_skus) - set(identifiers):
                 raise TemplateEngineError('Non-exempt SKU identifiers missing: ' + ', '.join(sorted(set(child_skus) - set(identifiers))))
             if child_count is not None and len(identifiers) < child_count:
                 raise TemplateEngineError('Non-exempt family needs a distinct product identifier for every SKU')
         elif child_count is not None and child_count > 1:
             raise TemplateEngineError('Non-exempt multi-child submit_ready cannot reuse one job product_id; provide per-SKU identifiers')
-        elif not str(job.get('product_id_type') or '').strip() or not str(job.get('product_id') or '').strip():
-            raise TemplateEngineError('non-exempt submit_ready job requires product_id_type and product_id')
+        else:
+            from .job import JobError, product_identifier_key
+            try:
+                product_identifier_key(job.get('product_id_type'), job.get('product_id'))
+            except JobError as exc:
+                raise TemplateEngineError(f'Non-exempt submit_ready requires a valid product_id_type and product_id: {exc}') from exc
 
 def _template_scope_children(job_path: Path, family: dict[str, Any], *, mode: str) -> list[dict[str, Any]]:
     scope = read_run_scope(job_path)
     if mode == "submit_ready":
-        family_count = len(family.get("family", {}).get("children") or [])
-        selected = scope.get("selected_children") if isinstance(scope.get("selected_children"), list) else []
-        if scope.get("mode") != "production" or len(selected) != family_count:
-            raise TemplateEngineError("submit_ready template requires a full-family production RunScopeV5")
+        if scope.get("mode") != "production":
+            raise TemplateEngineError("submit_ready template requires an explicitly promoted production RunScopeV5")
+    available = {row['asin'] for row in family['family']['children']}
+    if set(scope['selected_children']) - available:
+        raise TemplateEngineError("Authorized order children are missing from ProductFamilyV3")
     children = scoped_family_children(family, job_path)
     if not children:
         raise TemplateEngineError("Template RunScopeV5 selected no ProductFamilyV3 children")
@@ -274,9 +288,12 @@ def build_template_plan(
     output: str = "",
     write_excel: bool = False,
     template_mode: str = "",
-    artifact_root: str | Path = "",
+    validate_only: bool = False,
+    allow_descriptive_blanks: bool = False, release=None,
 ) -> dict[str, Any]:
     job_path = Path(job_dir)
+    if validate_only and write_excel:
+        raise TemplateEngineError('Plan validation cannot write a workbook')
     job = load_job(job_path)
     env = load_template_env(
         str(FACTORY_ROOT / "config.env"),
@@ -288,30 +305,33 @@ def build_template_plan(
         mode = resolve_template_mode(env, template_mode)
     except ValueError as exc:
         raise TemplateEngineError(str(exc)) from exc
+    plugin_config = plugin.merged_config()
+    warning_fields = ((plugin_config.get('template') or {}).get('delivery_warning_fields') or ()
+                      if allow_descriptive_blanks and mode == 'submit_ready' else ())
     family = read_product_family(job_path)
     if family.get("category_id") != plugin.category_id:
         raise TemplateEngineError("ProductFamilyV3 category does not match active template plugin")
     job = template_job_with_defaults(job, env=env)
-    _assert_submit_ready_job_contract(job, mode=mode, child_count=len(family['family']['children']),
-        child_skus=[child_sku(job,c,i) for i,c in enumerate(family['family']['children'],1)])
+    source_children = _template_scope_children(job_path, family, mode=mode)
+    selected = {c['asin'] for c in source_children}
+    from .run_scope import unsettled_order_members
+    family = {**family, 'family': {**family['family'], 'children': source_children,
+        'unconfirmed_variant_asins': unsettled_order_members(family, read_run_scope(job_path))}}
+    _assert_submit_ready_job_contract(job, mode=mode, child_count=len(source_children),
+        child_skus=[child_sku(job,c,i) for i,c in enumerate(source_children,1)])
+    published_rows = None
+    from .product_family import family_variation_issues
+    relation_issues = family_variation_issues(family['family'], listing_axes=True)
     if mode == "submit_ready":
-        from .product_family import family_variation_issues
-        relation_issues = family_variation_issues(family['family'])
         if relation_issues:
             raise TemplateEngineError('; '.join(relation_issues))
-        child_fetch_errors = list((family.get("source") or {}).get("child_fetch_errors") or [])
+        child_fetch_errors = [r for r in family['source'].get('child_fetch_errors', []) if r.get('asin') in selected]
         if child_fetch_errors:
             raise TemplateEngineError(
-                f"Submit-ready template requires the complete Apify family; {len(child_fetch_errors)} child fetch task(s) are unresolved"
+                f"Submit-ready template requires every authorized child; {len(child_fetch_errors)} child fetch task(s) are unresolved"
             )
-        from .publish import assert_published_release_complete
-
-        assert_published_release_complete(job_dir=job_path, plugin=plugin)
-    source_children = _template_scope_children(job_path, family, mode=mode)
-    artifact_dir = Path(artifact_root) if str(artifact_root or "").strip() else job_path / "template"
-    artifact_dir.mkdir(parents=True, exist_ok=True)
-    preflight = bool(str(artifact_root or "").strip())
-    if not template_path and not output and not preflight:
+    artifact_dir = job_path / "template"
+    if not template_path and not output and not validate_only:
         from .template_contract import template_plan_current
 
         if template_plan_current(
@@ -320,8 +340,12 @@ def build_template_plan(
             config_path=config_path,
             mode=mode,
             write_excel=write_excel,
+            allow_descriptive_blanks=bool(warning_fields),release=release,
         ):
             return read_json(job_path / "template" / "plan.json")
+    if mode == 'submit_ready':
+        from .publish import assert_published_release_complete
+        published_rows = assert_published_release_complete(job_dir=job_path, plugin=plugin, read_only=validate_only,release=release)
     try:
         template_file = resolve_template_path(
             plugin,
@@ -331,12 +355,13 @@ def build_template_plan(
         )
     except (ValueError, FileNotFoundError) as exc:
         raise TemplateEngineError(str(exc)) from exc
-    output_path = Path(output) if output else artifact_dir / f"filled_{plugin.product_type}_{job['seed_asin']}.xlsm"
-    published_images, image_audit = _published_image_plan(job_path, plugin=plugin)
+    output_path = Path(output) if output else template_output_path(job_path, plugin.product_type, job['seed_asin'], mode=mode)
+    published_images, image_audit = _published_image_plan(job_path, plugin=plugin, current_rows=published_rows, read_only=validate_only)
     fingerprint=template_input_fingerprint(job_path=job_path,template_path=template_file,output_path=output_path,
-        mode=mode,write_excel=write_excel,job=job,plugin_config=plugin.merged_config(),image_bindings=published_images)
+        mode=mode,write_excel=write_excel,job=job,plugin_config=plugin_config,image_bindings=published_images,
+        allow_descriptive_blanks=bool(warning_fields))
     previous_path=artifact_dir/'plan.json'
-    if mode=='submit_ready' and not preflight and previous_path.is_file():
+    if mode=='submit_ready' and not validate_only and previous_path.is_file():
         from .status import load_status
         recorded=(load_status(job_path).get('artifacts') or {}).get('template_plan') or {}
         if recorded.get('sha256')==file_sha256(previous_path):
@@ -357,39 +382,44 @@ def build_template_plan(
     child_skus = [child_sku(job, child, index) for index, child in enumerate(children, start=1)]
     parent_sku_value = parent_sku(job, parent_asin, child_skus)
     copy_audit: list[dict[str, str]] = list(image_audit)
-    copy_v1 = _load_copy_v1(
-        job_path,
-        env=env,
-        mode=mode,
-        children=children,
-        plugin=plugin,
-        job=job,
-    )
-    specifics = _template_family_attributes(job_path, family, children, plugin)
-    parent_specific = _common_family_values(list(specifics.values()))
-    parent_child = {"asin": parent_asin, "variation_values": {}, "final_images": []}
-    parent_listing = _build_listing_row_data(
-        plugin=plugin,
-        job=job,
-        child=parent_child,
-        specific=parent_specific,
-        row_type="Parent",
-        sku=parent_sku_value,
-        asin=parent_asin,
-        parent_sku="",
-        theme=theme,
-        env=env,
-        copy_audit=copy_audit,
-        copy_v1=copy_v1,
-        template_mode=mode,
-        published_images={},
-    )
-    parent_field_plan = compile_template_field_plan(
-        template=template, plugin=plugin, row_data=parent_listing, template_mode=mode,
-        conditional_dispositions=job.get('conditional_dispositions'), facts_revision=file_sha256(job_path/'source/product_family_v3.json'),
-    )
-    listing_rows_by_sku[parent_sku_value] = parent_listing
-    rows.append({"row_type": "Parent", "sku": parent_sku_value, "source_asin": parent_asin, **parent_field_plan})
+    from .copy_polish import CopyPolishError
+    try:
+        copy_v1 = _load_copy_v1(job_path, env=env, mode=mode, children=children, plugin=plugin, job=job)
+    except (CopyPolishError, TemplateEngineError, OSError, ValueError) as exc:
+        if mode == 'submit_ready':
+            raise
+        copy_v1 = None
+        copy_audit.append({"severity": "warning", "sku": "*", "field": "copy", "message": str(exc)})
+    if copy_v1:
+        copy_audit.extend({"severity": "warning", "sku": sku, "field": "copy", "message": message}
+                          for sku, message in copy_v1.get("row_issues", {}).items())
+    specifics = _template_family_attributes(job_path, family, children, plugin, job_input=job, child_skus=child_skus)
+    if theme:
+        parent_specific = _common_family_values(list(specifics.values()))
+        parent_child = {"asin": parent_asin, "variation_values": {}, "final_images": []}
+        parent_listing = _build_listing_row_data(
+            plugin=plugin,
+            job=job,
+            child=parent_child,
+            specific=parent_specific,
+            row_type="Parent",
+            sku=parent_sku_value,
+            asin=parent_asin,
+            parent_sku="",
+            theme=theme,
+            env=env,
+            copy_audit=copy_audit,
+            copy_v1=copy_v1,
+            template_mode=mode,
+            published_images={},
+        )
+        parent_field_plan = compile_template_field_plan(
+            template=template, plugin=plugin, row_data=parent_listing, template_mode=mode,
+            conditional_dispositions=job.get('conditional_dispositions'),
+            delivery_warning_fields=warning_fields,
+        )
+        listing_rows_by_sku[parent_sku_value] = parent_listing
+        rows.append({"row_type": "Parent", "sku": parent_sku_value, "source_asin": parent_asin, **parent_field_plan})
 
     for index, child in enumerate(children, start=1):
         asin = str(child.get("asin") or f"child-{index}")
@@ -403,7 +433,7 @@ def build_template_plan(
             row_type="Child",
             sku=sku,
             asin=asin,
-            parent_sku=parent_sku_value,
+            parent_sku=parent_sku_value if theme else "",
             theme=theme,
             env=env,
             copy_audit=copy_audit,
@@ -413,7 +443,8 @@ def build_template_plan(
         )
         child_field_plan = compile_template_field_plan(
             template=template, plugin=plugin, row_data=child_listing, template_mode=mode,
-            conditional_dispositions=job.get('conditional_dispositions'), facts_revision=file_sha256(job_path/'source/product_family_v3.json'),
+            conditional_dispositions=job.get('conditional_dispositions'),
+            delivery_warning_fields=warning_fields,
         )
         listing_rows_by_sku[sku] = child_listing
         rows.append(
@@ -428,6 +459,8 @@ def build_template_plan(
 
     plan = {
         "template_engine": "template_field_plan",
+        "template_mode": mode,
+        "allow_descriptive_blanks": bool(warning_fields),
         "template_path": str(template.path),
         "output_path": str(output_path),
         "reference_asin": job["seed_asin"],
@@ -436,6 +469,7 @@ def build_template_plan(
         "category_id": plugin.category_id,
         "product_type": plugin.product_type,
         "variation_theme": theme,
+        "family_relation_issues": relation_issues,
         "template_input_fingerprint": fingerprint,
         "template": {
             "sheet": template.sheet,
@@ -490,11 +524,10 @@ def build_template_plan(
     }
     plan["template_field_coverage_path"] = str(template_coverage_path)
     plan["template_field_coverage"] = template_coverage
-    plan["template_mode"] = mode
-    plan["copy_v1_path"] = str(copy_v1["_artifact_path"])
+    plan["copy_v1_path"] = copy_v1["_artifact_path"] if copy_v1 else ""
     plan["audit"].extend(listing_package.get("audit", []))
     plan["audit"].extend(_template_coverage_audit(template_coverage, mode=mode))
-    plan["audit"].extend(_variation_cell_audit(template, rows, source_children, theme, job))
+    plan["audit"].extend(_variation_cell_audit(template, rows, source_children, theme, job, mode=mode))
     plan["audit"].extend(_audit_plan(template, plan["rows"], job, plugin, mode=mode, source_children=source_children))
     blocking_audit = [
         item for item in plan["audit"]
@@ -502,16 +535,19 @@ def build_template_plan(
     ]
     plan["artifact_state"] = (
         "submit_ready_blocked" if mode == "submit_ready" and blocking_audit
+        else "delivery_with_warnings" if mode == "submit_ready" and template_coverage["delivery_blank_fields"]
         else "submit_ready" if mode == "submit_ready"
         else "draft_with_blockers" if blocking_audit
         else "draft"
     )
+    if validate_only:
+        return plan
     plan_path = artifact_dir / "plan.json"
     audit_path = artifact_dir / "audit.md"
-    write_json(listing_data_path, listing_package)
-    write_json(template_reference_path, template_reference)
-    write_json(template_coverage_path, template_coverage)
-    write_json(plan_path, plan)
+    write_json(listing_data_path, listing_package, activation=True)
+    write_json(template_reference_path, template_reference, activation=True)
+    write_json(template_coverage_path, template_coverage, activation=True)
+    write_json(plan_path, plan, activation=True)
     _write_markdown_audit(plan, audit_path)
     if mode == "submit_ready":
         _raise_on_template_audit_errors(plan)
@@ -523,7 +559,7 @@ def build_template_plan(
             plan['final_export_path']=export_final_template(job_path,plan)
         if mode != 'submit_ready':
             plan["draft_template_path"] = str(written)
-    write_json(plan_path, plan)
+    write_json(plan_path, plan, activation=True)
     _write_markdown_audit(plan, audit_path)
     return plan
 
@@ -535,49 +571,71 @@ def _template_input_contract_issues(template, plugin, family=None):
         issues.append(f'Template product type {template.template_product_type!r} differs from configured {expected!r}')
     if family is not None:
         allowed=(template.allowed_values or {}).get(FIELD_ALIASES['variation_theme'][0],[])
-        issues.extend(family_variation_issues(family,allowed_themes=allowed))
+        issues.extend(family_variation_issues(family, allowed_themes=allowed, listing_axes=True))
     return issues
 
 
 def preflight_template_inputs(*, job_dir: str | Path, plugin: ProductPlugin, config_path: str = '',
-                              phase: str = 'source', job_input: dict | None = None) -> dict[str, Any]:
+                              phase: str = 'source', job_input: dict | None = None,
+                              work_children: tuple[str, ...] = (), allow_descriptive_blanks: bool = False) -> dict[str, Any]:
     """Read-only preview of the SAME field plan, never a workbook or release gate."""
     if phase not in {'business','source'}:
         raise ValueError('Template preflight phase must be business or source')
     path=Path(job_dir).resolve();metadata=load_job(path) if job_input is None else dict(job_input)
     env=load_template_env(FACTORY_ROOT/'config.env',FACTORY_ROOT/'config.local.env',metadata.get('config_path',''),config_path)
     job=template_job_with_defaults(metadata,env=env)
+    warning_fields = ((plugin.merged_config().get('template') or {}).get('delivery_warning_fields') or ()
+                      if allow_descriptive_blanks and phase == 'source' else ())
     template=analyze_template(resolve_template_path(plugin,job,factory_root=FACTORY_ROOT))
     audit=[];rows=[];family=None
     _assert_submit_ready_job_contract(job,mode='submit_ready')
     if phase == 'source':
         family=read_product_family(path)
-        children=family['family']['children']
+        from .run_scope import unsettled_order_members
+        scope = read_run_scope(path)
+        frozen = set(scope['selected_children'])
+        family_children = scoped_family_children(family, path)
+        if work_children:
+            from .run_scope import execution_children
+            selected=set(execution_children(path,work_children))
+            children=[c for c in family_children if c['asin'] in selected]
+            if selected != {c['asin'] for c in children}:
+                raise TemplateEngineError('Authorized work children are missing from ProductFamilyV3')
+        else:
+            children=_template_scope_children(path, family, mode='draft')
+        selected={c['asin'] for c in children}
+        family={**family, 'family':{**family['family'], 'children':family_children,
+            'unconfirmed_variant_asins':unsettled_order_members(family, scope)}}
         theme=theme_from_dimensions(family['family']['variation_dimensions'], template.allowed_values.get(FIELD_ALIASES['variation_theme'][0], []))
         from .product_family import fact_resolutions
         for index, child in enumerate(children,1):
             if (fact_resolutions(child).get('sold_unit_count') or {}).get('status') != 'confirmed':
                 audit.append({'severity':'error','sku':child_sku(job,child,index),'field':'sold_unit_count',
                     'message':'Sale quantity is unconfirmed; factual image production must wait for evidence'})
-        if family['source'].get('child_fetch_errors'):
-            audit.append({'severity':'error','sku':'*','field':'family','message':'Source family is incomplete'})
-        child_skus=[child_sku(job,c,i) for i,c in enumerate(children,1)]
-        _assert_submit_ready_job_contract(job,mode='submit_ready',child_count=len(children),child_skus=child_skus)
+        if any(r.get('asin') in selected for r in family['source'].get('child_fetch_errors', [])):
+            audit.append({'severity':'error','sku':'*','field':'family','message':'Authorized order children are incomplete'})
+        child_skus=[child_sku(job,c,i) for i,c in enumerate(family_children,1)]
+        _assert_submit_ready_job_contract(job,mode='submit_ready',child_count=len(frozen),child_skus=child_skus)
         declared=set((job.get('business_input') or {}).get('sku_values',{}))
-        family_skus = {child_sku(job, {'asin':asin}, i) for i,asin in enumerate(target_children(family),1)}
-        for sku in sorted(declared-family_skus):
-            audit.append({'severity':'error','sku':sku,'field':'business_scope','message':'SKU business evidence is outside this frozen family'})
-        for sku in sorted((declared & family_skus)-set(child_skus)):
-            audit.append({'severity':'info','sku':sku,'field':'business_scope','message':'Confirmed family member; child details have not arrived'})
+        if not work_children:
+            for sku in sorted(declared-set(child_skus)):
+                audit.append({'severity':'error','sku':sku,'field':'business_scope','message':'SKU business evidence is outside this frozen family'})
         parent=parent_sku(job,family['family']['parent_asin'],child_skus)
-        specifics = _template_family_attributes(path, family, children, plugin)
-        inputs=[('Parent',{},parent,'',_common_family_values(list(specifics.values())))]
-        inputs += [('Child',c,child_sku(job,c,i),parent,specifics[c['asin']]) for i,c in enumerate(children,1)]
+        specifics = _template_family_attributes(path, family, family_children, plugin, job_input=job, child_skus=child_skus)
+        common = _common_family_values(list(specifics.values())) if len(family_children) == len(frozen) else {}
+        inputs=[('Parent',{},parent,'',common)] if theme else []
+        inputs += [('Child',c,sku,parent if theme else '',specifics[c['asin']])
+                   for c,sku in zip(family_children,child_skus) if c['asin'] in selected]
     else:
         # These are explicit business declarations, not fabricated discovered children.
         theme='';inputs=[('Child',{},sku,'',{}) for sku in (job.get('business_input') or {}).get('sku_values',{})] or [('Child',{},'','',{})]
     audit.extend({'severity':'error','sku':'*','field':'template_contract','message':issue}
-        for issue in _template_input_contract_issues(template,plugin,family['family'] if family else None))
+        for issue in _template_input_contract_issues(template,plugin))
+    if family:
+        from .product_family import family_variation_issues
+        allowed = (template.allowed_values or {}).get(FIELD_ALIASES['variation_theme'][0], [])
+        audit.extend({'severity':'warning' if work_children else 'error','sku':'*','field':'variation_theme','message':issue}
+            for issue in family_variation_issues(family['family'], allowed_themes=allowed, listing_axes=True))
     business_aliases=('brand','manufacturer','country','condition','quantity','fulfillment','inventory_available',
         'shipping_template','dg','batteries_required','batteries_included','contains_battery','is_fragile','product_id','product_id_type')
     business_fields={f for alias in business_aliases for f in fields_for_alias(template.fields,template.labels,FIELD_ALIASES,alias)}
@@ -585,8 +643,8 @@ def preflight_template_inputs(*, job_dir: str | Path, plugin: ProductPlugin, con
         data=_build_listing_row_data(plugin=plugin,job=job,child=child,specific=specific,row_type=row_type,sku=sku,
             parent_sku=parent,asin=child.get('asin',''),theme=theme,env=env,copy_v1=None,template_mode='submit_ready')
         plan=compile_template_field_plan(template=template,plugin=plugin,row_data=data,template_mode='submit_ready',preflight=True,
-            conditional_dispositions=job.get('conditional_dispositions') if phase=='source' else None,
-            facts_revision=file_sha256(path/'source/product_family_v3.json') if family else '')
+            delivery_warning_fields=warning_fields,
+            conditional_dispositions=job.get('conditional_dispositions') if phase=='source' else None)
         if phase=='business':
             plan['field_decisions']=[d for d in plan['field_decisions'] if d['field'] in business_fields]
             plan['field_values']={k:v for k,v in plan['field_values'].items() if k in business_fields}
@@ -594,20 +652,26 @@ def preflight_template_inputs(*, job_dir: str | Path, plugin: ProductPlugin, con
         rows.append({'row_type':row_type,'sku':sku,**plan})
     coverage=compile_field_coverage(fields=template.fields,labels=template.labels,rows=rows,reference={})
     if family:
-        audit.extend(_variation_cell_audit(template,rows,children,theme,job))
+        audit.extend(_variation_cell_audit(template,rows,children,theme,job,mode='draft' if work_children else 'submit_ready'))
     audit.extend(_template_coverage_audit(coverage,mode='submit_ready'))
     from .template_field_plan import group_field_blockers
     groups=group_field_blockers(rows)
-    needed={a['field'] for group in groups if group['owner']=='template_rule' for a in group['affected']}
+    evidence_by_sku={sku:specific.get('_source_field_evidence',{}) for _,_,sku,_,specific in inputs}
+    for group in groups:
+        for field in group['affected']:
+            proof=[record for key,records in evidence_by_sku.get(field['sku'],{}).items()
+                   if field['field'] in FIELD_ALIASES.get(key,()) or field['field'].split('[',1)[0].split('#',1)[0]==key for record in records]
+            if proof:field['source_evidence']=proof
+    needed={a['field'] for group in groups for a in group['affected']}
     rule_evidence=[r for r in template.required if r.get('field') in needed]
     return {'schema':'template-preflight-v1','phase':phase,'status':'blocked' if any(r['severity']=='error' for r in audit) else 'ready',
-        'not_a_delivery':True,'job_sha256':file_sha256(path/'job.json'),'template_sha256':file_sha256(template.path),
-        'family_sha256':file_sha256(path/'source/product_family_v3.json') if family else None,
+        'not_a_delivery':True,'work_children':list(work_children),'job_sha256':file_sha256(path/'job.json'),'template_sha256':file_sha256(template.path),
+        'family_sha256':file_sha256(path/'source/product_family_v3.json') if family else None,'product_type':plugin.product_type,
         'rows':rows,'coverage':coverage,'audit':audit,'blocker_groups':groups,'template_rule_evidence':rule_evidence,
         'proposal':job_input is not None}
 
 
-def update_template_dispositions(job_dir,plugin, *, records,expected_job_sha256,decision_id,reason):
+def update_template_dispositions(job_dir,plugin, *, records,expected_job_sha256,decision_id,reason,work_children=()):
     """Explicit scoped rule evidence through the existing field plan, with no model calls."""
     from .status import job_run_lock,input_revision_id
     if not decision_id or not str(reason).strip():raise ValueError('Explicit decision ID and reason required')
@@ -619,25 +683,45 @@ def update_template_dispositions(job_dir,plugin, *, records,expected_job_sha256,
             if old['request']!=request:raise ValueError('Template decision ID conflicts with its original input')
             return {'status':'already_applied','requests_sent':0}
         if file_sha256(job/'job.json')!=expected_job_sha256:raise ValueError('Job changed; refresh template evidence')
+        if not isinstance(records,list) or any(not isinstance(r,dict) for r in records):raise ValueError('Expected a list of template field decisions')
+        original=preflight_template_inputs(job_dir=job,plugin=plugin,phase='source',work_children=work_children,job_input={**metadata,'conditional_dispositions':[]})
+        skus={row['sku'] for row in original['rows']}
+        prior=metadata.get('conditional_dispositions') or []
+        protected=[r for r in prior if work_children and r.get('sku') not in skus]
+        if any(r not in records for r in protected):raise ValueError('A scoped decision cannot remove another SKU declaration')
+        changed=[r for r in records if r not in protected]
+        allowed={(a['sku'],a['field']) for g in original['blocker_groups']
+                 if g['owner']=='product_evidence' or (g['owner']=='template_mapping' and g['status']=='invalid_allowed_value')
+                 for a in g['affected']}
+        if any('value' in r and (r['sku'],r['field']) not in allowed for r in changed):
+            raise ValueError('Only the exact missing/conflicted product field or invalid dropdown mapping can be corrected here')
         proposed={**metadata,'conditional_dispositions':records}
-        checked=preflight_template_inputs(job_dir=job,plugin=plugin,phase='source',job_input=proposed)
-        skus={row['sku'] for row in checked['rows']}
-        if not isinstance(records,list) or any(r.get('sku') not in skus for r in records):raise ValueError('Template evidence names an unknown SKU')
+        checked=preflight_template_inputs(job_dir=job,plugin=plugin,phase='source',job_input=proposed,work_children=work_children)
+        if any(r.get('sku') not in skus for r in changed):raise ValueError('Template evidence names an unknown SKU')
+        addressed={(r['sku'],r['field']) for r in records if 'value' in r}
+        if any((row['sku'],d['field']) in addressed and d['validation_status']!='pass' for row in checked['rows'] for d in row['field_decisions']):
+            raise ValueError('Declared template values do not pass the original field validation')
         proposed['template_decisions']=[*metadata.get('template_decisions',[]),{'id':decision_id,'request':request,'reason':reason}]
-        write_json(job/'job.json',proposed)
+        write_json(job/'job.json',proposed, activation=True)
     return {'status':'applied','requests_sent':0,'remaining_blocker_groups':checked['blocker_groups']}
 
 
 def analyze_template(path: str | Path) -> TemplateInfo:
+    template_path = Path(path)
+    if not template_path.is_file():
+        raise TemplateEngineError(f"Template file not found: {template_path}")
+    # The parsed workbook describes the source template only. Each caller owns its mutable field maps.
+    return deepcopy(_parse_template(template_path, template_path.read_bytes()))
+
+
+@lru_cache(maxsize=4)
+def _parse_template(template_path: Path, contents: bytes) -> TemplateInfo:
     try:
         from openpyxl import load_workbook
     except ModuleNotFoundError as exc:
         raise TemplateEngineError("openpyxl is required to analyze Amazon .xlsm templates") from exc
 
-    template_path = Path(path)
-    if not template_path.exists():
-        raise TemplateEngineError(f"Template file not found: {template_path}")
-    wb = load_workbook(template_path, read_only=False, keep_vba=False, data_only=False)
+    wb = load_workbook(BytesIO(contents), read_only=False, keep_vba=False, data_only=False)
     try:
         if "Template" not in wb.sheetnames:
             raise TemplateEngineError(f"Workbook has no Template sheet: {template_path}")
@@ -819,6 +903,10 @@ def _build_listing_row_data(
 ) -> dict[str, Any]:
     from .job import business_for_sku
     job=business_for_sku(job,sku,submit_ready=template_mode=='submit_ready')
+    parent_row = row_type.casefold() == "parent"
+    if parent_row and theme:
+        axes = {fact_key(axis) for axis in theme.split("/")}
+        specific = {key: value for key, value in specific.items() if fact_key(key) not in axes}
     raw_variation = child.get("variation_values", {}) if isinstance(child, dict) else {}
     variation = _normalized_variation_values_for_template(child, specific, raw_variation)
     if copy_v1 is None:
@@ -858,7 +946,6 @@ def _build_listing_row_data(
             "package_level": job.get('package_level') or specific.get('package_level',''),
         }
     )
-    parent_row = str(row_type).casefold() == "parent"
     conflicts = {} if parent_row else specific.get('_source_field_conflicts', {})
     for field in conflicts:
         attributes.pop(field, None)
@@ -903,13 +990,14 @@ def _build_listing_row_data(
             "battery_requirement_conflict": battery_conflict,
             "batteries_included": "" if parent_row else job.get("batteries_included", ""),
             "contains_battery": "" if parent_row else job.get("contains_battery", ""),
-            "is_fragile": "" if parent_row else job.get("is_fragile", ""),
+            "is_fragile": "" if parent_row else (_known_enum_value('is_fragile', job.get('is_fragile'), ['Yes','No']) or
+                                                  _known_enum_value('is_fragile', specific.get('is_fragile'), ['Yes','No'])),
             "gtin_exempt": job.get("gtin_exempt"),
-            "product_id_type": str(job.get("product_id_type") or ('GTIN Exempt' if job.get('gtin_exempt') is True else '')),
+            "product_id_type": "" if parent_row else ('GTIN Exempt' if job.get('gtin_exempt') is True else str(job.get('product_id_type') or '')),
             "product_id": "" if job.get("gtin_exempt") is True or row_type != "Child" else str(job.get("product_id") or ""),
             "product_type": plugin.product_type,
             "variation_theme": theme,
-            "parentage": row_type,
+            "parentage": row_type if theme else "",
         },
     )
 
@@ -928,6 +1016,8 @@ def _normalized_variation_values_for_template(
         value = str(specific.get(key) or '')
         if value:
             variation[key] = variation[key + '_name'] = value
+    if specific.get('set_name'):
+        variation['set_name'] = specific['set_name']
     return variation
 
 def _plant_species_candidate(attributes: dict[str, Any]) -> str:
@@ -946,8 +1036,9 @@ def _plant_species_candidate(attributes: dict[str, Any]) -> str:
 def compile_template_field_plan(
     *, template: TemplateInfo, plugin: ProductPlugin, row_data: dict[str, Any],
     template_mode: str = "draft",
-    conditional_dispositions: list[dict[str, Any]] | None = None, facts_revision: str = '',
+    conditional_dispositions: list[dict[str, Any]] | None = None,
     preflight: bool = False,
+    delivery_warning_fields=(),
 ) -> dict[str, Any]:
     copy = row_data.get("copy") if isinstance(row_data.get("copy"), dict) else {}
     attributes = row_data.get("attributes") if isinstance(row_data.get("attributes"), dict) else {}
@@ -963,23 +1054,18 @@ def compile_template_field_plan(
     color_value = attributes.get("color", "")
     tree_type = _plant_species_candidate(attributes)
     item_type_candidate = attributes.get("item_type_keyword") or _item_type_keyword(plugin)
-    semantic_hints = {
-        "record_action": ["Create or Replace", "Update", "Create"],
-        "brand": [str(compliance.get("brand") or "")],
-        "item_type_keyword": _item_type_allowed_hints(plugin.category_id),
-        "style": [str(attributes.get(key) or "") for key in ("source_title", "title", "style")],
-        "country": ["China", "CN"],
-        "inventory_available": ["Enabled", "Yes", "True", "Available", "Disabled", "No", "False", "Unavailable"],
-        "plant_or_animal_product_type": [
-            str(attributes.get(key) or "")
-            for key in ("plant_or_animal_product_type", "tree_type", "plant_type", "source_title", "title", "model_name")
-        ],
-    }
+    item_type_options = (template.allowed_values or {}).get(resolve_template_field(template, 'item_type_keyword'), [])
+    if item_type_options and not select_allowed_value(item_type_candidate, item_type_options):
+        expected_nodes = {hint.rsplit('(', 1)[-1].casefold() for hint in _item_type_allowed_hints(plugin.category_id)
+                          if re.search(r'\([a-z0-9-]+\)$', hint, re.I)}
+        matched = [option for option in item_type_options if option.rsplit('(', 1)[-1].casefold() in expected_nodes]
+        if len(matched) == 1:
+            item_type_candidate = matched[0]
     pairs = {
         "sku": sku,
         "product_type": template.template_product_type or compliance.get("product_type") or plugin.product_type,
         "record_action": "(Default) Create or Replace",
-        "parentage": compliance.get("parentage") or row_type,
+        "parentage": compliance.get("parentage", row_type),
         "variation_theme": compliance.get("variation_theme") or "",
         "item_name": title,
         "brand": compliance.get("brand") or "",
@@ -988,6 +1074,9 @@ def compile_template_field_plan(
         "item_type_keyword": item_type_candidate,
         "model_number": attributes.get("model_number") or "",
         "model_name": attributes.get("model_name") or "",
+        "assembly_required": attributes.get("assembly_required", ""),
+        "construction_type": attributes.get("construction_type", ""),
+        "door_style": attributes.get("door_style", ""),
         "occasion_type": attributes.get("occasion_type") or "",
         "required_product_compliance_certificate": attributes.get("required_product_compliance_certificate") or "",
         "manufacturer": compliance.get("manufacturer") or "",
@@ -1039,7 +1128,7 @@ def compile_template_field_plan(
         "special_feature3": attributes.get("special_feature3") or "",
         "special_feature4": attributes.get("special_feature4") or "",
         "special_feature5": attributes.get("special_feature5") or "",
-        "included_component": attributes.get("included_component") or attributes.get("included_components") or "",
+        "included_component": attributes.get("included_components") or "",
         "target_audience": attributes.get("target_audience") or "",
         "number_of_doors": attributes.get("number_of_doors", ""),
         "number_of_drawers": attributes.get("number_of_drawers", ""),
@@ -1059,13 +1148,26 @@ def compile_template_field_plan(
         "item_depth": attributes.get("item_depth") or attributes.get("depth") or "",
     }
     semantic_values = dict(pairs)
-    for alias in ('material','recommended_uses','included_component'):
+    for alias in ('material','recommended_uses','included_component','room_type','special_feature'):
         field = resolve_template_field(template, alias)
         if not field:
             continue
         raw = semantic_values.pop(alias)
+        allowed = (template.allowed_values or {}).get(field)
+        values = repeated_attribute_values(raw, allowed, alias)
+        if alias == 'special_feature':
+            for i in range(1,6):
+                for part in repeated_attribute_values(semantic_values.pop(f'special_feature{i}'), allowed, alias):
+                    if part not in values:
+                        values.append(part)
+        if alias == 'included_component':
+            values += [v for v in repeated_attribute_values(attributes.get('included_component'), allowed, alias) if v not in values]
+        if allowed and alias in {'room_type','special_feature','included_component'}:
+            # One confirmed allowed entry satisfies these repeatable fields.
+            # Unmapped marketing phrases remain in the original source record.
+            values = [value for value in values if select_allowed_value(value, allowed)] or values
         slots = [k for k in template.fields if re.sub(r'#\d+(?=\.value$)', '#1', k) == field]
-        for slot, part in zip(slots, repeated_attribute_values(raw, (template.allowed_values or {}).get(field), alias)):
+        for slot, part in zip(slots, values):
             semantic_values[slot] = part
     if row_type == 'Child':
         for axis in str(compliance.get('variation_theme') or '').split('/'):
@@ -1094,12 +1196,11 @@ def compile_template_field_plan(
         for alias in ('item_name','item_highlight','description',*[f'bullet{i}' for i in range(1,6)]):
             pending.update({field:'copy' for field in fields_for_alias(template.fields,template.labels,FIELD_ALIASES,alias)})
         pending.update({field:'publish' for field in IMAGE_FIELDS.values() if field in template.fields})
-    return compile_field_plan(
+    plan = compile_field_plan(
         fields=template.fields,
         labels=template.labels,
         aliases=FIELD_ALIASES,
         allowed_values=template.allowed_values or {},
-        semantic_hints=semantic_hints,
         semantic_values=semantic_values,
         images=(row_data.get("images") if isinstance(row_data.get("images"), dict) else {}) if row_type == "Child" else {},
         image_fields=IMAGE_FIELDS,
@@ -1126,11 +1227,29 @@ def compile_template_field_plan(
                                       if row_type == 'Child' else set(),
             "dangerous_goods": compliance.get("dangerous_goods") or "",
             "package_level": attributes.get("package_level") or attributes.get("package_contains_sku") or "",
-            "conditional_dispositions": bound_conditional_dispositions(conditional_dispositions,
-                template_sha256=file_sha256(template.path) if conditional_dispositions else '',
-                sku=sku, product_type=plugin.product_type, facts_revision=facts_revision, fields=template.fields),
+            "source_conflict_values": {field:value for alias,value in attributes.get('_source_field_conflicts',{}).items()
+                                       for field in FIELD_ALIASES.get(alias,())},
+            "conditional_records": conditional_dispositions,
+            "template_sha256": file_sha256(template.path) if conditional_dispositions else '',
+            "sku":sku,
+            "product_type":plugin.product_type,
         },
     )
+    for decision in plan['field_decisions']:
+        field = decision['field']
+        status = decision['validation_status']
+        descriptive_blank = (status in {'missing_required','invalid_allowed_value','conditional_risk'}
+                             and decision['requirement_source'] == 'template'
+                             and re.split(r'[\[#]', field, 1)[0] in delivery_warning_fields)
+        if descriptive_blank or template_mode == 'draft' and status in {
+                'invalid_identifier','invalid_numeric','invalid_allowed_value','conditional_risk'}:
+            value = plan['field_values'].pop(field, '')
+            if value:
+                plan['field_sources'].pop(field, None)
+                decision.update(value='', attempted_value=value, source='')
+        if descriptive_blank:
+            decision.update(validation_status='delivery_blank', original_validation_status=status)
+    return plan
 
 def _inventory_available_candidate(value: Any) -> str:
     text = str(value if value is not None else "").strip().casefold()
@@ -1178,8 +1297,6 @@ def _build_listing_data_package(
     for sku, row_data in listing_rows_by_sku.items():
         synced_rows.setdefault(sku, row_data)
     parent_sku = next((str(row.get("sku") or "") for row in plan.get("rows", []) if isinstance(row, dict) and row.get("row_type") == "Parent"), "")
-    if not parent_sku:
-        parent_sku = next((sku for sku, row_data in synced_rows.items() if row_data.get("row_type") == "Parent"), "")
     source_child_rows: list[dict[str, Any]] = []
     for index, child in enumerate(source_children, start=1):
         sku = child_sku(job, child, index)
@@ -1210,16 +1327,17 @@ def _build_listing_data_package(
         source_children=source_child_rows[:source_child_count] if source_child_count else source_child_rows,
         uploadable_child_skus=kept_child_skus,
         require_main_image=require_main_image,
+        draft=plan.get('template_mode') == 'draft',
     )
 
-def _published_image_plan(job_path: Path, *, plugin: ProductPlugin, current_rows=None) -> tuple[dict[str, dict[str, Any]], list[dict[str, str]]]:
+def _published_image_plan(job_path: Path, *, plugin: ProductPlugin, current_rows=None, read_only: bool = False) -> tuple[dict[str, dict[str, Any]], list[dict[str, str]]]:
     from .publish import current_published_release_rows
     from .release_manifest import approved_release_rows, build_release_manifest
 
     audit: list[dict[str, str]] = []
     if current_rows is None:
-        release = build_release_manifest(job_dir=job_path, plugin=plugin)
-        current_rows = current_published_release_rows(job_path, approved_release_rows(release))
+        release = build_release_manifest(job_dir=job_path, plugin=plugin, read_only=read_only)
+        current_rows = current_published_release_rows(job_path, approved_release_rows(release), verified=True, finalized_only=True)
     if not current_rows:
         return {}, [{"severity": "warning", "sku": "*", "field": "images", "message": "No current published release images found"}]
     rows_by_child: dict[str, list[dict[str, str]]] = {}
@@ -1228,7 +1346,7 @@ def _published_image_plan(job_path: Path, *, plugin: ProductPlugin, current_rows
     result: dict[str, dict[str, Any]] = {}
     for child, rows in rows_by_child.items():
         rows.sort(key=lambda item: _role_sort(item.get("role", "")))
-        main = next((row for row in rows if row.get("role") == "main"), None)
+        main = next((row for row in rows if row.get('required_slot') is True and row['role'].split('_',1)[0]=='main'), None)
         if main is None:
             audit.append({
                 "severity": "warning",
@@ -1238,7 +1356,7 @@ def _published_image_plan(job_path: Path, *, plugin: ProductPlugin, current_rows
             })
             continue
         try:
-            kept, omitted = _fit_template_image_slots([row for row in rows if row is not main], required_counts=required_role_policy(plugin).counts)
+            kept, omitted = _fit_template_image_slots([row for row in rows if row is not main])
         except ValueError as exc:
             raise TemplateEngineError(str(exc)) from exc
         if omitted:
@@ -1303,11 +1421,15 @@ def _template_reference_field_policy(field: str) -> str:
 
 def _template_coverage_audit(coverage: dict[str, Any], *, mode: str = 'draft') -> list[dict[str, str]]:
     audit: list[dict[str, str]] = []
+    field_severity = 'error' if mode == 'submit_ready' else 'warning'
+    for row in coverage.get('delivery_blank_fields', []):
+        audit.append({'severity':'warning','sku':row['sku'],'field':row['field'],
+                      'message':f"{row['label'] or row['field']} left blank; no confirmed template value."})
     unfilled_required = int(coverage.get("unfilled_required_field_count") or 0)
     if unfilled_required:
         audit.append(
             {
-                "severity": "error",
+                "severity": field_severity,
                 "sku": "*",
                 "field": "template_required_fields",
                 "message": f"{unfilled_required} required template field(s) are not filled by current mapping.",
@@ -1316,19 +1438,19 @@ def _template_coverage_audit(coverage: dict[str, Any], *, mode: str = 'draft') -
     business_missing = int(coverage.get("business_required_missing_count") or 0)
     if business_missing:
         audit.append({
-            "severity": "error", "sku": "*", "field": "factory_business_required",
+            "severity": field_severity, "sku": "*", "field": "factory_business_required",
             "message": f"{business_missing} project-required field value(s) are missing; see template_field_coverage.json.",
         })
     invalid_values = int(coverage.get("invalid_value_count") or 0)
     if invalid_values:
         audit.append({
-            "severity": "error", "sku": "*", "field": "template_allowed_values",
+            "severity": field_severity, "sku": "*", "field": "template_allowed_values",
             "message": f"{invalid_values} template value(s) are invalid; see template_field_coverage.json.",
         })
     conditional_risks = int(coverage.get("conditional_risk_count") or 0)
     if conditional_risks:
         audit.append({
-            "severity": "error" if mode == 'submit_ready' else "warning", "sku": "*", "field": "conditional_allowed_values",
+            "severity": field_severity, "sku": "*", "field": "conditional_allowed_values",
             "message": f"{conditional_risks} conditional or allowed-value selection(s) require review.",
         })
     unfilled_reference = int(coverage.get("unfilled_reference_field_count") or 0)
@@ -1483,23 +1605,39 @@ def _load_copy_v1(
     plugin: ProductPlugin,
     job: dict[str, Any],
 ) -> dict[str, Any]:
-    from .copy_polish import copy_request_fingerprint, read_copy_artifact
+    from .copy_polish import copy_group_requests, copy_request_fingerprint, read_copy_artifact
 
     require_complete = mode == "submit_ready"
     data = read_copy_artifact(job_path, require_complete=require_complete)
+    rows = data.get("rows") if isinstance(data.get("rows"), dict) else {}
     expected_fingerprint = copy_request_fingerprint(
         env, mode=mode, children=children, plugin=plugin, job=job
     )
     if data.get("copy_request_fingerprint") != expected_fingerprint:
-        raise TemplateEngineError("Template requires current CopyV1; rerun the copy stage")
-    rows = data.get("rows") if isinstance(data.get("rows"), dict) else {}
-    expected = {child_sku(job, child, index) for index, child in enumerate(children, start=1)} | {"__parent__"}
-    if set(rows) - expected or require_complete and set(rows) != expected:
+        if require_complete:
+            raise TemplateEngineError("Template requires current CopyV1; rerun the copy stage")
+        current = copy_group_requests(env,children=children,plugin=plugin,job=job)
+        groups = {g['group_key']:g for g in data.get('groups', []) if isinstance(g,dict) and isinstance(g.get('group_key'),str)}
+        skus = {child_sku(job,child,index):child['asin'] for index,child in enumerate(children,1)}
+        rows = {sku:row for sku,row in rows.items() if sku in skus and skus[sku]==row['asin']
+                and row['copy_group_key'] in current and row['asin'] in groups.get(row['copy_group_key'],{}).get('children',[])
+                and current[row['copy_group_key']]==groups[row['copy_group_key']]['request_fingerprint']}
+    identities = {child_sku(job, child, index): child['asin'] for index, child in enumerate(children, 1)}
+    expected = set(identities)
+    if read_product_family(job_path)['family']['variation_dimensions']:
+        expected.add('__parent__')
+    if require_complete and set(rows) != expected:
         raise TemplateEngineError("CopyV1 row inventory does not match ProductFamilyV3")
-    invalid = [key for key, row in rows.items() if not isinstance(row, dict) or not _copy_row_has_ai_provenance(row)]
+    invalid = {sku for sku,row in rows.items() if sku not in expected or
+               (sku in identities and row.get('asin') != identities[sku]) or not _copy_row_has_ai_provenance(row)}
+    if invalid and require_complete:
+        raise TemplateEngineError("CopyV1 identity or provider provenance mismatch: " + ", ".join(sorted(invalid)))
     if invalid:
-        raise TemplateEngineError("CopyV1 has incomplete provider provenance: " + ", ".join(invalid[:10]))
-    data = dict(data)
+        if '__parent__' in rows:
+            invalid.add('__parent__')
+        data.setdefault('row_issues',{}).update({sku:'Copy identity or provenance requires verification' for sku in invalid})
+        rows = {sku:row for sku,row in rows.items() if sku not in invalid}
+    data = {**data,'rows':rows}
     data["_artifact_path"] = str(job_path / "reports" / "copy_v1.json")
     return data
 
@@ -1536,18 +1674,41 @@ def _copy_v1_for_row(
     description = str(row.get("description") or "").strip()
     title_issues = listing_title_quality_issues(title, category="")
     description_issues = _description_quality_issues(description)
+    min_bullets = 0 if row_type == 'Parent' else 1
     if (
         not title or len(title) > TITLE_MAX_CHARS
         or title_issues
-        or ((row_type != "Parent" or item_highlights) and not item_highlights_text({"item_highlights": item_highlights}))
-        or (len(bullets) > 5 if row_type == 'Parent' else len(bullets) != 5) or any(not item or len(item) > BULLET_AUDIT_MAX_CHARS for item in bullets)
+        or (item_highlights and not item_highlights_text({"item_highlights": item_highlights}))
+        or not min_bullets <= len(bullets) <= 5 or any(not item or len(item) > BULLET_AUDIT_MAX_CHARS for item in bullets)
         or not description or len(description) > DESCRIPTION_MAX_CHARS or description_issues
     ):
         raise TemplateEngineError(f"Template found incomplete CopyV1 row for {sku}")
     return title, item_highlights, bullets, description
 
-def _template_family_attributes(job, family, children, plugin):
-    return {c['asin']: {**sourced_template_attributes(job, family, c), **_family_specific(c, plugin)} for c in children}
+def _template_family_attributes(job, family, children, plugin, *, job_input, child_skus):
+    from .job import SKU_PRODUCT_DECLARATIONS
+    attributes={}
+    axes = family_variation_axes(family['family'], listing_axes=True)
+    declarations = (job_input.get('business_input') or {}).get('sku_values', {})
+    for child, sku in zip(children, child_skus, strict=True):
+        source=sourced_template_attributes(job,family,child)
+        values={**source,**_family_specific(child,plugin)}
+        if set_name := axes.get(child['asin'], {}).get('set_name'):
+            values['set_name'] = set_name
+        if source.get('mounting_type') and str(values.get('mounting_type')).casefold() in {
+                'surface mount or recessed', 'suface mount or recessed', 'wall-mounted or recessed'}:
+            values['mounting_type'] = source['mounting_type']
+        for key,records in source.get('_source_field_evidence',{}).items():
+            for record in records:
+                if record['negated'] and _template_values_equal(values.get(key),record['value']):
+                    values.setdefault('_source_field_conflicts',{})[key]=[record['value'],record['quote']]
+                    values.pop(key,None)
+        for field, value in declarations.get(sku, {}).items():
+            if field in SKU_PRODUCT_DECLARATIONS:
+                values[field] = value
+                values.get('_source_field_conflicts', {}).pop(field, None)
+        attributes[child['asin']]=values
+    return attributes
 
 
 def _common_family_values(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1616,25 +1777,33 @@ def _variation_axis_field(template, axis):
                  if fact_key(label) == name and field.endswith('#1.value') and '#2.' not in field), None)
 
 
-def _variation_cell_audit(template, rows, children, theme, job):
+def _variation_cell_audit(template, rows, children, theme, job, *, mode='submit_ready'):
     if not theme:
         return []
     fields = {axis:_variation_axis_field(template,axis) for axis in theme.split('/')}
+    axes = family_variation_axes({'children': children, 'variation_dimensions': list(fields)}, listing_axes=True)
     by_sku = {r['sku']:r['field_values'] for r in rows if r['row_type']=='Child'}
     issues, tuples = [], []
     for index, child in enumerate(children, 1):
         sku = child_sku(job, child, index)
         cells = by_sku.get(sku,{})
-        source = {fact_key(k):str(v) for k,v in child['variation_values'].items()}
+        source = axes[child['asin']]
         values = [str(cells.get(field) or '') for field in fields.values()]
         for (axis,field), actual in zip(fields.items(),values):
             expected = source.get(fact_key(axis),'')
-            if not actual or not identity_values_equal(actual, expected):
-                issues.append({'severity':'error','sku':sku,'field':field or axis,
+            allowed = (template.allowed_values or {}).get(field, [])
+            workbook_value = _known_enum_value('size', expected, allowed) if fact_key(axis) == 'size' and allowed else ""
+            if not actual or not identity_values_equal(actual, workbook_value or expected):
+                issues.append({'severity':'warning' if mode=='draft' and not actual else 'error','sku':sku,'field':field or axis,
                                'message':f'{axis} workbook value {actual!r} does not match child variation {expected!r}'})
-        if all(values) and any(all(identity_values_equal(a,b) for a,b in zip(values,previous)) for previous in tuples):
-            issues.append({'severity':'error','sku':sku,'field':'variation_theme','message':'Duplicate written child variation tuple'})
-        tuples.append(values)
+        if all(values):
+            for other, prior, previous in tuples:
+                if all(identity_values_equal(a, b) for a, b in zip(values, previous)):
+                    for affected, counterpart in ((sku, prior), (other, child['asin'])):
+                        issues.append({'severity':'warning' if mode=='draft' else 'error',
+                                       'sku':affected,'field':'variation_theme',
+                                       'message':f'Duplicate written child variation tuple with {counterpart}'})
+            tuples.append((sku, child['asin'], values))
     return issues
 
 def _first(data: dict[str, Any], *keys: str, default: str = "") -> str:

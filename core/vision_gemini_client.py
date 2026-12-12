@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+from contextlib import ExitStack
 from functools import partial
 from http.client import HTTPException, IncompleteRead
 import io
@@ -32,12 +33,12 @@ from .model_call_health import (
     release_unused_provider_probe,
     record_provider_run_result,
     record_model_call_event,
+    model_health_scores,
 )
-from .provider_profiles import profile_from_client
-from .vision_errors import VisionQAError, VisionRequestError
+from .provider_profiles import ProtocolProfile, profile_from_client
+from .vision_errors import VisionError, VisionRequestError
 
 
-REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 MAX_VISION_REQUEST_BYTES = 5 * 1024 * 1024  # Local safety policy, not a provider limit.
 
 
@@ -53,13 +54,15 @@ def gemini_stream_generate(
     attempt_observer: Callable[[dict[str, Any]], None] | None = None,
     request_id: str = "",
     preferred_client_name: str = "",
-    max_physical_requests: int = 0,
     deadline_monotonic: float | None = None,
     max_output_tokens: int | None = None,
     prior_output_limits: list[dict[str, Any]] | None = None,
+    image_labels: list[str] | None = None,
 ) -> str:
+    if image_labels is not None and len(image_labels)!=len(image_paths):
+        raise ValueError('Image labels must match the ordered attachments')
     if attempt_observer is not None:
-        attempt_observer({'event':'request_budget','request_id':request_id,'physical_request_count':0})
+        attempt_observer({'event':'request_count','request_id':request_id,'physical_request_count':0})
     effective_scope = gemini_client_effective_scope(client_scope)
     max_models = 0
     if effective_scope == "visual_planning":
@@ -69,19 +72,18 @@ def gemini_stream_generate(
         attempts = max(2, _env_int("AMAZON_FACTORY_VISUAL_PLANNER_ATTEMPTS", attempts, 1, 4))
         max_models = _env_int("AMAZON_FACTORY_VISUAL_PLANNER_MAX_MODELS", 0, 0, 12)
     if timeout_seconds is None:
-        key = 'AMAZON_FACTORY_VISUAL_PLANNER_TIMEOUT_SECONDS' if effective_scope == 'visual_planning' else 'AMAZON_FACTORY_QA_TIMEOUT_SECONDS'
-        timeout_seconds = _env_int(key, 120, 15, 300)
+        timeout_seconds = _env_int("AMAZON_FACTORY_VISUAL_PLANNER_TIMEOUT_SECONDS", 120, 15, 300)
     attempts = max(1, min(4, int(attempts)))
     deadline = time.monotonic() + max(1, int(total_timeout_seconds)) if total_timeout_seconds > 0 else None
     if deadline_monotonic is not None:
         deadline = min(deadline, deadline_monotonic) if deadline is not None else deadline_monotonic
         if time.monotonic() >= deadline:
-            raise VisionQAError("Gemini execution deadline exhausted before request")
+            raise VisionError("Gemini execution deadline exhausted before request")
     attempt_history: list[dict[str, Any]] = []
     external_attempt_observer = attempt_observer
 
     def capture_attempt(event: dict[str, Any]) -> None:
-        if event.get('event') != 'request_budget':
+        if event.get('event') != 'request_count':
             event['physical_request_count'] = physical_request_count
             attempt_history.append(_attempt_event_summary(event))
         if external_attempt_observer is not None:
@@ -127,16 +129,18 @@ def gemini_stream_generate(
     transient_failure_domains: set[str] = set()
     busy_resources: set[str] = set()
     recorded_transport_results: set[tuple[str, str]] = set()
+    from .service_response import current_request_admission
+    request_owner=current_request_admission()
     physical_request_count = 0
 
-    def report_request_budget() -> None:
-        attempt_observer({'event': 'request_budget', 'request_id': request_id,
+    def report_request_count() -> None:
+        attempt_observer({'event': 'request_count', 'request_id': request_id,
                           'physical_request_count': physical_request_count})
 
     def submitted() -> None:
         nonlocal physical_request_count
         physical_request_count += 1
-        report_request_budget()
+        report_request_count()
 
     def client_key(client: dict[str, Any]) -> str:
         return json.dumps(
@@ -159,10 +163,11 @@ def gemini_stream_generate(
         )
         if not available:
             return False
-        if max_physical_requests > 0 and physical_request_count >= max_physical_requests:
+        if physical_request_count and request_owner is not None:
+            # Each POST has its own durable receipt. The journal owns the next route.
             if last_exc is None:
-                last_status = "request_budget_exhausted"
-                last_exc = VisionQAError(f"Physical vision request budget exhausted ({max_physical_requests})")
+                last_status = 'already_submitted'
+                last_exc = VisionError('Original physical request already submitted')
             return False
         if not admit_provider_probe(key):
             return False
@@ -174,7 +179,7 @@ def gemini_stream_generate(
         if isinstance(exc, ProviderQueueUnavailable):
             # No network request was sent.  A busy local concurrency slot must
             # not consume the visual-planning request budget.
-            report_request_budget()
+            report_request_count()
             release_unused_provider_probe(key)
             busy_resources.add(_vision_resource(client)[1])
             return "queue_unavailable", detail, False
@@ -182,11 +187,11 @@ def gemini_stream_generate(
         terminal = status in {"auth_failure", "configuration_failure", "model_not_found", "request_failure"}
         if terminal:
             open_provider_run_circuit(key, task_id=request_id)
-            if isinstance(exc, urllib.error.HTTPError) and exc.code == 402:
-                open_provider_run_circuit(_vision_resource(client)[1], task_id=request_id)
             return status, detail, True
+        if status == 'payment_failure':
+            record_provider_run_result(_vision_resource(client)[1], status)
         transient_failures[key] = transient_failures.get(key, 0) + 1
-        if status in {"timeout_failure", "transport_failure", "server_failure"}:
+        if status in {"timeout_failure", "transport_failure", "server_failure", "payment_failure"}:
             transient_failure_domains.add(_visual_transport_failure_domain(client))
         # One logical provider request can try several auth/protocol forms.
         # Count a transient failure once, otherwise one outage opens a circuit
@@ -232,7 +237,10 @@ def gemini_stream_generate(
             model=str(client.get("model") or ""),
         )
     ]
-    ordered_clients = active_clients or ordered_clients[:1]
+    ordered_clients = active_clients
+    if not ordered_clients:
+        raise VisionRequestError(effective_scope,'provider_cooldown','All configured planning routes are cooling down',
+                                 metadata={'physical_request_count':0,'attempts':[]})
     if max_models:
         ordered_clients = _bounded_visual_planning_clients(
             ordered_clients, max_models,
@@ -248,7 +256,7 @@ def gemini_stream_generate(
         if provider_run_circuit_open(last_provider, task_id=request_id) or provider_run_circuit_open(_vision_resource(client)[1]):
             if not last_status:
                 last_status = "provider_circuit_open"
-                last_exc = VisionQAError(f"Provider {last_provider} circuit is open for this run")
+                last_exc = VisionError(f"Provider {last_provider} circuit is open for this run")
             continue
         base_url = str(client["base_url"]).rstrip("/")
         key = str(client["api_key"])
@@ -256,14 +264,14 @@ def gemini_stream_generate(
         if not model:
             open_provider_run_circuit(client_key(client), task_id=request_id)
             last_status = "configuration_failure"
-            last_exc = VisionQAError(f"Vision client {client_key(client)} is missing an explicit model")
+            last_exc = VisionError(f"Vision client {client_key(client)} is missing an explicit model")
             continue
         protocol = str(client.get("protocol") or "gemini").strip().lower()
         candidates = [model]
         if _is_openai_responses_protocol(protocol):
             for candidate_model in candidates:
                 endpoint_url = _openai_responses_url(base_url)
-                openai_payload = partial(_openai_responses_payload, candidate_model, prompt, image_paths, client)
+                openai_payload = partial(_openai_responses_payload, candidate_model, prompt, image_paths, client, image_labels)
                 for auth_mode in _openai_auth_modes(client):
                     headers = _openai_chat_headers(key, auth_mode=auth_mode, bearer_token=client.get("bearer_token"))
                     for attempt in range(1, max(1, attempts) + 1):
@@ -275,7 +283,7 @@ def gemini_stream_generate(
                             body = _post_vision_request(
                                 client, endpoint_url, openai_payload, headers=headers,
                                 timeout_seconds=effective_timeout, deadline=deadline, on_submit=submitted,
-                                service="qa" if effective_scope == "vision_qa" else "planning", request_id=request_id,
+                                service="planning", request_id=request_id,
                             )
                             response_candidates = _parse_openai_responses_candidates(body)
                             text, selected_index, candidate_records, validation_error = _select_response_candidate(
@@ -287,7 +295,7 @@ def gemini_stream_generate(
                                 _record_vision_model_event(client, client_scope, candidate_model, protocol, "success")
                                 _emit_attempt(attempt_observer, request_id=request_id, client=client, model=candidate_model, protocol=protocol, attempt=attempt, status="success", started=started, response_text=text, response_candidates=candidate_records, selected_candidate_index=selected_index, response_body=body)
                                 return text
-                            last_exc = VisionQAError(validation_error)
+                            last_exc = VisionError(validation_error)
                             last_status = _response_failure_kind(body, validation_error)
                             _record_vision_model_event(client, client_scope, candidate_model, protocol, last_status)
                             _emit_attempt(attempt_observer, request_id=request_id, client=client, model=candidate_model, protocol=protocol, attempt=attempt, status=last_status, started=started, response_text=text, response_candidates=candidate_records, error=validation_error, response_body=body)
@@ -301,7 +309,7 @@ def gemini_stream_generate(
                                     candidate_model,
                                     _response_retry_prompt(client, prompt, validation_error, text, last_status),
                                     _validation_repair_image_paths(effective_scope, image_paths),
-                                    client,
+                                    client, image_labels,
                                 )
                                 continue
                             break
@@ -328,7 +336,7 @@ def gemini_stream_generate(
         if _is_openai_chat_protocol(protocol):
             for candidate_model in candidates:
                 endpoint_url = _openai_chat_completions_url(base_url)
-                openai_payload = partial(_openai_chat_payload, candidate_model, prompt, image_paths, client)
+                openai_payload = partial(_openai_chat_payload, candidate_model, prompt, image_paths, client, image_labels)
                 for auth_mode in _openai_auth_modes(client):
                     headers = _openai_chat_headers(key, auth_mode=auth_mode, bearer_token=client.get("bearer_token"))
                     for attempt in range(1, max(1, attempts) + 1):
@@ -340,7 +348,7 @@ def gemini_stream_generate(
                             body = _post_vision_request(
                                 client, endpoint_url, openai_payload, headers=headers,
                                 timeout_seconds=effective_timeout, deadline=deadline, on_submit=submitted,
-                                service="qa" if effective_scope == "vision_qa" else "planning", request_id=request_id,
+                                service="planning", request_id=request_id,
                             )
                             response_candidates = _parse_openai_chat_candidates(body)
                             text, selected_index, candidate_records, validation_error = _select_response_candidate(
@@ -352,7 +360,7 @@ def gemini_stream_generate(
                                 _record_vision_model_event(client, client_scope, candidate_model, protocol, "success")
                                 _emit_attempt(attempt_observer, request_id=request_id, client=client, model=candidate_model, protocol=protocol, attempt=attempt, status="success", started=started, response_text=text, response_candidates=candidate_records, selected_candidate_index=selected_index, response_body=body)
                                 return text
-                            last_exc = VisionQAError(validation_error)
+                            last_exc = VisionError(validation_error)
                             last_status = _response_failure_kind(body, validation_error)
                             _record_vision_model_event(client, client_scope, candidate_model, protocol, last_status)
                             _emit_attempt(attempt_observer, request_id=request_id, client=client, model=candidate_model, protocol=protocol, attempt=attempt, status=last_status, started=started, response_text=text, response_candidates=candidate_records, error=validation_error, response_body=body)
@@ -366,7 +374,7 @@ def gemini_stream_generate(
                                     candidate_model,
                                     _response_retry_prompt(client, prompt, validation_error, text, last_status),
                                     _validation_repair_image_paths(effective_scope, image_paths),
-                                    client,
+                                    client, image_labels,
                                 )
                                 continue
                             break
@@ -390,7 +398,7 @@ def gemini_stream_generate(
                                 break
                             _deadline_sleep((2 * attempt) + random.uniform(0, 0.5), deadline)
             continue
-        payload = partial(_native_image_payload, prompt, image_paths, client)
+        payload = partial(_native_image_payload, prompt, image_paths, client, image_labels)
         auth_modes = [str(client["auth_mode"])] if client.get("auth_mode") else _gemini_auth_modes(base_url)
         for candidate_model in candidates:
             for endpoint, parser in (
@@ -409,7 +417,7 @@ def gemini_stream_generate(
                             body = _post_vision_request(
                                 client, url, payload, headers=headers,
                                 timeout_seconds=effective_timeout, deadline=deadline, on_submit=submitted,
-                                service="qa" if effective_scope == "vision_qa" else "planning", request_id=request_id,
+                                service="planning", request_id=request_id,
                             )
                             response_candidates = parser(body)
                             text, selected_index, candidate_records, validation_error = _select_response_candidate(
@@ -421,7 +429,7 @@ def gemini_stream_generate(
                                 _record_vision_model_event(client, client_scope, candidate_model, protocol, "success")
                                 _emit_attempt(attempt_observer, request_id=request_id, client=client, model=candidate_model, protocol=protocol, attempt=attempt, status="success", started=started, response_text=text, response_candidates=candidate_records, selected_candidate_index=selected_index, response_body=body)
                                 return text
-                            last_exc = VisionQAError(validation_error)
+                            last_exc = VisionError(validation_error)
                             last_status = _response_failure_kind(body, validation_error)
                             _record_vision_model_event(client, client_scope, candidate_model, protocol, last_status)
                             _emit_attempt(attempt_observer, request_id=request_id, client=client, model=candidate_model, protocol=protocol, attempt=attempt, status=last_status, started=started, response_text=text, response_candidates=candidate_records, error=validation_error, response_body=body)
@@ -434,7 +442,7 @@ def gemini_stream_generate(
                                 payload = partial(_native_image_payload,
                                     _response_retry_prompt(client, prompt, validation_error, text, last_status),
                                     _validation_repair_image_paths(effective_scope, image_paths),
-                                    client,
+                                    client, image_labels,
                                 )
                                 continue
                             break
@@ -477,7 +485,6 @@ def gemini_stream_generate(
             "failure_kind": failure,
             "attempt_count": len(attempt_history),
             "physical_request_count": physical_request_count,
-            "physical_request_budget": max(0, int(max_physical_requests)),
             "response_candidate_count": sum(
                 int(item.get("response_candidate_count") or 0) for item in attempt_history
             ),
@@ -485,7 +492,7 @@ def gemini_stream_generate(
             "output_limits": [{key: row.get(key) for key in ('provider', 'model', 'max_output_tokens', 'output_token_cap')}
                               for row in attempt_history if row.get('status') == 'output_limit'],
         },
-    )
+    ) from last_exc
 
 
 def _transport_error_summary(exc: Exception) -> str:
@@ -771,8 +778,6 @@ def _visual_transport_failure_domain(client: dict[str, Any]) -> str:
         "protocol": str(client.get("protocol") or "gemini").casefold(),
         "model": str(client.get("model") or "").casefold(),
         # Different provider accounts on one router are independent channels.
-        # A timeout on Cavoti must not suppress StableAI/LZ-token in the same
-        # run merely because they share a public base URL.
         "key_env": str(client.get("key_env") or "").casefold(),
     }, sort_keys=True, separators=(",", ":"))
 
@@ -820,14 +825,25 @@ def _record_vision_model_event(
     if status == "success":
         key = json.dumps(model_client_physical_identity(client), sort_keys=True, separators=(",", ":"), default=str)
         record_provider_run_result(key, "success")
+        record_provider_run_result(_vision_resource(client)[1], "success")
+    provider, revision = _vision_health_identity(client)
     record_model_call_event(
         scope=gemini_client_effective_scope(requested_scope),
-        provider=str(client.get("name") or client.get("provider") or client.get("base_url") or ""),
+        provider=provider,
         model=model,
         protocol=protocol,
         status=status,
         error=error,
+        configuration_revision=revision,
     )
+
+
+def _vision_health_identity(client):
+    provider = str(client.get("name") or client.get("provider") or client.get("base_url") or "")
+    physical = model_client_physical_identity(client)
+    physical.pop('max_output_tokens',None)
+    identity = json.dumps(physical, sort_keys=True, default=str)
+    return provider, hashlib.sha256(identity.encode('utf-8')).hexdigest()
 
 
 def ordered_gemini_clients(
@@ -841,10 +857,12 @@ def ordered_gemini_clients(
     if len(clients) <= 1:
         return clients
     effective_scope = gemini_client_effective_scope(client_scope)
-    # Family visual design follows registry priority so one family has a stable
-    # primary director. Registry order, not a hard-coded model name, owns routing.
     if effective_scope == "visual_planning":
-        return clients
+        choices = [(*_vision_health_identity(client), client) for client in clients]
+        scores = model_health_scores(scope=effective_scope, providers={
+            provider: (str(client.get('model') or ''), revision) for provider, revision, client in choices})
+        # Stable registry priority when route health is the same.
+        return [client for _, _, client in sorted(choices, key=lambda route: -scores.get(route[0], 0))]
     key = request_id or (prompt[:500] + "|" + "|".join(str(path) for path in image_paths))
     start = int(hashlib.sha1(key.encode("utf-8", errors="ignore")).hexdigest()[:8], 16) % len(clients)
     return clients[start:] + clients[:start]
@@ -855,7 +873,7 @@ def _bounded_deadline_timeout(request_timeout: int, deadline: float | None) -> i
         return max(1, int(request_timeout))
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise VisionQAError("Gemini vision request exceeded total deadline")
+        raise VisionError("Gemini vision request exceeded total deadline")
     return max(1, min(int(request_timeout), int(remaining)))
 
 
@@ -865,7 +883,7 @@ def _deadline_sleep(seconds: float, deadline: float | None) -> None:
         return
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise VisionQAError("Gemini vision request exceeded total deadline")
+        raise VisionError("Gemini vision request exceeded total deadline")
     time.sleep(min(seconds, remaining))
 
 
@@ -882,7 +900,7 @@ def _gemini_native_payload(parts: list[dict[str, Any]], client: dict[str, str]) 
     if client.get('thinking_level'):
         level = str(client['thinking_level']).upper()
         if level not in {'MINIMAL', 'LOW', 'MEDIUM', 'HIGH'}:
-            raise VisionQAError('Configured thinking_level is not a native Gemini enum')
+            raise VisionError('Configured thinking_level is not a native Gemini enum')
         generation_config['thinkingConfig'] = {'thinkingLevel': level}
     return {"contents": [{"role": "user", "parts": parts}], "generationConfig": generation_config}
 
@@ -984,7 +1002,7 @@ def _openai_auth_modes(client: dict[str, str]) -> list[str]:
     mode = client.get("openai_auth_mode") or "bearer"
     normalized = _normalize_openai_auth_mode(str(mode))
     if not normalized or normalized == "auto":
-        raise VisionQAError(f"Unsupported OpenAI auth mode: {mode}")
+        raise VisionError(f"Unsupported OpenAI auth mode: {mode}")
     return [normalized]
 
 
@@ -1004,7 +1022,7 @@ def _openai_chat_headers(key: str, *, auth_mode: str = "bearer", bearer_token: s
     token = bearer_token or key
     mode = _normalize_openai_auth_mode(auth_mode)
     if not mode:
-        raise VisionQAError(f"Unsupported OpenAI auth mode: {auth_mode}")
+        raise VisionError(f"Unsupported OpenAI auth mode: {auth_mode}")
     if mode == "raw":
         headers["Authorization"] = token
     elif mode == "bearer":
@@ -1017,10 +1035,14 @@ def _openai_chat_payload(
     prompt: str,
     image_paths: list[Path],
     client: dict[str, Any],
+    image_labels: list[str] | None = None,
 ) -> dict[str, Any]:
+    profile = profile_from_client(client)
     content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
-    for path in image_paths:
-        content.append({"type": "image_url", "image_url": {"url": _openai_image_data_url(path)}})
+    for i,path in enumerate(image_paths):
+        if image_labels:content.append({'type':'text','text':image_labels[i]})
+        url = _openai_image_data_url(path, profile)
+        content.append({"type": "image_url", "image_url": {"url": url}})
     payload = {
         "model": model,
         "messages": [
@@ -1030,17 +1052,18 @@ def _openai_chat_payload(
         "max_tokens": _client_token_limit(client),
         "temperature": max(0.0, min(2.0, _float_or_default(client.get("temperature"), 0.2))),
     }
-    if profile_from_client(client).response_format == "json":
+    if profile.response_format == "json":
         payload["response_format"] = {"type": "json_object"}
     return payload
 
 
-def _openai_responses_payload(model: str, prompt: str, image_paths: list[Path], client: dict[str, str]) -> dict[str, Any]:
+def _openai_responses_payload(model: str, prompt: str, image_paths: list[Path], client: dict[str, str], image_labels=None) -> dict[str, Any]:
     profile = profile_from_client(client)
     system_instruction = "You are a precise visual reasoning assistant for Amazon listing production."
     content: list[dict[str, Any]] = [{"type": "input_text", "text": prompt}]
-    for path in image_paths:
-        content.append({"type": "input_image", "image_url": _openai_image_data_url(path), "detail": "high"})
+    for i,path in enumerate(image_paths):
+        if image_labels:content.append({'type':'input_text','text':image_labels[i]})
+        content.append({"type": "input_image", "image_url": _openai_image_data_url(path, profile), "detail": "high"})
     input_items: list[dict[str, Any]] = []
     if profile.instructions_mode == "system_message":
         input_items.append(
@@ -1073,8 +1096,8 @@ def _openai_responses_payload(model: str, prompt: str, image_paths: list[Path], 
     return payload
 
 
-def _openai_image_data_url(path: Path) -> str:
-    mime, image_bytes = _vision_image_payload(path)
+def _openai_image_data_url(path: Path, profile: ProtocolProfile) -> str:
+    mime, image_bytes = _vision_image_payload(path, max_side=profile.chat_image_max_side, quality=profile.chat_image_jpeg_quality)
     data = base64.b64encode(image_bytes).decode("ascii")
     return f"data:{mime};base64,{data}"
 
@@ -1086,8 +1109,12 @@ def _vision_resource(client: dict[str, Any]) -> tuple[str, str]:
     return name, "vision_" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
 
 
-def _native_image_payload(prompt: str, paths: list[Path], client: dict[str, Any]) -> dict[str, Any]:
-    return _gemini_native_payload([{"text": prompt}, *[_image_part(path) for path in paths]], client)
+def _native_image_payload(prompt: str, paths: list[Path], client: dict[str, Any], image_labels=None) -> dict[str, Any]:
+    parts=[{'text':prompt}]
+    for i,path in enumerate(paths):
+        if image_labels:parts.append({'text':image_labels[i]})
+        parts.append(_image_part(path))
+    return _gemini_native_payload(parts, client)
 
 
 def _post_vision_request(
@@ -1110,33 +1137,77 @@ def _post_vision_request(
     """
     provider, resource = _vision_resource(client)
     client['_transport'] = {}
-    # Wait for the actual endpoint within this invocation's existing budget.
-    # Admission alone is not submission and must not charge the journal.
-    with provider_concurrency_slot(provider, deadline=deadline, resource_key=resource):
+    from .planning_lookup import account_id, lookup_method, verified_lookup
+    from .service_response import current_request_admission, prepare_request
+    scope = current_request_admission() or {}
+    checkpoint = scope.get('transport_observer')
+    retrievable = bool(checkpoint and verified_lookup(client))
+    queued_at = time.monotonic()
+    slot_deadline = deadline
+    if scope.get('another_route'):
+        # A verified result-retrieval route gets a meaningful chance to acquire its lease.
+        # Leave part of the shared invocation for actual transport or another candidate.
+        wait = float(timeout_seconds) if retrievable else 2.0
+        if deadline is not None:wait=min(wait,max(0.0,deadline-queued_at)/2)
+        slot_deadline=queued_at+wait
+    # Queue time belongs to the local route reservation, before the HTTP deadline.
+    with ExitStack() as lease:
+        try:lease.enter_context(provider_concurrency_slot(provider,deadline=slot_deadline,resource_key=resource))
+        except ProviderQueueUnavailable:
+            client['_transport'].update(request_outcome='not_sent',provider_queue_ms=round((time.monotonic()-queued_at)*1000))
+            raise
+        queue_ms = round((time.monotonic() - queued_at) * 1000)
+        client['_transport']['provider_queue_ms']=queue_ms
         if provider_run_circuit_open(resource):
+            client['_transport']['request_outcome']='not_sent'
             raise ProviderQueueUnavailable(provider, 'Account unavailable while waiting for its concurrency slot')
+        correlation_id = request_key_for_planning(scope['id'].rsplit('#',1)[1]) if checkpoint else ''
         try:
-            body = json.dumps(payload(), ensure_ascii=False).encode('utf-8')
+            content = payload()
+            if retrievable:
+                content = {**content,'store':True,'metadata':{**content.get('metadata',{}),'factory_planning_request':correlation_id}}
+                if lookup_method(client)=='stored_responses':content['stream']=True
+            body = json.dumps(content, ensure_ascii=False).encode('utf-8')
             if len(body) > MAX_VISION_REQUEST_BYTES:
                 raise ValueError(f'Complete vision request exceeds local {MAX_VISION_REQUEST_BYTES}-byte budget; no evidence was dropped')
-        except (ValueError, OSError, VisionQAError) as exc:
-            raise VisionRequestError('vision_qa' if service == 'qa' else 'visual_planning', 'request_failure',
+        except (ValueError, OSError, VisionError) as exc:
+            raise VisionRequestError('visual_planning', 'request_failure',
                 f'Vision input preflight failed before POST: {exc}', metadata={'physical_request_count':0}) from exc
         timeout = _bounded_deadline_timeout(timeout_seconds, deadline)
         from .batch_ledger import admit_paid_request
-        from .service_response import prepare_request
+        options = {}
+        if checkpoint:
+            endpoint = urllib.parse.urlsplit(url)
+            route = {'provider': str(client.get('name') or client.get('provider') or ''), 'model': str(client['model']),
+                     'protocol': str(client.get('protocol') or 'gemini'),
+                     'endpoint_host': endpoint.hostname, 'endpoint_path': endpoint.path,
+                     'physical_identity': hashlib.sha256(json.dumps(model_client_physical_identity(client),sort_keys=True).encode()).hexdigest(),
+                     'max_output_tokens': _client_token_limit(client), 'provider_queue_ms':queue_ms}
+            if retrievable:
+                route.update(result_lookup=lookup_method(client),lookup_account=account_id(client),endpoint_authority=endpoint.netloc)
+            headers = {**headers, 'X-Client-Request-Id': correlation_id}
+            def persist_transport(stage, evidence, body=None):
+                checkpoint(stage, {**route, **evidence, 'client_request_id': correlation_id}, body)
+            # A prepared receipt precedes both the physical counter and the socket.
+            persist_transport('prepared', {'request_body_sha256':hashlib.sha256(body).hexdigest(),
+                              'request_bytes':len(body),'response_complete':False})
+            options['checkpoint'] = persist_transport
         admission = admit_paid_request(service, request_id or None)
+        if checkpoint:route['admission_id']=admission
         try:
             with prepare_request():
-                on_submit()
-                return _post_json_preserve_redirects(url,body,headers=headers,timeout_seconds=timeout,
-                    deadline=deadline,audit=client['_transport'])
+                return _post_json_once(url,body,headers=headers,timeout_seconds=timeout,
+                    deadline=deadline,audit=client['_transport'],on_submit=on_submit,**options)
         finally:
             client['_transport']['admission_id'] = admission
 
 
-def _post_json_preserve_redirects(url: str, payload: dict[str, Any] | bytes, headers: dict[str, str], *, timeout_seconds: int = 120, deadline: float | None = None, audit: dict | None = None) -> str:
-    """One absolute deadline covers connection, upload, redirects and response bodies."""
+def request_key_for_planning(owner_id: str) -> str:
+    return 'alf-' + hashlib.sha256(owner_id.encode()).hexdigest()
+
+
+def _post_json_once(url: str, payload: dict[str, Any] | bytes, headers: dict[str, str], *, timeout_seconds: int = 120, deadline: float | None = None, audit: dict | None = None, checkpoint=None, on_submit=None) -> str:
+    """One absolute deadline covers connection, upload and reading the response to one POST."""
     started = time.monotonic()
     end = min(started + timeout_seconds, deadline if deadline is not None else float('inf'))
     data = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode('utf-8')
@@ -1146,13 +1217,35 @@ def _post_json_preserve_redirects(url: str, payload: dict[str, Any] | bytes, hea
     audit = audit if audit is not None else {}
     audit.clear()
     audit.update(request_bytes=len(data), request_body_sha256=hashlib.sha256(data).hexdigest(),
-                 request_outcome='unknown', response_complete=False)
+                 request_outcome='unknown', response_complete=False, timeout_seconds=timeout_seconds)
+
+    def save(stage, body=None):
+        audit['elapsed_ms'] = round((time.monotonic() - started) * 1000)
+        if checkpoint:
+            checkpoint(stage, {key: value for key, value in audit.items() if not key.startswith('_')}, body)
+            if body is not None:
+                audit['durable_checkpoint'] = True
 
     from .service_response import prepare_request,start_submission,connection_not_sent,RequestNotSent
-    trace_state={'headers_started':False,'connect_failed':False};submission=None
+    submission = method = None
+    connect_failed = False
     async def trace(event, info):
-        if event.endswith('send_request_headers.started'):trace_state['headers_started']=True
-        if event in {'connection.connect_tcp.failed','connection.start_tls.failed'}:trace_state['connect_failed']=True
+        nonlocal method, connect_failed
+        # HTTPX shares the trace with the proxy CONNECT. Body-complete has no request.
+        if event.endswith('send_request_headers.started'):
+            method = getattr(info.get('request'), 'method', None)
+            if method == b'CONNECT':
+                audit['proxy_tunnel_started'] = True
+            else:
+                # An unrecognized send boundary cannot prove an unsent request.
+                audit['request_method'] = 'POST' if method == b'POST' else 'unknown'
+                audit['request_headers_started_ms'] = round((time.monotonic() - started) * 1000)
+        elif event.endswith('send_request_body.complete') and method == b'POST':
+            audit['request_body_sent_ms'] = round((time.monotonic() - started) * 1000)
+            save('uploaded')
+        elif event in {'connection.connect_tcp.failed','connection.start_tls.failed','proxy.start_tls.failed'}:
+            connect_failed = True
+            audit['connection_failure'] = event
     async def send():
         nonlocal submission
         remaining = end - time.monotonic()
@@ -1162,64 +1255,66 @@ def _post_json_preserve_redirects(url: str, payload: dict[str, Any] | bytes, hea
         # configured environment proxy and certificate verification.
         async with asyncio.timeout(remaining), httpx.AsyncClient(timeout=None, trust_env=True,
                 follow_redirects=False, limits=httpx.Limits(max_keepalive_connections=0)) as session:
-            current = url
-            for _ in range(4):
-                submission=start_submission()
-                async with session.stream('POST', current, content=data, headers=headers,extensions={'trace':trace}) as response:
-                    audit.update(http_status=response.status_code, response_headers={
-                        key: response.headers[key] for key in ('x-request-id', 'request-id', 'x-correlation-id',
-                            'cf-ray', 'server', 'date', 'content-type') if key in response.headers})
-                    audit['response_headers_ms'] = round((time.monotonic() - started) * 1000)
-                    if response.status_code in REDIRECT_STATUSES and response.headers.get('Location'):
-                        target = urllib.parse.urljoin(current, response.headers['Location'])
-                        original, redirected = urllib.parse.urlsplit(url), urllib.parse.urlsplit(target)
-                        origin = lambda value: (value.scheme.casefold(), (value.hostname or '').casefold(), value.port or 443)
-                        if (response.status_code not in {307, 308} or original.scheme != 'https' or redirected.scheme != 'https'
-                                or redirected.username is not None or redirected.password is not None
-                                or not redirected.hostname or origin(original) != origin(redirected)):
-                            raise VisionQAError('Unsafe vision redirect; credentials and request body were not forwarded')
-                        from .url_safety import assert_public_http_url
-                        assert_public_http_url(target)
-                        current = target
-                        continue
-                    if response.status_code >= 400:
-                        # Buffer only a bounded error body inside the same deadline. Later error
-                        # reporting must not perform another blocking read on the live socket.
-                        raw = b''; complete = True
-                        async for chunk in response.aiter_bytes():
-                            remaining = 4096 - len(raw)
-                            raw += chunk[:remaining]
-                            if len(chunk) > remaining:
-                                complete = False; break
-                        audit.update(response_complete=complete, response_bytes=len(raw),
-                                     _response_body=raw.decode('utf-8', errors='replace'))
-                        try:
-                            parsed = json.loads(raw)
-                            error = parsed.get('error', parsed) if isinstance(parsed, dict) else {}
-                            code = str(error.get('type') or error.get('code') or '') if isinstance(error, dict) else ''
-                        except (ValueError, UnicodeError):code = ''
-                        audit['error_code'] = code
-                        # Only this explicit complete account refusal proves a rejected model request.
-                        # A 5xx, truncated body, or unrecognized 402 remains ambiguous.
-                        if complete and response.status_code == 402 and code == 'insufficient_balance':
-                            audit['request_outcome'] = 'rejected'
-                        raise urllib.error.HTTPError(current, response.status_code, response.reason_phrase,
-                                                     response.headers, io.BytesIO(raw))
+            transport_for_url = getattr(session, '_transport_for_url', None)
+            if transport_for_url and hasattr(session, '_transport'):
+                audit['egress'] = 'direct' if transport_for_url(httpx.URL(url)) is session._transport else 'proxy'
+            else:
+                audit['egress'] = 'environment_default'
+            save('submission_started')
+            submission=start_submission()
+            if on_submit is not None:on_submit()
+            async with session.stream('POST', url, content=data, headers=headers,extensions={'trace':trace}) as response:
+                audit.update(http_status=response.status_code, response_headers={
+                    key: response.headers[key] for key in ('x-request-id', 'request-id', 'x-correlation-id', 'x-client-request-id',
+                        'x-upstream-request-id', 'cf-ray', 'server', 'date', 'content-type') if key in response.headers})
+                audit['response_headers_ms'] = round((time.monotonic() - started) * 1000)
+                if 'request_body_sent_ms' in audit:
+                    audit['response_header_wait_ms'] = audit['response_headers_ms'] - audit['request_body_sent_ms']
+                save('headers_received')
+                if 300 <= response.status_code < 400:
+                    raise VisionError(f'Model endpoint returned HTTP {response.status_code}; configure the final endpoint before another request')
+                if response.status_code >= 400:
+                    # Buffer only a bounded error body inside the same deadline. Later error
+                    # reporting must not perform another blocking read on the live socket.
+                    raw = b''; complete = True
+                    async for chunk in response.aiter_bytes():
+                        remaining = 4096 - len(raw)
+                        raw += chunk[:remaining]
+                        if len(chunk) > remaining:
+                            complete = False; break
+                    audit.update(response_complete=complete, response_bytes=len(raw),
+                                 _response_body=raw.decode('utf-8', errors='replace'))
+                    if complete:
+                        save('body_received', raw)
                     try:
-                        body = await response.aread()
-                    except httpx.RemoteProtocolError as exc:
-                        raise IncompleteRead(b'') from exc
-                    audit.update(response_bytes=len(body), response_complete=True, request_outcome='response_received')
-                    return body.decode('utf-8', errors='replace')
-            raise VisionQAError('Too many redirects for Gemini endpoint')
+                        parsed = json.loads(raw)
+                        error = parsed.get('error', parsed) if isinstance(parsed, dict) else {}
+                        code = str(error.get('type') or error.get('code') or '') if isinstance(error, dict) else ''
+                    except (ValueError, UnicodeError):code = ''
+                    audit['error_code'] = code
+                    # Only this explicit complete account refusal proves a rejected model request.
+                    # A 5xx, truncated body, or unrecognized 402 remains ambiguous.
+                    if complete and response.status_code == 402 and code == 'insufficient_balance':
+                        audit['request_outcome'] = 'rejected'
+                        from .service_response import rejected_submission
+                        rejection=rejected_submission(submission,raw)
+                        if rejection is not None:raise rejection
+                    raise urllib.error.HTTPError(url, response.status_code, response.reason_phrase,
+                                                 response.headers, io.BytesIO(raw))
+                body = await _read_vision_body(response, audit, on_response_id=lambda:save('response_identified'))
+                audit.update(response_bytes=len(body), response_complete=True, request_outcome='response_received')
+                save('body_received', body)
+                return body.decode('utf-8', errors='replace')
     try:
         with prepare_request():return asyncio.run(send())
     except (httpx.TransportError,TimeoutError) as exc:
-        if trace_state['connect_failed'] and not trace_state['headers_started']:
+        if connect_failed and 'request_headers_started_ms' not in audit:
             proof=connection_not_sent(submission,exc)
             if isinstance(proof,RequestNotSent):
                 audit.update(request_outcome='not_sent',submission_proof=proof.stage)
+                save('not_sent')
                 raise proof from exc
+        if submission is not None or not checkpoint:save('transport_interrupted')
         if isinstance(exc,TimeoutError):raise
         chain=[];cause=exc
         while cause is not None and len(chain)<4:
@@ -1228,6 +1323,110 @@ def _post_json_preserve_redirects(url: str, payload: dict[str, Any] | bytes, hea
         raise urllib.error.URLError(' <- '.join(chain)) from exc
     finally:
         audit['elapsed_ms'] = round((time.monotonic() - started) * 1000)
+
+
+def saved_vision_attempt(body: bytes, route: dict) -> dict:
+    """Project one saved full reply through the same wire parsers as a live call."""
+    protocol = route['protocol']
+    raw = body.decode('utf-8', errors='replace')
+    if _is_openai_responses_protocol(protocol):
+        parser = _parse_openai_responses_candidates
+    elif _is_openai_chat_protocol(protocol):
+        parser = _parse_openai_chat_candidates
+    elif route['endpoint_path'].endswith(':streamGenerateContent'):
+        parser = _parse_sse_text_candidates
+    else:
+        parser = _parse_generate_content_candidates
+    text, index, candidates, error = _select_response_candidate(parser(raw), None, response_body=raw)
+    client = {'name': route['provider'], 'model': route['model'], 'protocol': protocol,
+              '_transport': {**route, 'durable_checkpoint': True}}
+    event = _emit_attempt(None, request_id=route['local_request_id'], client=client, model=route['model'],
+        protocol=protocol, attempt=1, status=_response_failure_kind(raw,error) if error else 'success',
+        started=time.monotonic(), response_text=text, response_body=raw,
+        response_candidates=candidates, selected_candidate_index=index, error=error)
+    return {**event,'elapsed_ms':route.get('elapsed_ms'),'max_output_tokens':route.get('max_output_tokens')}
+
+
+def _stream_progress(packet):
+    def has_text(value):
+        if isinstance(value, str):
+            return bool(value.strip())
+        if isinstance(value, list):
+            return any(has_text(part) for part in value)
+        if isinstance(value, dict):
+            return any(has_text(value.get(key)) for key in ('text','content','refusal','arguments'))
+        return False
+
+    if packet.get('type') in {'response.completed','response.failed','response.incomplete'}:
+        return True
+    if any(has_text(packet.get(key)) for key in ('delta','output')):
+        return True
+    for choice in packet.get('choices') or []:
+        if isinstance(choice,dict) and (choice.get('finish_reason') or has_text(choice.get('delta')) or has_text(choice.get('message'))):
+            return True
+    for candidate in packet.get('candidates') or []:
+        if isinstance(candidate,dict) and (candidate.get('finishReason') not in {None,'','FINISH_REASON_UNSPECIFIED'}
+                or has_text((candidate.get('content') or {}).get('parts'))):
+            return True
+    return False
+
+
+async def _read_vision_body(response, audit, *, progress_timeout=120, on_response_id=None):
+    """Finish at a complete protocol event, not a gateway's eventual socket close.
+
+    Incomplete streams retain their bytes for diagnosis, never a success or a
+    resend permit. The caller's absolute deadline still bounds the whole read.
+    """
+    streaming = response.headers.get('content-type','').split(';')[0].strip().lower() == 'text/event-stream'
+    body=bytearray(); pending=bytearray(); event=[]; candidates={}
+    progress_at=time.monotonic(); events=empty_events=0
+    iterator=response.aiter_bytes().__aiter__()
+    try:
+        while True:
+            remaining=progress_timeout-(time.monotonic()-progress_at)
+            if streaming and remaining<=0:raise TimeoutError('Vision stream made no semantic progress before its idle deadline')
+            try:
+                async with asyncio.timeout(remaining if streaming else None):chunk=await anext(iterator)
+            except StopAsyncIteration:break
+            if len(body)+len(chunk)>16*1024*1024:
+                raise VisionError('Vision response exceeds the bounded 16 MiB response contract')
+            body.extend(chunk)
+            if not streaming:continue
+            pending.extend(chunk)
+            while b'\n' in pending:
+                line,_,rest=pending.partition(b'\n');pending=bytearray(rest);line=line.rstrip(b'\r')
+                if line.startswith(b'data:'):
+                    event.append(line[5:].lstrip());continue
+                if line or not event:continue
+                data=b'\n'.join(event);event=[]
+                if data.strip()==b'[DONE]':return bytes(body)
+                try:packet=json.loads(data)
+                except (ValueError,UnicodeError):continue
+                if not isinstance(packet,dict):continue
+                if packet.get('type')=='response.created' and 'response_id' not in audit:
+                    envelope=packet.get('response')
+                    response_id=envelope.get('id') if isinstance(envelope,dict) else None
+                    if isinstance(response_id,str) and re.fullmatch(r'resp_[A-Za-z0-9_-]{1,190}',response_id):
+                        audit['response_id']=response_id
+                        if on_response_id:on_response_id()
+                events+=1
+                if _stream_progress(packet):progress_at=time.monotonic()
+                else:empty_events+=1
+                if packet.get('type') in {'response.completed','response.failed','response.incomplete'}:
+                    return bytes(body)
+                for index,candidate in enumerate(packet.get('candidates') or []):
+                    if isinstance(candidate,dict):
+                        key=candidate.get('index',index)
+                        candidates[key]=candidates.get(key,False) or candidate.get('finishReason') not in {None,'','FINISH_REASON_UNSPECIFIED'}
+                if candidates and all(candidates.values()):return bytes(body)
+        if streaming:raise IncompleteRead(bytes(body))
+        return bytes(body)
+    except httpx.RemoteProtocolError as exc:
+        raise IncompleteRead(bytes(body)) from exc
+    finally:
+        audit.update(response_bytes=len(body),_response_body=body.decode('utf-8',errors='replace'),
+            stream_events=events,empty_stream_events=empty_events,
+            semantic_progress=events>empty_events, no_progress_ms=round((time.monotonic()-progress_at)*1000))
 
 
 def _parse_sse_text_candidates(body: str) -> list[str]:
@@ -1409,15 +1608,14 @@ def _image_part(path: Path) -> dict[str, Any]:
     return {"inlineData": {"mimeType": mime, "data": data}}
 
 
-def _vision_image_payload(path: Path) -> tuple[str, bytes]:
+def _vision_image_payload(path: Path, *, max_side: int = 1600, quality: int = 88) -> tuple[str, bytes]:
     mime = mimetypes.guess_type(path.name)[0] or "image/png"
     original = path.read_bytes()
-    max_side = 1600
     max_bytes = 1_200_000
     try:
         with Image.open(path) as image:
             width, height = image.size
-            needs_resize = max(width, height) > max_side if max_side > 0 else False
+            needs_resize = max(width, height) > max_side
             if not needs_resize and (max_bytes <= 0 or len(original) <= max_bytes):
                 return mime, original
             has_alpha = image.mode in {"RGBA", "LA"} or bool(image.info.get("transparency"))
@@ -1430,13 +1628,13 @@ def _vision_image_payload(path: Path) -> tuple[str, bytes]:
                 background.paste(working, mask=working.getchannel("A"))
                 working = background
             out = io.BytesIO()
-            working.save(out, format="JPEG", quality=88, optimize=True)
+            working.save(out, format="JPEG", quality=quality, optimize=True)
             compressed = out.getvalue()
             if not compressed or len(compressed) > max_bytes:
-                raise VisionQAError('Encoded reference exceeds local per-image byte budget; no automatic evidence reduction')
+                raise VisionError('Encoded reference exceeds local per-image byte budget; no automatic evidence reduction')
             return "image/jpeg", compressed
     except (OSError, ValueError) as exc:
-        raise VisionQAError(f'Invalid vision reference image: {type(exc).__name__}') from exc
+        raise VisionError(f'Invalid vision reference image: {type(exc).__name__}') from exc
 
 
 def _client_token_limit(client: dict[str, Any]) -> int:

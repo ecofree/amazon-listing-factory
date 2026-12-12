@@ -30,7 +30,7 @@ def verify_exact_candidate_finalization(test, job, task, manifest):
     """A paid revision must not be discarded because an earlier candidate exists."""
     from copy import deepcopy
     from core.candidate_state import current_candidate
-    from core.image_response import save_response
+    from core.image_response import save_response, save_transport_response
     from core.imagegen_artifacts import imagegen_output_marker
     original = deepcopy(task)
     output = job / task['output_dir'] / 'task.candidate1.png'
@@ -43,6 +43,8 @@ def verify_exact_candidate_finalization(test, job, task, manifest):
     receipt = begin_response(response_directory(runtime), provider='copy', audit=audit)
     from tests.image_boundary_fixture import native_bytes
     new_bytes = native_bytes((1600,1600))
+    envelope=b'{"supplier_request_id":"paid-once","image_url":"https://fixture.invalid/image.png"}'
+    save_transport_response(receipt,'body',envelope,audit)
     save_response(receipt, new_bytes, audit)
     from tests.publication_resize_fixture import fixture_processing
     with patch('core.candidate_state.upscale_for_publication', side_effect=lambda value, **_: (value, fixture_processing(value))), patch(
@@ -61,6 +63,7 @@ def verify_exact_candidate_finalization(test, job, task, manifest):
         test.assertEqual(1, current_candidate(job, original)['candidate_revision'])
         test.assertEqual('finalized', read_json(receipt)['status'])
         test.assertEqual(new_bytes, receipt.with_suffix('.bin').read_bytes())
+        test.assertEqual(envelope, receipt.with_suffix('.http').read_bytes())
         from core.image_response import settle_candidate_response
         with patch('core.image_response.finish_response') as cleanup:
             settle_candidate_response(job, current_candidate(job, original))
@@ -98,9 +101,12 @@ def verify_paid_response_recovery(test):
                             'provider': 'fixture', 'request_audit': {'request_id': 'paid-once', 'provider_attempts': {'fixture': 1}}})
         queue = Queue()
         with patch('core.image_provider_routing.generate_with_registry_image_provider', return_value=source.read_bytes()) as network:
-            _provider_worker('fixture', [str(source)], 'fixture', None, 'paid-once', str(receipt), queue)
+            _provider_worker('fixture', [str(source)], 'fixture', 'paid-once', str(receipt), queue)
         test.assertEqual(1, network.call_count)
         test.assertTrue(queue.get_nowait()['ok'])
+        with test.assertRaisesRegex(ValueError, 'root=.*resolved='):
+            from core.paths import resolve_job_owned_path
+            resolve_job_owned_path(task['job_dir'], '../outside.json')
         saved = recover_response(task)
         test.assertEqual('received', saved['status'])
         # Crash after atomic image write and before receipt metadata commit.
@@ -136,7 +142,7 @@ def verify_paid_response_recovery(test):
         test.assertEqual('finalized', read_json(receipt)['status'])
         unknown = begin_response(response_directory(task), provider='fixture', audit={'response_binding': response_binding(task)})
         write_json(unknown, {**read_json(receipt), 'status': 'submitted'})
-        with patch('core.image_response.unknown_result_resend_limit', return_value=0), test.assertRaises(ProviderTransportError):
+        with test.assertRaises(ProviderTransportError):
             generate_one(task, plugin=None)
         other = {**task, 'logical_task_id': 'generate:B2:main'}
         lease = resources.reserve_image(other)
@@ -238,12 +244,14 @@ def verify_interrupted_response_recovery(test):
                  patch.object(transport, 'provider_timeout_seconds', return_value=1), patch.object(transport.urllib.request, 'urlopen', return_value=response) as post, \
                  patch.object(transport, '_decode_image_response', side_effect=OSError('download interrupted')), \
                  patch('core.image_provider_routing.generate_with_registry_image_provider', side_effect=request):
-                _provider_worker('fixture', [str(source)], 'fixture', None, 'once', str(receipt), queue)
+                _provider_worker('fixture', [str(source)], 'fixture', 'once', str(receipt), queue)
             outcome = queue.get_nowait()
             while outcome.get('event'):
                 outcome = queue.get_nowait()
             record = read_json(receipt)
             test.assertEqual('remote-known-id', record['request_audit']['remote_request_id'])
+            test.assertEqual(receipt.stem,record['request_audit']['client_request_id'])
+            test.assertEqual(receipt.stem,post.call_args.args[0].get_header('X-client-request-id'))
             test.assertEqual('submitted', record['status'])
             test.assertEqual(1, post.call_count)
             if partial:
@@ -305,7 +313,6 @@ def verify_scheduler_overlap(test):
     with patch('core.api_registry.image_provider_entries', return_value=entries), patch(
             'core.image_generation.provider_concurrency_limit', return_value=1), patch(
             'core.image_generation._policy_parallel_cap', return_value=2), patch(
-            'core.image_generation._cpu_worker_cap', return_value=2), patch(
             'core.image_generation._memory_worker_cap', side_effect=chain([1], repeat(2))), patch(
             'core.image_generation.generate_one', side_effect=remote_after_capacity_returns), patch(
             'core.image_generation.finalize_candidate', side_effect=lambda task, **kwargs: task):
@@ -325,22 +332,50 @@ def verify_local_retry_in_same_run(test):
         plugin = type('Plugin', (), {'category_id': 'bathroom_cabinet'})()
         for name, value in [('load_job', {}), ('_load_generation_env', None), ('require_current_image_branch', None),
                 ('read_image_prompts', artifact), ('read_image_tasks', {'tasks': [task]}), ('current_candidate', {}),
-                ('_runtime_generation_references', task['generation_references']), ('provider_order', []), ('authorize_unknown_resend', False), ('recover_response', {'receipt_path': 'saved','provider':'fixture','request_audit':{}}),
+                ('_runtime_generation_references', task['generation_references']), ('provider_order', []), ('recover_response', {'receipt_path': 'saved','provider':'fixture','request_audit':{}}),
                 ('_execute', ([task], [])), ('_completed_task_result', {'recovered': True})]:
             stack.enter_context(patch.object(generation, name, return_value=value))
         route = stack.enter_context(patch.object(generation, 'apply_role_provider_policy', side_effect=AssertionError('Saved response needs no route')))
-        result = generation.run_image_revision(job_dir=tmp, plugin=plugin, child=task['child'], role=task['role'], reason='Recover original attempt')
-        test.assertEqual([{'recovered': True}], result['tasks'])
+        from core.candidate_state import CandidateStateError
+        with test.assertRaises(CandidateStateError):
+            generation.run_image_revision(job_dir=tmp, plugin=plugin, child=task['child'], role=task['role'], reason='Missing parent cannot authorize initial generation')
         route.assert_not_called()
         with patch.object(generation, 'current_candidate', return_value={'candidate_revision': 0}):
             generation.run_image_revision(job_dir=tmp, plugin=plugin, child=task['child'], role=task['role'],
                                           reason='Repeat the source edit', revision_mode='full_redraw')
         request = generation._execute.call_args.args[0][0]
         test.assertEqual('full_redraw', request['revision_mode'])
-        test.assertIn('SOURCE EDIT REPLACEMENT REQUEST', request['prompt'])
-        test.assertIn('keep the selected source product instances unchanged', request['prompt'])
+        test.assertIn('Requested change: Repeat the source edit', request['prompt'])
+        test.assertIn('Attachment 1: edit_base',request['prompt'])
+        test.assertNotIn('SOURCE EDIT REPLACEMENT REQUEST',request['prompt'])
         test.assertNotIn('FULL-REDRAW', request['prompt'])
         test.assertNotIn('Redraw a complete candidate', request['prompt'])
+        original={'child':task['child'],'role':task['role'],'source_sha256':task['source_sha256'],
+                  'candidate_revision':0,'candidate_sha256':'original-failed-output','candidate_path':'preserved-old.png'}
+        decision={'original_candidate':{'path':'original-manifest.json','sha256':'bound-manifest'},
+            'task_fingerprint':task['task_fingerprint'],'prompt_sha256':artifact['prompts'][0]['prompt_sha256'],
+            'candidate_sha256':original['candidate_sha256'],'revision':1}
+        with patch('core.candidate_state._adoption_original',return_value=original):
+            with test.assertRaises(CandidateStateError):
+                generation.run_image_revision(job_dir=tmp,plugin=plugin,child=task['child'],role=task['role'],
+                    reason='Changed mask is not a reuse permission',authorized_revision=decision)
+            generation.run_image_revision(job_dir=tmp,plugin=plugin,child=task['child'],role=task['role'],
+                reason='Explicit source-bound repair after count correction',revision_mode='full_redraw',authorized_revision=decision)
+            revised=generation._execute.call_args.args[0][0]
+            test.assertEqual(task['generation_references'],revised['generation_references'])
+            test.assertEqual(1,revised['candidate_revision'])
+        with patch('core.candidate_state._adoption_original',return_value={**original,'source_sha256':'superseded-source'}):
+            with test.assertRaises(CandidateStateError):
+                generation.run_image_revision(job_dir=tmp,plugin=plugin,child=task['child'],role=task['role'],
+                    reason='Stale source approval',candidate_sha256=original['candidate_sha256'],revision_mode='full_redraw',authorized_revision=decision)
+            generation.run_image_revision(job_dir=tmp,plugin=plugin,child=task['child'],role=task['role'],
+                reason='Use the corrected same-child original',revision_mode='full_redraw',
+                authorized_revision={**decision,'redraw_source_sha256':task['source_sha256']})
+            test.assertEqual(task['generation_references'],generation._execute.call_args.args[0][0]['generation_references'])
+        with patch('core.candidate_state._adoption_original',return_value={**original,'child':'foreign-child'}):
+            with test.assertRaises(CandidateStateError):
+                generation.run_image_revision(job_dir=tmp,plugin=plugin,child=task['child'],role=task['role'],
+                    reason='Cannot borrow another child',revision_mode='full_redraw',authorized_revision=decision)
     with TemporaryDirectory() as tmp:
         task = {'job_dir': tmp, 'logical_task_id': 'generate:B1:main', 'child': 'B1', 'role': 'main', 'providers': ['fixture']}
         saved = {'provider': 'fixture', 'request_audit': {}, 'receipt_path': str(Path(tmp) / 'paid.json')}
@@ -372,6 +407,8 @@ def verify_safe_transport_retry(test):
     spec = SimpleNamespace(api_type='openai_images_edit', model='fixture', url='https://fixture.invalid/v1/images/edits')
     cases = [(503, 'model_not_found', ProviderConfigurationError, False),
              (503, 'no_available_channel', ProviderTransportError, False),
+             (503, 'upstream_admission_unavailable', ProviderTransportError, False),
+             (503, 'generic_upstream_error', ProviderTransportError, True),
              (429, '', ProviderTransportError, False), (524, '', ProviderTransportError, True)]
     errors = [(urllib.error.HTTPError(spec.url, code, 'error', {}, io.BytesIO(
         ('{"error":{"code":"' + name + '"}}').encode())), kind, ambiguous) for code, name, kind, ambiguous in cases]
@@ -388,8 +425,11 @@ def verify_safe_transport_retry(test):
                 transport._generate_with_openai_images_edit(provider_name='fixture', image_inputs=[b'input'], prompt='fixture',
                     request_audit=audit,request_observer=observer)
             test.assertEqual(ambiguous, bool(getattr(caught.exception, 'ambiguous', False)))
+    with test.assertRaises(ProviderTransportError) as accepted:
+        transport._raise_image_rejection('fixture', '{"error":{"code":"upstream_admission_unavailable"}}',503,request_audit={'upstream_task_id':'job-1'})
+    test.assertTrue(accepted.exception.ambiguous)
     for code, kind in (('model_not_found', ProviderConfigurationError), ('no_available_channel', ProviderTransportError),
-                       ('unknown_gateway_error', CandidateCommitError)):
+                       ('unknown_gateway_error', ProviderTransportError)):
         with TemporaryDirectory() as tmp:
             task = {'job_dir': tmp, 'logical_task_id': 'generate:B1:func', 'prompt': 'fixture'}
             receipt = begin_response(response_directory(task), provider='fixture', audit={'response_binding': response_binding(task)})
@@ -411,7 +451,7 @@ def verify_safe_transport_retry(test):
                     transport, '_openai_images_edit_multipart_body', return_value=(b'post', 'fixture')), patch.object(
                     transport.urllib.request, 'urlopen', return_value=response), patch.object(
                     routing, 'generate_with_registry_image_provider', side_effect=call_transport):
-                routing._provider_worker('fixture', [str(source)], 'fixture', None, '', str(receipt), output)
+                routing._provider_worker('fixture', [str(source)], 'fixture', '', str(receipt), output)
             record = read_json(receipt)
             result = output.put.call_args.args[0]
             if code != 'unknown_gateway_error':
@@ -422,17 +462,27 @@ def verify_safe_transport_retry(test):
                 test.assertEqual({}, recover_response(task))
             else:
                 test.assertEqual('submitted', record['status'])
-                test.assertTrue(record['body_sha256'])
-                test.assertTrue(result['local_failure'])
-                test.assertTrue(recover_response(task))  # Preserved for inspection, never blind resubmission.
-    for submitted in (False, True):
-        with TemporaryDirectory() as tmp:
+                test.assertNotIn('body_sha256', record)
+                test.assertFalse(receipt.with_suffix('.http').exists())
+                test.assertFalse(result['local_failure'])
+                test.assertTrue(result['ambiguous'])
+                test.assertEqual('unknown_gateway_error', record['request_audit']['provider_error']['code'])
+                with test.assertRaises(ProviderTransportError):
+                    recover_response(task)
+    from core.image_response import submit_response
+    for state in ('prepared', 'submitted', 'conflicting'):
+        with TemporaryDirectory() as tmp, test.subTest(worker_exit=state):
+            task = {'job_dir':tmp, 'logical_task_id':'generate:B1:func', 'prompt':'fixture'}
+            directory = response_directory(task)
+            audit = {'response_binding':response_binding(task), 'logical_task_id':task['logical_task_id']}
             process = MagicMock()
             process.is_alive.return_value = False
             def failed_start():
-                if submitted:
-                    receipt = next(Path(tmp).glob('*.json'))
-                    write_json(receipt, {**read_json(receipt), 'status': 'submitted'})
+                receipt = next(directory.glob('*.json'))
+                if state == 'submitted':
+                    submit_response(receipt, audit)
+                elif state == 'conflicting':
+                    receipt.with_suffix('.partial').write_bytes(b'incomplete remote body')
                 raise RuntimeError('worker exited')
             process.start.side_effect = failed_start
             context = MagicMock()
@@ -442,7 +492,7 @@ def verify_safe_transport_retry(test):
                     routing.multiprocessing, 'get_context', return_value=context):
                 with test.assertRaises(ProviderTransportError) as caught:
                     routing._generate_with_provider_deadline(provider_name='fixture', image_input_paths=[], prompt='fixture',
-                        request_audit={'response_binding': 'fixture'}, response_directory=Path(tmp))
-            record = read_json(next(Path(tmp).glob('*.json')))
-            test.assertEqual('submitted' if submitted else 'known_failure', record['status'])
-            test.assertEqual(submitted, caught.exception.ambiguous)
+                        request_audit=audit, response_directory=directory)
+            record = read_json(next(directory.glob('*.json')))
+            test.assertEqual({'prepared':'known_failure', 'submitted':'submitted', 'conflicting':'prepared'}[state], record['status'])
+            test.assertEqual(state != 'prepared', caught.exception.ambiguous)

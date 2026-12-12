@@ -91,6 +91,23 @@ class TemplateFieldPlanContractsTests(unittest.TestCase):
         with self.assertRaisesRegex(template_engine.TemplateEngineError, 'multi-child'):
             contract({'gtin_exempt': False, 'product_id': '123456789012', 'product_id_type': 'UPC'}, mode='submit_ready', child_count=2)
         contract({'gtin_exempt': False}, mode='draft', child_count=2)
+        from core.job import JobError, product_identifier_key
+        for kind, value in [('UPC','036000291452'), ('EAN','4006381333931'), ('EAN','96385074'),
+                            ('GTIN','00036000291452'), ('ISBN','080442957X'), ('ISBN','9780306406157')]:
+            with self.subTest(kind=kind, value=value):
+                contract({'gtin_exempt':False,'product_id_type':kind,'product_id':value},mode='submit_ready',child_count=1)
+        self.assertEqual(product_identifier_key('ISBN','0306406152'),product_identifier_key('EAN','9780306406157'))
+        for kind,value in [('UPC','12345678901X'),('UPC','abc'),('UPC','036000291453'),('ISBN','4006381333931')]:
+            with self.subTest(kind=kind, value=value), self.assertRaises(template_engine.TemplateEngineError):
+                contract({'gtin_exempt':False,'product_id_type':kind,'product_id':value},mode='submit_ready',child_count=1)
+            with self.assertRaises(JobError):
+                product_identifier_key(kind,value)
+        fields={FIELD_ALIASES[name][0]:idx for idx,name in enumerate(('product_id_type','product_id'),1)}
+        kind_field,id_field=fields
+        decisions=compile_field_decisions(fields=fields,labels={},aliases=FIELD_ALIASES,allowed_values={},
+            values={kind_field:'UPC',id_field:'036000291453'},sources={},requirements=[],
+            row_context={'row_type':'Child','gtin_exempt':False},invalid_candidates={})
+        self.assertEqual('invalid_identifier',next(d['validation_status'] for d in decisions if d['field']==id_field))
         from tempfile import TemporaryDirectory
         from core.job import create_job,update_business_inputs,load_job,JobError,business_for_sku
         from core.plugin import load_plugin
@@ -101,12 +118,18 @@ class TemplateFieldPlanContractsTests(unittest.TestCase):
             data={'schema':'business-input-v2','scope':{'brand':'safeplus','marketplace':'US','seller_id':'fixture',
                 'category_id':'artificial_tree','seed_asin':'B000000001'},'source':'Synthetic operator evidence',
                 'valid_until':'2099-01-01T00:00:00+00:00','values':{'contains_battery':False,'gtin_exempt':True},
-                'sku_values':{'T-B000000001':{'quantity':0,'inventory_available':False}}}
+                'sku_values':{'T-B000000001':{'quantity':0,'inventory_available':False,'is_fragile':False,
+                    'fabric_type':'No Fabric','part_number':'TEST-01'}}}
             write_json(profile,data)
             job=create_job(plugin=load_plugin('artificial_tree'),seed_asin='B000000001',brand='safeplus',sku_prefix='T',
                 out_root=root/'new',business_input_path=str(profile),seller_id='fixture')
-            self.assertEqual(0,business_for_sku(load_job(job),'T-B000000001',submit_ready=True)['quantity'])
-            self.assertEqual('',business_for_sku(load_job(job),'T-B000000002',submit_ready=True)['quantity'])
+            first=business_for_sku(load_job(job),'T-B000000001',submit_ready=True)
+            sibling=business_for_sku(load_job(job),'T-B000000002',submit_ready=True)
+            self.assertEqual((0,False,'No Fabric','TEST-01'),tuple(first[k] for k in ('quantity','is_fragile','fabric_type','part_number')))
+            self.assertTrue(all(sibling[k]=='' for k in ('quantity','is_fragile','fabric_type','part_number')))
+            listing=template_engine._build_listing_row_data(plugin=load_plugin('artificial_tree'),job=load_job(job),child={},
+                specific={},row_type='Child',sku='T-B000000001',parent_sku='',theme='',env={},copy_v1=None,template_mode='submit_ready')
+            self.assertEqual('No',listing['compliance']['is_fragile'])
             self.assertIs(False,load_job(job)['contains_battery'])
             expired=load_job(job);expired['business_input']['valid_until']='2000-01-01T00:00:00+00:00'
             with self.assertRaises(JobError):template_job_with_defaults(expired,env={})
@@ -141,11 +164,47 @@ class TemplateFieldPlanContractsTests(unittest.TestCase):
                 write_json(raw, {'asin':child['asin'],'attributes':[{'key':'Batteries Required','value':v} for v in values]})
                 family = {'source':{'raw_sha256':{child['asin']:file_sha256(raw)}},'family':{'marketplace':'US'}}
                 self.assertEqual(expected, sourced_template_attributes(job,family,child))
+            for description,values in [('cornersAssembly needed',{'assembly_required':'Yes'}),
+                    ('No assembly required',{'assembly_required':'No'}),
+                    ('Package includes:1 x User Guide',{'included_component':'User Manual'}),
+                    ('Floor cabinet with anti-toppling kit',{'mounting_type':'Floor Mount','special_feature1':'Anti-Tipping'}),
+                    ('No Box Spring Needed',{'special_feature1':'No Box Spring Needed'}),
+                    ('The safe painting makes it safe',{'finish_type':'Painted'}),('Without painted finish',{}),
+                    ('Constructed with high-quality MDF board',{'construction_type':'MDF Board Construction'}),
+                    ('Suitable for weddings',{'occasion_type':'Wedding'}),('Not suitable for weddings',{})]:
+                write_json(raw,{'asin':child['asin'],'description':description})
+                family['source']['raw_sha256'][child['asin']]=file_sha256(raw)
+                actual=sourced_template_attributes(job,family,child)
+                self.assertEqual(values,{k:v for k,v in actual.items() if not k.startswith('_')})
+                if values:self.assertTrue(actual['_source_field_evidence'])
+            write_json(raw,{'asin':child['asin'],'description':'Assembly needed','attributes':{'Assembly Required':'No'}})
+            family['source']['raw_sha256'][child['asin']]=file_sha256(raw)
+            conflict=sourced_template_attributes(job,family,child)
+            self.assertNotIn('assembly_required',conflict)
+            self.assertEqual(['No','Yes'],conflict['_source_field_conflicts']['assembly_required'])
+            family['category_id']='medicine_cabinet'
+            for description,frame_override,expected in (
+                ('The tempered glass of this mirrored medicine cabinet brings HD imaging. There is an adjustable shelf behind doors.',
+                 {},{'door_style':'Glass Front','included_component':'Shelves','construction_type':'Aluminum Frame'}),
+                ('No glass door. A glass shelf inside the cabinet can be sold separately.',
+                 {},{'door_style':'Single Door, Single Door','construction_type':'Aluminum Frame'}),
+                ('Compatible hardware for glass cabinet doors.',
+                 {'Frame Material':'Wood'},{'door_style':'Single Door, Single Door'}),
+            ):
+                write_json(raw,{'asin':child['asin'],'description':description,'attributes':{
+                    'Door Style':'Single Door, Single Door','Frame Material Type':'Aluminium',**frame_override}})
+                family['source']['raw_sha256'][child['asin']]=file_sha256(raw)
+                actual=sourced_template_attributes(job,family,child)
+                self.assertEqual(expected,{k:v for k,v in actual.items() if not k.startswith('_')})
             from core.job import default_business_input
             for category in ('bed_frame','bathroom_cabinet','medicine_cabinet','future_category_fixture'):
                 scope={**target,'category_id':category}
                 policy=read_business_input(default_business_input(scope),scope)
-                self.assertEqual({'batteries_required':False},policy['values'])
+                if category=='future_category_fixture':
+                    self.assertEqual({'batteries_required':False},policy['values'])
+                else:
+                    self.assertEqual({**approved['values'],**({'is_fragile':False} if category=='bed_frame' else {})},policy['values'])
+                    self.assertEqual({'quantity':200,'price_policy':'same_as_list_price'},policy['sku_defaults'])
                 self.assertEqual(category,policy['scope']['category_id'])
             with self.assertRaises(JobError):read_business_input(FACTORY_ROOT/'configs/business_profiles/safeplus_us_artificial_tree.json',{**target,'seller_id':'other'})
             approved['scope']['seed_asin']=target['seed_asin']
@@ -240,6 +299,7 @@ class TemplateFieldPlanContractsTests(unittest.TestCase):
             with (
                 patch("core.copy_polish.copy_request_fingerprint", return_value="current-fingerprint"),
                 patch("core.template_engine.child_sku", return_value="T-B000000001"),
+                patch("core.template_engine.read_product_family",return_value={'family':{'variation_dimensions':['color']}}),
             ):
                 draft_copy = template_engine._load_copy_v1(
                     job_path, env={}, mode="draft", children=[{"asin": "B000000001"}],
@@ -327,21 +387,36 @@ class TemplateFieldPlanContractsTests(unittest.TestCase):
             from dataclasses import replace
             path=Path(tmp)/'template.xlsm';path.write_bytes(b'current template identity');template=replace(template,path=path)
             record={'template_sha256':file_sha256(path),'sku':row['sku'],'product_type':plugin.product_type,
-                'facts_revision':'a'*64,'field':unknown_conditional,'applicable':False,'reason':'This SKU has no occasion restriction',
+                'facts_revision':decisions[unknown_conditional]['facts_revision'],'field':unknown_conditional,
+                'applicable':False,'reason':'This SKU has no occasion restriction',
                 'source':'merchant product specification'}
             explicit=compile_template_field_plan(template=template,plugin=plugin,row_data=row,
-                conditional_dispositions=[record],facts_revision='a'*64)
+                conditional_dispositions=[record])
             resolved=next(d for d in explicit['field_decisions'] if d['field']==unknown_conditional)
             self.assertIs(False,resolved['active']);self.assertEqual('pass',resolved['validation_status'])
             for changed in ('facts','template'):
                 if changed=='template':path.write_bytes(b'new template identity')
+                changed_row = {**row, 'attributes':{**row['attributes'],'occasion_type':'Christmas'}} if changed=='facts' else row
                 with self.assertRaisesRegex(ValueError,'stale'):
-                    compile_template_field_plan(template=template,plugin=plugin,row_data=row,
-                        conditional_dispositions=[record],facts_revision='b'*64 if changed=='facts' else 'a'*64)
+                    compile_template_field_plan(template=template,plugin=plugin,row_data=changed_row,
+                        conditional_dispositions=[record])
             path.write_bytes(b'current template identity')
             active=compile_template_field_plan(template=template,plugin=plugin,row_data=row,
-                conditional_dispositions=[{**record,'applicable':True}],facts_revision='a'*64)
+                conditional_dispositions=[{**record,'applicable':True}])
             self.assertEqual('missing_required',next(d for d in active['field_decisions'] if d['field']==unknown_conditional)['validation_status'])
+            declared={k:v for k,v in record.items() if k!='applicable'};declared['value']='Christmas'
+            supplied=compile_template_field_plan(template=template,plugin=plugin,row_data=row,
+                conditional_dispositions=[declared])
+            field=next(d for d in supplied['field_decisions'] if d['field']==unknown_conditional)
+            self.assertEqual('Christmas',field['value']);self.assertEqual('pass',field['validation_status'])
+            self.assertTrue(field['source'].startswith('operator:'))
+            with self.assertRaisesRegex(ValueError,'contradicts'):
+                compile_template_field_plan(template=template,plugin=plugin,row_data=row,
+                    conditional_dispositions=[{**declared,'field':value_field,'value':'500',
+                                               'facts_revision':decisions[value_field]['facts_revision']}])
+            with self.assertRaisesRegex(ValueError,'either applicability or a value'):
+                compile_template_field_plan(template=template,plugin=plugin,row_data=row,
+                    conditional_dispositions=[{**declared,'applicable':True}])
 
         color_field = FIELD_ALIASES["color"][0]
         hardware_color_field = FIELD_ALIASES["hardware_color"][0]
@@ -380,7 +455,7 @@ class TemplateFieldPlanContractsTests(unittest.TestCase):
         )
         self.assertEqual("pass", legal_over_invalid_alias[0]["validation_status"])
 
-    def test_parent_offer_stays_empty_and_pounds_unit_is_preserved(self) -> None:
+        # parent offer stays empty and pounds unit is preserved
         self.assertEqual("", template_engine._inventory_available_candidate(""))
         dimensions = template_engine.template_dimensions_from_facts({"item_weight": "330 Pounds"})
         self.assertEqual("330", dimensions["item_weight"])
@@ -402,6 +477,7 @@ class TemplateFieldPlanContractsTests(unittest.TestCase):
         )
         self.assertEqual("66", specific["item_weight"])
         self.assertEqual("Pounds", specific["item_weight_unit"])
+
 
     def test_tree_species_dropdown_does_not_use_artificiality_as_species(self) -> None:
         from core.template_field_values import color_map_value,light_color_value
@@ -448,7 +524,7 @@ class TemplateFieldPlanContractsTests(unittest.TestCase):
         self.assertNotIn(plant_field, plan["field_values"])
         self.assertNotEqual("invalid_allowed_value", decisions.get(plant_field, {}).get("validation_status"))
 
-    def test_bed_size_dropdown_uses_bed_size_not_physical_dimensions(self) -> None:
+        # bed size dropdown uses bed size not physical dimensions
         from unittest.mock import patch
         from core.plugin import load_plugin
         for status, corrected in [('confirmed', 'Black'), ('conflicted', None), ('unconfirmed', None)]:
@@ -491,6 +567,25 @@ class TemplateFieldPlanContractsTests(unittest.TestCase):
             child["variation_values"],
         )
         self.assertEqual("Twin", variation["size"])
+        from core.product_family import family_variation_axes, family_variation_issues
+
+        family = {'variation_dimensions': ['color', 'size', 'set_name'], 'variation_theme': 'COLOR/SIZE/SET_NAME', 'children': [
+            {'asin': asin, 'variation_values': {'color': 'White', 'size': selector, 'set_name': 'Solid Headboard'},
+             'normalized_facts': {'resolved_facts': {
+                 'size': {'value': 'Twin', 'status': 'confirmed', 'evidence': [{'source': 'title', 'value': 'Twin'}]},
+                 'model_number': {'value': model, 'status': 'confirmed', 'evidence': [{'source': 'attributes', 'value': model}]},
+             }}} for asin, selector, model in [('B1', 'Twin', 'GT-24'), ('B2', 'Twin XL', 'GX-33')]
+        ]}
+        axes = family_variation_axes(family, listing_axes=True)
+        self.assertEqual(('Twin', 'Solid Headboard (GX-33)'), (axes['B2']['size'], axes['B2']['set_name']))
+        self.assertEqual([], family_variation_issues(family, listing_axes=True))
+        family['children'][1]['normalized_facts']['resolved_facts'].pop('model_number')
+        self.assertEqual(['Duplicate variation tuple: B1 and B2'], family_variation_issues(family, listing_axes=True))
+        parent = template_engine._build_listing_row_data(
+            plugin=load_plugin('bed_frame'), job={}, child={}, specific={"size": "Twin", "color": "White", "fabric_type": "No Fabric"},
+            row_type="Parent", sku="PARENT", parent_sku="", theme="COLOR/SIZE", env={}, copy_v1=None,
+        )
+        self.assertEqual(("", "", "No Fabric"), tuple(parent["attributes"][key] for key in ("size", "color", "fabric_type")))
 
         template = template_engine.TemplateInfo(
             path=Path("template.xlsm"),
@@ -523,13 +618,37 @@ class TemplateFieldPlanContractsTests(unittest.TestCase):
         values = compile_template_field_plan(template=template, plugin=plugin, row_data=row)["field_values"]
 
         self.assertEqual("Twin", values[size_field])
+        self.assertNotIn(style_field, values, 'The title cannot select a template fact through token overlap')
+        template.allowed_values[size_field].extend(["Queen (U.S. Standard)", "Queen (U.K. Standard)", "King (U.S. Standard)"])
+        for source_size, expected in (
+            ("Queen", "Queen"),
+            ("Queen (U.K. Standard)", "Queen (U.K. Standard)"),
+            ("King", "King (U.S. Standard)"),
+        ):
+            row["attributes"]["size"] = source_size
+            compiled = compile_template_field_plan(template=template, plugin=plugin, row_data=row)
+            self.assertEqual(expected, compiled["field_values"][size_field])
+        template.allowed_values[size_field].remove("Queen")
+        row["attributes"]["size"] = "Queen"
+        compiled = compile_template_field_plan(template=template, plugin=plugin, row_data=row)
+        self.assertEqual("Queen (U.S. Standard)", compiled["field_values"][size_field])
+        workbook_row = {**compiled, "row_type": "Child", "sku": "B000000001"}
+        source_child = {"asin": "B000000001", "variation_values": {"size": "Twin XL"}, "specs": {"size": "Queen"}}
+        self.assertEqual([], template_engine._variation_cell_audit(template, [workbook_row], [source_child], "SIZE", {}))
+        other = {**source_child, 'asin':'B000000002', 'variation_values':{'size':'Full'}}
+        for mode, severity in [('draft','warning'),('submit_ready','error')]:
+            issues = template_engine._variation_cell_audit(template, [workbook_row, {**workbook_row,'sku':other['asin']}],
+                [source_child,other], 'SIZE', {}, mode=mode)
+            self.assertEqual({(source_child['asin'],severity),(other['asin'],severity)}, {(i['sku'],i['severity']) for i in issues})
+        row["attributes"]["style"] = "Modern"
+        values = compile_template_field_plan(template=template, plugin=plugin, row_data=row)["field_values"]
         self.assertEqual("Modern", values[style_field])
         parent_facts = template_engine._common_family_values([
             {"material":"Pine Wood"}, {"material":"Engineered Wood, Pine Wood"}])
         self.assertNotIn("material", parent_facts)
         self.assertNotIn("fabric_type", parent_facts)
 
-    def test_dropdown_values_never_write_invalid_template_values(self) -> None:
+        # dropdown values never write invalid template values
         fields = {
             FIELD_ALIASES["sku"][0]: 1,
             FIELD_ALIASES["hardware_color"][0]: 2,
@@ -591,6 +710,39 @@ class TemplateFieldPlanContractsTests(unittest.TestCase):
             decisions[FIELD_ALIASES["hardware_color"][0]]["validation_status"],
         )
 
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from core.io import file_sha256
+        from core.job import create_job
+        from core.plugin import load_plugin
+        from core.template_field_plan import group_field_blockers
+        with TemporaryDirectory() as tmp:
+            plugin=load_plugin('bathroom_cabinet')
+            job=create_job(plugin=plugin,seed_asin='B000000001',brand='Fixture',sku_prefix='FIX',out_root=tmp)
+            door=FIELD_ALIASES['door_style'][0]
+            template=template_engine.TemplateInfo(path=Path(job)/'original.xlsm',sheet='Template',max_row=10,max_col=1,
+                fields={door:1},labels={door:'Door Style'},required=[{'field':door,'required':'Required'}],existing_rows=[],
+                allowed_values={door:['Recessed Panel','Glass Front']})
+            template.path.write_bytes(b'Verified template fixture')
+            row={'sku':'FIX-B000000001','row_type':'Child','attributes':{'door_style':'Fluted','item_count':'1','package_quantity':'1'}}
+            def preflight(*,job_dir,plugin,phase,work_children,job_input):
+                values=compile_template_field_plan(template=template,plugin=plugin,row_data=row,
+                    conditional_dispositions=job_input['conditional_dispositions'])
+                rows=[{**row,**values}]
+                return {'rows':rows,'blocker_groups':group_field_blockers(rows)}
+            original=preflight(job_dir=job,plugin=plugin,phase='source',work_children=(),job_input={'conditional_dispositions':[]})
+            self.assertEqual('template_mapping',original['blocker_groups'][0]['owner'])
+            field_rev=original['rows'][0]['field_decisions'][0]['facts_revision']
+            record={'template_sha256':file_sha256(template.path),'sku':row['sku'],'product_type':plugin.product_type,
+                'facts_revision':field_rev,'field':door,'value':'Recessed Panel','source':'bound same-SKU door image',
+                'reason':'Panel visibly set into frame'}
+            with patch('core.template_engine.preflight_template_inputs',side_effect=preflight):
+                result=template_engine.update_template_dispositions(job,plugin,records=[record],
+                    expected_job_sha256=file_sha256(Path(job)/'job.json'),decision_id='same-sku-door',reason='Verify the exact dropdown mapping')
+            self.assertEqual([],result['remaining_blocker_groups'])
+
+
+
     def test_field_plan_owns_mode_specific_main_image_readiness(self) -> None:
         main_field = IMAGE_FIELDS["main"]
         other_field = IMAGE_FIELDS["other1"]
@@ -620,6 +772,64 @@ class TemplateFieldPlanContractsTests(unittest.TestCase):
             template_mode='submit_ready',preflight=True)
         decisions={d['field']:d['validation_status'] for d in preview['field_decisions']}
         self.assertEqual('missing_required',decisions[quantity],'Business facts cannot be deferred to generation')
+
+        from tempfile import TemporaryDirectory
+        from core.paths import FACTORY_ROOT
+        from openpyxl import load_workbook
+        bed_frame = template_engine.analyze_template(FACTORY_ROOT/'templates/BED_FRAME.xlsm')
+        row['attributes']['model_number'] = 'REF-001'
+        row['attributes']['item_weight'] = 'unconfirmed'
+        row['compliance'].update(product_type='BED_FRAME',brand='Fixture',gtin_exempt=True)
+        unknown = {FIELD_ALIASES[alias][0] for alias in ('model_name','is_fragile')}
+        weight = FIELD_ALIASES['item_weight'][0]
+        draft_bed = compile_template_field_plan(template=bed_frame,plugin=plugin,row_data=row,template_mode='draft')
+        self.assertTrue((unknown | {weight}).isdisjoint(draft_bed['field_values']))
+        coverage = compile_field_coverage(fields=bed_frame.fields,labels=bed_frame.labels,rows=[draft_bed],reference={})
+        self.assertLessEqual(unknown,{item['field'] for item in coverage['unfilled_required_fields']})
+        self.assertIn(weight,{item['field'] for item in coverage['invalid_values']})
+        for mode,severity in (('draft','warning'),('submit_ready','error')):
+            audit={r['field']:r['severity'] for r in template_engine._template_coverage_audit(coverage,mode=mode)}
+            self.assertEqual((severity,severity),(audit['template_required_fields'],audit['template_allowed_values']))
+        from core.plugin import load_plugin
+        bed_plugin=load_plugin('bed_frame')
+        from core.job import read_business_input
+        job={'seller_id':'safeplus','brand':'safeplus','marketplace':'US','seed_asin':'B000000001','category_id':'bed_frame'}
+        job['business_input']=read_business_input(FACTORY_ROOT/'configs/business_profiles/safeplus_us_bed_frame.json',job)
+        declared=template_engine._build_listing_row_data(plugin=bed_plugin,job=job,child={'asin':'B000000001'},
+            specific={},row_type='Child',sku='B000000001',asin='B000000001',parent_sku='FAMILY',theme='',env={},
+            copy_v1=None,template_mode='submit_ready')
+        row['compliance']['is_fragile']=declared['compliance']['is_fragile']
+        row['attributes']['size']='Queen'
+        warning_fields=bed_plugin.merged_config()['template']['delivery_warning_fields']
+        for category in ('medicine_cabinet','bathroom_cabinet','artificial_tree'):
+            self.assertEqual(warning_fields,load_plugin(category).merged_config()['template']['delivery_warning_fields'])
+        final=compile_template_field_plan(template=bed_frame,plugin=bed_plugin,row_data=row,template_mode='submit_ready',
+                                          delivery_warning_fields=warning_fields)
+        final_coverage=compile_field_coverage(fields=bed_frame.fields,labels=bed_frame.labels,rows=[final],reference={})
+        blanks={r['field'] for r in final_coverage['delivery_blank_fields']}
+        self.assertEqual({FIELD_ALIASES[alias][0] for alias in ('fabric_type','model_name','shape','assembly_required','finish_type')},blanks)
+        self.assertTrue(blanks.isdisjoint(final['field_values']))
+        self.assertEqual('No',final['field_values'][FIELD_ALIASES['is_fragile'][0]])
+        self.assertEqual('Queen (U.S. Standard)',final['field_values'][FIELD_ALIASES['size'][0]])
+        final_audit={r['field']:r['severity'] for r in template_engine._template_coverage_audit(final_coverage,mode='submit_ready')}
+        self.assertTrue(all(final_audit[field]=='warning' for field in blanks))
+        self.assertEqual('error',final_audit['template_allowed_values'],'A malformed measured value remains visible')
+        with TemporaryDirectory() as tmp:
+            workbook = template_engine.write_plan_workbook({'template_path':str(bed_frame.path),
+                'template':{'sheet':bed_frame.sheet,'data_start_row':bed_frame.data_start_row},'rows':[draft_bed]},
+                Path(tmp)/'bed-frame-draft.xlsm')
+            book=load_workbook(workbook,read_only=True,keep_vba=True)
+            try:
+                start=bed_frame.data_start_row
+                cells=next(book[bed_frame.sheet].iter_rows(min_row=start,max_row=start,values_only=True))
+                for field in unknown | {weight}:
+                    self.assertIsNone(cells[bed_frame.fields[field]-1])
+                self.assertEqual('REF-001',cells[bed_frame.fields[FIELD_ALIASES['model_number'][0]]-1])
+            finally:
+                template_engine._close_workbook(book)
+        copy_audit=listing_data.validate({'source_child_count':1,'children':[row]},require_main_image=False,draft=True)
+        self.assertEqual({'description':'warning','title':'warning'}, {r['field']:r['severity'] for r in copy_audit})
+
         from core.template_field_plan import compile_field_plan
         image_plan = compile_field_plan(
             fields={main_field: 1, other_field: 2}, labels={}, aliases={},
@@ -630,18 +840,25 @@ class TemplateFieldPlanContractsTests(unittest.TestCase):
         self.assertEqual("https://example.com/source-scene.jpg", image_plan["field_values"][other_field])
 
         from core.template_field_plan import fit_template_image_slots
-        from core.required_role_policy import required_role_policy
-        from core.plugin import load_plugin
-        rows = [{'role': 'scene'}] + [{'role': f'func_{i:02d}'} for i in range(7)] + [{'role': 'size'}]
-        for category in ('bathroom_cabinet', 'medicine_cabinet', 'artificial_tree', 'bed_frame'):
-            counts = required_role_policy(load_plugin(category)).counts
-            kept, omitted = fit_template_image_slots(rows, required_counts=counts)
-            self.assertEqual(8, len(kept))
-            self.assertTrue({'scene', 'size'} <= {row['role'] for row in kept})
-            self.assertTrue(omitted[0]['role'].startswith('func'))
-            self.assertEqual((kept, []), fit_template_image_slots(kept, required_counts=counts))
-        with self.assertRaisesRegex(ValueError, 'capacity'):
-            fit_template_image_slots(rows, required_counts={'scene': 4, 'func': 4, 'size': 1})
+        from core.publish import _required_rows_from_published
+        from core.release_manifest import _assign_required_slots, approved_release_rows
+        names = ['scene', 'func', 'size', *(f'size_{n:02d}' for n in range(2,10))]
+        rows = [dict(child='C', role=role, role_prefix=role.split('_')[0], final_decision='approved',
+                     required_slot=False, optional_size_marks=role.startswith('size') and role!='size_09') for role in names]
+        counts={'scene':1,'func':1,'size':1}
+        _assign_required_slots(rows, counts)
+        release=dict(rows=rows,children={'C':{}},required_role_counts=counts)
+        approved=approved_release_rows(release)
+        keys={('C',r['role']) for r in approved}
+        _,missing=_required_rows_from_published(release,approved,keys-{('C','size_09')})
+        self.assertEqual(['C/size:0/1'],missing)
+        kept,omitted=fit_template_image_slots(approved)
+        self.assertEqual(8,len(kept))
+        self.assertTrue({'scene','func','size_09'} <= {r['role'] for r in kept})
+        self.assertFalse(any(r['required_slot'] for r in omitted))
+        self.assertEqual((kept,[]),fit_template_image_slots(kept))
+        with self.assertRaisesRegex(ValueError,'capacity'):
+            fit_template_image_slots([dict(r,required_slot=True) for r in rows])
 
 
 if __name__ == "__main__":

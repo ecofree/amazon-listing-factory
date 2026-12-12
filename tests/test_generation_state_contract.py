@@ -58,6 +58,27 @@ class GenerationStateContractTests(unittest.TestCase):
             [{"logical_task_id": "generate:B1:func_01", "blocked_by": "brief:B1:func_01"}],
             result["blocked_by"],
         )
+        from tests.generation_selection_fixture import _workspace, _identity
+        from core import image_generation as generation
+        from core.image_response import begin_response, submit_response, response_binding, response_directory, resolve_response
+        from core.status import record_task_failures
+        with _workspace() as (job, plugin, tasks):
+            task=tasks[0];prompt=generation.prompt_for_task(generation.read_image_prompts(job),task)['prompt']
+            runtime={**task,'job_dir':str(job),'prompt':prompt,'candidate_revision':0,
+                     'generation_references':generation._runtime_generation_references(job,task)}
+            audit={'logical_task_id':task['logical_task_id'],'response_binding':response_binding(runtime)}
+            receipt=begin_response(response_directory(runtime),provider='copy',audit=audit);submit_response(receipt,audit)
+            record_task_failures(job,owner_stage='generate',attempt_id='unknown-attempt',failures=[{
+                'task':{**task,'request_outcome':'unknown','execution_revision':generation._generation_execution_revision(['copy'])},
+                'task_status':'blocked','failure_owner':'generation','error':'Original image outcome unknown'}])
+            with patch.object(generation,'_execute',return_value=([],[])) as execute:
+                run_image_generation(job_dir=job,plugin=plugin,task_selection=[_identity(task)])
+                self.assertEqual([],execute.call_args.args[0],'Unresolved receipt still blocks dispatch')
+                resolve_response(job,str(receipt),action='approve_one_resend',reason='Authorized bounded recovery')
+                run_image_generation(job_dir=job,plugin=plugin,task_selection=[_identity(task)])
+                self.assertEqual([task['logical_task_id']],[x['logical_task_id'] for x in execute.call_args.args[0]],
+                                 'Current receipt authorization must supersede the old unknown task block')
+                self.assertEqual('resend_authorized',read_json(receipt)['status'],'Preparing work does not consume its grant')
 
     def test_manifest_recovery_owns_currentness_and_repairs_receipt(self) -> None:
         from tests.christmas_recovery_fixture import verify_saved_lane_and_accounting
@@ -94,9 +115,6 @@ class GenerationStateContractTests(unittest.TestCase):
             refs = [{"kind": "edit_base", "child": "B1", "source_id": "source_00",
                      "path": "images/view.png", "sha256": edit_sha, "purpose": "Edit reference", "evidence_ids": [],
                      "extent": "whole_view", "visible_evidence": [{'physical_facts': ['Two doors']}]}]
-            mask = job / 'images/mask.png'
-            mask.write_bytes(b'immutable mask')
-            refs[0]['protected_mask'] = dict(path='images/mask.png', sha256=file_sha256(mask))
             refs.append(dict(kind='design_reference', child='B1', source_id='style', path='images/view.png',
                 sha256=edit_sha, purpose='Approved style', evidence_ids=[], approved_by='reviewer', approved_at='original approval'))
             task.update(source_sha256=source_sha, edit_base_sha256=edit_sha, generation_references=refs)
@@ -170,39 +188,34 @@ class GenerationStateContractTests(unittest.TestCase):
                 self.assertEqual(saved,prompt_path.read_text(encoding='utf-8'))
                 changed=deepcopy(equivalent);changed['edit_contract']['create']+=' Different authorized scene.'
                 with self.assertRaisesRegex(CandidateStateError,'Stored candidate'):current_candidate(job,changed)
-                changed=deepcopy(equivalent);changed['generation_references'][0]['protected_mask']['sha256']='f'*64
-                with self.assertRaisesRegex(CandidateStateError,'Stored candidate'):current_candidate(job,changed)
                 prompt_path.write_bytes(original_prompt);write_json(manifest_path,manifest)
                 from tests.current_image_recovery_fixture import verify_exact_candidate_finalization
                 verify_exact_candidate_finalization(self, job, task, manifest)
                 moved = deepcopy(task)
-                for name in ('source', 'view', 'mask'):
+                for name in ('source', 'view'):
                     (job / f'images/current-{name}.png').write_bytes((job / f'images/{name}.png').read_bytes())
                 moved['source_path'] = 'images/current-source.png'
                 for ref in moved['generation_references']:
                     ref['path'] = 'images/current-view.png'
                     ref['approved_at'] = 'new approval audit date'
-                moved['generation_references'][0]['protected_mask']['path'] = 'images/current-mask.png'
                 before = manifest_path.read_bytes()
                 self.assertEqual(candidate_sha, current_candidate(job, moved)['candidate_sha256'])
                 self.assertEqual(before, manifest_path.read_bytes())
                 altered = job / 'images/altered.png'
                 altered.write_bytes(b'different input bytes')
                 semantic_changes = []
-                for change in ('pixels', 'facts', 'mask'):
+                for change in ('pixels', 'facts'):
                     changed = deepcopy(moved)
                     ref = changed['generation_references'][0]
                     if change == 'pixels':
                         ref.update(path='images/altered.png', sha256=file_sha256(altered))
                         changed['edit_base_sha256'] = ref['sha256']
-                    elif change == 'facts':
-                        ref['visible_evidence'][0]['physical_facts'] = ['Three doors']
                     else:
-                        ref['protected_mask'] = dict(path='images/altered.png', sha256=file_sha256(altered))
+                        ref['visible_evidence'][0]['physical_facts'] = ['Three doors']
                     semantic_changes.append(changed)
                     with self.subTest(change=change), self.assertRaises(CandidateStateError):
                         current_candidate(job, changed)
-                for path in (source, edit_view, mask, job / moved['generation_references'][0]['path']):
+                for path in (source, edit_view, job / moved['generation_references'][0]['path']):
                     original_bytes = path.read_bytes()
                     path.write_bytes(b'tampered history or current input')
                     with self.assertRaises(CandidateStateError):
@@ -241,7 +254,6 @@ class GenerationStateContractTests(unittest.TestCase):
                 edited_output = output.with_name("task.candidate2.png")
                 edited_output.write_bytes(b"edited-candidate")
                 evidence_ref = {**refs[0], "kind": "product_evidence", "purpose": "Original product structure and state evidence"}
-                evidence_ref.pop('protected_mask')
                 edit_ref = {**refs[0], "path": output.relative_to(job).as_posix(), "sha256": candidate_sha,
                             "source_id": "candidate_0", "purpose": "Edit approved image"}
                 runtime = {**task, "provider": "copy", "candidate_revision": 2,
@@ -284,7 +296,6 @@ class GenerationStateContractTests(unittest.TestCase):
             response_directory, authorize_unknown_resend, response_binding, recover_response, response_submission_metrics,
             settle_candidate_response, resolve_response)
         from core.image_provider_common import ProviderConfigurationError, ProviderTransportError, PromptCompileError, CandidateCommitError
-        policy = {'image_generation': {'unknown_result_policy': {'max_replacements':3}}}
         scenarios = (
             ('configuration', ['normal', 'backup_a', 'backup_b']),
             ('unknown', ['normal']),
@@ -320,7 +331,6 @@ class GenerationStateContractTests(unittest.TestCase):
                     save_response(receipt, source.read_bytes(), audit)
                     return receipt
                 stack.enter_context(patch.dict('os.environ', {'AMAZON_FACTORY_IMAGEGEN_MODE': ''}))
-                stack.enter_context(patch('core.image_response.load_provider_policy', return_value=policy))
                 stack.enter_context(patch.object(executor, 'generation_reference_primary_path', return_value=source))
                 stack.enter_context(patch.object(executor, 'generation_reference_sources', return_value=refs))
                 stack.enter_context(patch.object(executor, 'image_provider_fallback_only', side_effect=lambda name: name.startswith('backup')))
@@ -344,7 +354,7 @@ class GenerationStateContractTests(unittest.TestCase):
                     self.assertFalse(authorize_unknown_resend(task))
                     with self.assertRaises(ProviderTransportError):executor.generate_one(task, plugin=_Plugin())
                     self.assertEqual(1, generated.call_count)
-        with tempfile.TemporaryDirectory() as tmp, patch('core.image_response.load_provider_policy', return_value=policy):
+        with tempfile.TemporaryDirectory() as tmp:
             task = dict(job_dir=tmp, logical_task_id='generate:B1:scene', task_fingerprint='original',
                         candidate_revision=0, prompt='original', generation_references=[])
             audit = {'response_binding': response_binding(task), 'logical_task_id': task['logical_task_id']}
@@ -411,7 +421,7 @@ class GenerationStateContractTests(unittest.TestCase):
             self.assertEqual(old_unknown, fresh_receipt.read_bytes())
             self.assertEqual(authorized_bytes, original.read_bytes())
         for suffix in ('.http', '.bin'):
-            with tempfile.TemporaryDirectory() as tmp, patch('core.image_response.load_provider_policy', return_value=policy):
+            with tempfile.TemporaryDirectory() as tmp:
                 task = dict(job_dir=tmp, logical_task_id='generate:B1:scene', task_fingerprint='original',
                             candidate_revision=0, prompt='original', generation_references=[])
                 audit = {'response_binding': response_binding(task), 'logical_task_id': task['logical_task_id']}
@@ -419,6 +429,7 @@ class GenerationStateContractTests(unittest.TestCase):
                 submit_response(paid, audit)
                 if suffix == '.bin':
                     Image.new('RGB', (2, 2), 'white').save(paid.with_suffix(suffix), format='PNG')
+                    paid.with_suffix('.http').write_text('{"incomplete":', encoding='utf-8')
                 else:
                     paid.with_suffix(suffix).write_text('{"data":[{"url":"https://fixture.invalid/image"}]}', encoding='utf-8')
                 changed = {**task, 'prompt': 'changed contract'}
