@@ -13,6 +13,9 @@ _LEDGER_TRANSACTION=ContextVar('ledger_transaction',default=None)
 IMAGE_TEST = 'image_test'
 LISTING_TASKS = frozenset({'selected_production', 'family_production'})
 BATCH_TASKS = LISTING_TASKS | {IMAGE_TEST}
+# Membership is a snapshot of order IDs at an explicit paused cutover. Neither
+# order state nor a later change of code determines which orders are history.
+_ISOLATED = "SELECT job FROM groups JOIN batch ON groups.name=batch.cutover"
 IMAGE_TEST_STAGES = ('fetch', 'download', 'classify', 'brief', 'generate')
 
 
@@ -197,6 +200,7 @@ def _validate_policy(policy):
     recovery=policy.get('recovery_authorization')
     if recovery:
         if (not isinstance(recovery,dict) or not recovery.get('id') or
+                recovery.get('scope','all') not in ('all','initial_planning') or
                 not isinstance(recovery.get('jobs'),list) or not recovery['jobs'] or
                 any(not isinstance(key,str) or not key for key in recovery['jobs']) or
                 type(recovery.get('max_actions_per_order')) is not int or not 1<=recovery['max_actions_per_order']<=100 or
@@ -330,9 +334,6 @@ class BatchLedger:
                     occupied.update(dict.fromkeys(selected,f'本次第 {index} 行'))
             for spec,job_path in entries:
                 spec=dict(spec)
-                # Frozen older order inputs may include retired spending settings.
-                spec.pop('max_paid_calls',None)
-                spec.pop('budget_microunits',None)
                 key=order_identity(spec)
                 kind = order_type(spec)
                 production = kind in LISTING_TASKS
@@ -346,7 +347,6 @@ class BatchLedger:
                 if predecessor and not prior:
                     self._supersede_listing(db, spec, key)
                 def execution_spec(value):
-                    value={k:v for k,v in value.items() if k not in {'max_paid_calls','budget_microunits'}}
                     if not production:
                         return value
                     return {**{k:v for k,v in value.items() if k not in {'purpose','production','limit','reproduce_from'}},
@@ -384,7 +384,7 @@ class BatchLedger:
             # Due time controls eligibility; admission order controls fairness.
             # Ordering by due first lets an endless stream of new (due=0) orders
             # starve an older retry as soon as that retry becomes eligible.
-            rows=db.execute("SELECT * FROM jobs WHERE state IN ('queued','retry') AND due<=? ORDER BY rowid",(now,)).fetchall()
+            rows=db.execute(f"SELECT * FROM jobs WHERE state IN ('queued','retry') AND due<=? AND id NOT IN ({_ISOLATED}) ORDER BY rowid",(now,)).fetchall()
             for row in rows:
                 if first_pass and (row['id'] not in keys or row['attempt']):continue
                 spec=json.loads(row['spec'])
@@ -492,19 +492,23 @@ class BatchLedger:
             db.execute('INSERT OR IGNORE INTO wakes VALUES(?,?,?)',(key,marker,time.time()))
             db.execute("UPDATE jobs SET spec=?,state='queued',automatic_retries=0,reason='Execution revision explicitly reconciled',review_revision=?,due=0 WHERE id=?",(json.dumps(spec,sort_keys=True),marker,key))
 
-    def rebind_source(self, *, expected,revision,decision_id,reason):
+    def rebind_source(self, *, expected,revision,decision_id,reason,isolate_existing=False,restore_orders=()):
+        request={'expected':expected,'revision':revision,'reason':reason}
+        if isolate_existing and restore_orders:raise ValueError('Choose isolation or named restoration')
+        if isolate_existing:request['isolate_existing']=True
+        if restore_orders:request['restore_orders']=sorted(set(restore_orders))
         with self.transaction() as db:
-            if not self._decision(db,decision_id,'workspace','source_revision',{'expected':expected,'revision':revision,'reason':reason}):return
+            if not self._decision(db,decision_id,'workspace','source_revision',request):return
             row=db.execute('SELECT * FROM batch WHERE id=1').fetchone()
             if not row['paused'] or row['source_revision']!=expected or db.execute("SELECT 1 FROM jobs WHERE state='running'").fetchone():raise ValueError('Pause and settle workers before explicit source revision')
-            # Retire pre-change holds and wake only work that waited exclusively for a quota.
-            db.execute('DROP TABLE IF EXISTS completion_holds')
-            db.execute("""UPDATE jobs SET spec=json_remove(spec,'$.max_paid_calls','$.budget_microunits')
-                          WHERE state IN ('queued','retry','waiting_budget','draft_ready','exception')
-                          AND (json_type(spec,'$.max_paid_calls') IS NOT NULL OR json_type(spec,'$.budget_microunits') IS NOT NULL)""")
-            db.execute("""UPDATE jobs SET state='queued',due=0,review_revision='',reason=''
-                          WHERE state='waiting_budget' OR (state='exception' AND reason='Cumulative order time exhausted')""")
-            db.execute('UPDATE batch SET source_revision=?,policy=? WHERE id=1',(revision,json.dumps(execution_policy(json.loads(row['policy'])))))
+            if isolate_existing:
+                group='history:'+uuid.uuid4().hex
+                db.execute('INSERT INTO groups(name,job) SELECT ?,id FROM jobs',(group,))
+                db.execute('UPDATE batch SET cutover=? WHERE id=1',(group,))
+            for key in request.get('restore_orders',()):
+                if not db.execute('DELETE FROM groups WHERE name=? AND job=?',(row['cutover'],key)).rowcount:
+                    raise ValueError('Order is not isolated: '+key)
+            db.execute('UPDATE batch SET source_revision=? WHERE id=1',(revision,))
 
     def configure_dispatch(self,changes,*,expected_revision,decision_id,reason):
         allowed={'workers','job_timeout_seconds','max_attempts','unknown_sla_seconds','recovery_authorization'}
@@ -525,8 +529,11 @@ class BatchLedger:
             return bool(db.execute('UPDATE batch SET paused=? WHERE id=1 AND (? IS NULL OR source_revision=?)',
                                    (int(paused),source_revision,source_revision)).rowcount)
 
-    def rows(self):
-        with self.transaction() as db:return [dict(row) for row in db.execute('SELECT * FROM jobs ORDER BY id')]
+    def rows(self, *, active_only=False):
+        with self.transaction() as db:
+            if active_only:
+                return [dict(r) for r in db.execute(f'SELECT * FROM jobs WHERE id NOT IN ({_ISOLATED}) ORDER BY id')]
+            return [dict(r) for r in db.execute(f'SELECT *, id IN ({_ISOLATED}) AS isolated FROM jobs ORDER BY id')]
 
     @staticmethod
     def _leased_job(db,key,lease,now):
@@ -704,18 +711,8 @@ class BatchLedger:
                 db.execute("UPDATE jobs SET state='queued',due=0,automatic_retries=0,resume_stages=NULL,reason='Explicit single revision queued' WHERE id=?",(key,))
             return True
 
-    def resume_receipt_wait(self,key,*,decision_id=None,arrival=None):
+    def resume_receipt_wait(self,key):
         with self.transaction() as db:
-            if decision_id:
-                queued=db.execute("UPDATE jobs SET state='queued',due=0,resume_stages=NULL,reason='Explicit single revision queued' "
-                    "WHERE id=? AND (state='completed' OR (state='queued' AND reason='Explicit single revision queued')) AND lease IS NULL AND json_extract(spec,'$.purpose')=? "
-                    "AND (SELECT paused FROM batch WHERE id=1)=0 AND EXISTS(SELECT 1 FROM decisions "
-                    "WHERE id=? AND job=jobs.id AND status='revision_waiting' AND json_extract(result,'$.authority')='planning')",
-                    (key,IMAGE_TEST,decision_id)).rowcount
-                if queued:
-                    db.execute("UPDATE decisions SET status='revision_queued',result=json_set(json_remove(result,'$.wait','$.execution_lease'),"
-                               "'$.outcome','queued','$.original_arrival',json(?)) WHERE id=?",(json.dumps(arrival),decision_id))
-                return bool(queued)
             return bool(db.execute("UPDATE jobs SET state='queued',due=0,resume_stages=NULL,reason='Explicit single revision queued' WHERE id=? AND state='delivered' AND package!=''",(key,)).rowcount)
 
     def revision_intents(self,key,*,lease=None):
@@ -775,12 +772,13 @@ class BatchLedger:
     def heartbeat(self,dispatcher):
         with self.transaction() as db:db.execute('UPDATE batch SET heartbeat=?,dispatcher=? WHERE id=1',(time.time(),dispatcher))
 
-    def alerts(self):
-        with self.transaction() as db:return [dict(r) for r in db.execute('SELECT * FROM alerts ORDER BY created DESC')]
+    def alerts(self, *, active_only=False):
+        scope=f' WHERE job NOT IN ({_ISOLATED})' if active_only else ''
+        with self.transaction() as db:return [dict(r) for r in db.execute('SELECT * FROM alerts'+scope+' ORDER BY created DESC')]
 
     def claim_notice(self,*,channel_revision='',recovering_jobs=()):
         with self.transaction() as db:
-            for row in db.execute('SELECT * FROM alerts WHERE ack IS NULL ORDER BY created'):
+            for row in db.execute(f'SELECT * FROM alerts WHERE ack IS NULL AND job NOT IN ({_ISOLATED}) ORDER BY created'):
                 if row['code']=='order_exception':
                     order=db.execute('SELECT state,reason FROM jobs WHERE id=?',(row['job'],)).fetchone()
                     if (not order or order['state']!='exception' or order['reason']!=row['message']

@@ -19,7 +19,7 @@ def verify_source_identity_and_facts(test):
     from core.product_family import effective_product_facts
     from core.plugin import load_plugin
     from core.copy_polish import _copy_facts
-    from core.image_task_inputs import visual_variation_values
+    from core.image_task_inputs import task_facts
     from core.template_engine import _family_specific,_normalized_variation_values_for_template
     plugin=load_plugin('bed_frame');ext=plugin.load_extractors();a,b='B000000001','B000000002'
     client=ApifyClient('dummy','offline~actor')
@@ -41,7 +41,7 @@ def verify_source_identity_and_facts(test):
         test.assertEqual(variation,normalized['variation']['size'])
         facts=effective_product_facts(child);copy=_copy_facts(child);specific=_family_specific(child,plugin)
         template=_normalized_variation_values_for_template(child,specific,child['variation_values'])
-        for row in (facts,copy,specific,template,visual_variation_values(child)):
+        for row in (facts,copy,specific,template,{'size':task_facts(child,product_type='bed_frame',family='main',purpose={},metadata={})['variant']}):
             test.assertEqual(spec,row['size'])
     from core.product_family import identity_values_equal
     test.assertTrue(identity_values_equal('6 ft','72 in'))

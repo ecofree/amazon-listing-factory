@@ -64,6 +64,11 @@ class ProviderQueueUnavailable(ProviderFailure):
     status = "queue_unavailable"
 
 
+class ProviderRequestError(ProviderFailure):
+    failure_code = "provider_request_failure"
+    status = "request_failure"
+
+
 class ProviderContentError(ProviderFailure):
     pass
 
@@ -118,27 +123,6 @@ def provider_timeout_seconds(provider_name: str) -> int:
         return min(_MAX_PROVIDER_TIMEOUT_SECONDS, max(30, int(value)))
     except ValueError:
         return _DEFAULT_PROVIDER_TIMEOUT_FALLBACK_SECONDS
-
-
-def provider_attempts(provider_name: str) -> int:
-    specific = os.environ.get(f"AMAZON_FACTORY_PROVIDER_ATTEMPTS_{provider_env_suffix(provider_name)}")
-    value = specific or os.environ.get("AMAZON_FACTORY_IMAGEGEN_PROVIDER_ATTEMPTS") or "2"
-    try:
-        return min(2, max(1, int(value)))
-    except ValueError:
-        return 1
-
-
-def provider_retry_delay_seconds(provider_name: str, attempt: int) -> float:
-    specific = os.environ.get(
-        f"AMAZON_FACTORY_PROVIDER_RETRY_DELAY_SECONDS_{provider_env_suffix(provider_name)}"
-    )
-    value = specific or os.environ.get("AMAZON_FACTORY_IMAGEGEN_RETRY_DELAY_SECONDS") or "10"
-    try:
-        base = max(0.0, float(value))
-    except ValueError:
-        base = 10.0
-    return min(180.0, base * max(1, attempt)) + min(3.0, random_jitter_seconds())
 
 
 def image_url_download_attempts() -> int:
@@ -217,6 +201,8 @@ def provider_failure_class(exc: Exception) -> str:
         return "contract"
     if isinstance(exc, CandidateCommitError):
         return "candidate_commit"
+    if isinstance(exc, ProviderRequestError):
+        return "request"
     if isinstance(exc, ProviderConfigurationError):
         return "configuration"
     if isinstance(exc, ProviderQueueUnavailable):

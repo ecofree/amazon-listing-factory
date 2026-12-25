@@ -94,7 +94,9 @@ def capture(inventory, observations, *, previous=None, version='', gallery=None)
             raise ValueError(f'{child}/{role} original image bytes changed')
         native_hash=native_hash or old.get('native_sha256','')
         phase=image_attempt_phase(receipt,path) if receipt else old.get('phase','')
-        uses=list(receipt_source_attachments(receipt,(child,role),path)) if receipt else old.get('sent_sources',[])
+        attempts=(list(receipt_source_attachments(receipt,(child,role),path,include_pending=True))
+                  if receipt else old.get('request_attachments',old.get('sent_sources',[])))
+        uses=attempts if receipt.get('status')=='finalized' and receipt.get('raw_sha256') else old.get('sent_sources',[])
         dispatch={'prepared':'仅准备','local_submission_started':'已开始提交，未确认到达',
                   'gateway_result_unknown':'网关已响应，结果未知','provider_failed':'已确认失败',
                   'response_received':'已收到响应'}.get(phase,'仅登记请求号' if attempt else '未记录')
@@ -102,7 +104,7 @@ def capture(inventory, observations, *, previous=None, version='', gallery=None)
         focus=record.get('专项结果') or old.get('focus_result') or '待核对'
         if goal and (focus not in ('命中','未覆盖','待核对') or focus=='命中' and not native_hash):
             raise ValueError(f'{child}/{role} invalid focus result')
-        rows.append(dict(sent_sources=uses,focus=goal,focus_result=focus if goal else '',child=child,role=role,category=item['品类'],source=item.get('源图',''),
+        rows.append(dict(sent_sources=uses,request_attachments=attempts,focus=goal,focus_result=focus if goal else '',child=child,role=role,category=item['品类'],source=item.get('源图',''),
             planning=record.get('首轮规划') or old.get('planning') or ('已形成' if attempt else '未记录'),
             planning_id=record.get('首笔规划号') or old.get('planning_id',''),
             attempt_id=attempt,phase=phase,dispatch=dispatch if attempt else record.get('首轮派工') or old.get('dispatch','未记录'),
@@ -115,10 +117,16 @@ def capture(inventory, observations, *, previous=None, version='', gallery=None)
     for row in rows:
         categories[row['category']].append(row)
         groups[row['category']+'/'+row['role'].split('_')[0]].append(row)
-    covered={(r['child'],u['source_id'],u['original_sha256']) for r in rows for u in r['sent_sources']}
-    coverage=None if gallery is None else dict(expected=len(expected_sources), covered=len(expected_sources & covered),
-        complete=bool(expected_sources) and expected_sources<=covered,
-        missing=sorted(expected_sources-covered))
+    def originals(field, phases=None):
+        return expected_sources & {(r['child'],u['source_id'],u['original_sha256']) for r in rows
+                                    if phases is None or r['phase'] in phases for u in r[field]}
+    covered=originals('sent_sources')
+    started=originals('request_attachments')
+    acknowledged=originals('request_attachments',{'gateway_result_unknown','provider_failed','response_received'})
+    coverage=None if gallery is None else dict(expected=len(expected_sources),covered=len(covered),
+        complete=bool(expected_sources) and expected_sources<=covered,missing=sorted(expected_sources-covered),
+        submission_unconfirmed=sorted(started-acknowledged-covered),acknowledged_undelivered=sorted(acknowledged-covered),
+        not_submitted=sorted(expected_sources-started-covered))
     # A correction or a fixed-plan control never fills a hole in the frozen population.
     separate={name:[dict(r,**_review({},r['native_sha256'],r)) for r in (previous or {}).get(name,[])]
               for name in ('supplements','controls')}

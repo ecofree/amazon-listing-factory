@@ -7,13 +7,6 @@ from unittest.mock import patch
 
 def verify_recovery_and_binding(test):
     verify_unsubmitted_image_reservation(test)
-    from core.visual_design_kit_compiler import bind_planner_response
-    inventory=[dict(role='scene',source_id='source_01')]
-    planned=bind_planner_response(dict(image_briefs=[dict(role='scene',image_direction={'product_sources':['source_07']})]),inventory)
-    test.assertEqual('source_01',planned['image_briefs'][0]['source_id'])
-    test.assertEqual(['source_07'],planned['image_briefs'][0]['image_direction']['product_sources'])
-    invalid=bind_planner_response(dict(image_briefs=[dict(role='scene',source_id='source_07')]),inventory)
-    test.assertIn('_wire_error',invalid['image_briefs'][0])
     from core.image_response import (begin_response,submit_response,response_directory,response_binding,
         authorize_unknown_resend,resolve_response,recover_response)
     from core.image_provider_common import ProviderTransportError

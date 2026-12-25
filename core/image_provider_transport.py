@@ -20,6 +20,8 @@ from . import api_registry
 from .image_provider_common import (
     ImageGenerationError,
     ProviderConfigurationError,
+    ProviderContentError,
+    ProviderRequestError,
     ProviderTransportError,
     image_url_download_attempts,
     image_url_download_retry_delay,
@@ -46,6 +48,9 @@ def _bounded_response_bytes(response, maximum=None):
             chunk = response.read(min(65536, maximum - len(buffered) + 1))
         except IncompleteRead as exc:
             chunk, interrupted = exc.partial, exc
+        except OSError as exc:
+            if buffered:raise IncompleteRead(bytes(buffered)) from exc
+            raise
         received = len(buffered) + len(chunk)
         if received > maximum:
             rejection = ImageOutputRejected(f'Generated response exceeds byte limit {maximum}; stopped at {received}')
@@ -136,11 +141,25 @@ def _panel_bytes(data, box):
     from PIL import Image
     with Image.open(io.BytesIO(data)) as original:
         w,h=original.size
-        left,top,right,bottom=box
-        if not (0<=left<right<=1000 and 0<=top<bottom<=1000):
-            raise ValueError('Invalid measured-product panel')
-        pixels=(left*w//1000,top*h//1000,(right*w+999)//1000,(bottom*h+999)//1000)
-        with original.crop(pixels) as panel:
+        if isinstance(box,dict):
+            # Extract original pixels from a group shot, retaining the white
+            # margin. The same source hash and crop travel with the receipt.
+            from .image_reference_context import valid_unit_crop
+            if not valid_unit_crop(box) or any(b>h or r>w for b,_,r in box['strips']):
+                raise ValueError('Invalid unit crop')
+            panel=Image.new('RGB',tuple(box['canvas']),'white')
+            x,y=box['offset']
+            top=0
+            for bottom,left,right in box['strips']:
+                panel.paste(original.crop((left,top,right,bottom)), (x+left,y+top))
+                top=bottom
+        else:
+            left,top,right,bottom=box
+            if not (0<=left<right<=1000 and 0<=top<bottom<=1000):
+                raise ValueError('Invalid measured-product panel')
+            pixels=(left*w//1000,top*h//1000,(right*w+999)//1000,(bottom*h+999)//1000)
+            panel=original.crop(pixels)
+        with panel:
             stream=io.BytesIO()
             panel.save(stream,format='PNG')
             return stream.getvalue()
@@ -171,7 +190,7 @@ def generate_with_registry_image_provider(
                     for data,crop in zip(image_inputs,crops)]
     if request_audit is not None:
         from urllib.parse import urlsplit
-        endpoint = urlsplit(_provider_url(spec) if spec else "")
+        endpoint = urlsplit(_provider_url(spec, request_audit) if spec else "")
         request_audit.update({
             "request_id": request_id, "provider": provider_name, "model": spec.model if spec else "",
             "model_identity_verification": "configured_alias_only",
@@ -223,8 +242,8 @@ def _generate_with_openai_images_edit(
         request_audit.update(request_body_sha256=hashlib.sha256(body).hexdigest(), request_fields={
             "model": model, "prompt_sha256": hashlib.sha256(edit_request.prompt.encode("utf-8")).hexdigest(),
             **{name: getattr(edit_request, name) for name in ("quality", "background", "moderation", "size")
-               if getattr(edit_request, name) and (name != "size" or edit_request.size.strip().lower() not in {"1:1", "square"})}})
-    url = _provider_url(spec)
+               if getattr(edit_request, name)}})
+    url = _provider_url(spec, request_audit)
     timeout = provider_timeout_seconds(provider_name)
     request = urllib.request.Request(
         url,
@@ -295,7 +314,7 @@ def _generate_with_openai_images_edit(
         except Exception as body_error:
             excerpt = f'Unreadable error body: {type(body_error).__name__}'
         _raise_image_rejection(provider_name, excerpt, exc.code, request_audit=request_audit, api_key=key)
-        raise ImageGenerationError(f"{provider_name} HTTP {exc.code}: {_image_error_text(excerpt, key)}") from exc
+        raise ProviderContentError(provider_name, f"{provider_name} HTTP {exc.code}: {_image_error_text(excerpt, key)}") from exc
     except (ProviderConfigurationError, ProviderTransportError, CandidateCommitError):
         raise
     except Exception as exc:
@@ -304,7 +323,9 @@ def _generate_with_openai_images_edit(
             raise ProviderConfigurationError(provider_name, f'TLS certificate rejected before image submission: {reason}') from exc
         if isinstance(reason, (socket.gaierror, ConnectionRefusedError)):
             raise ProviderTransportError(provider_name, f'Connection failed before image submission: {reason}') from exc
-        raise ProviderTransportError(provider_name, f"Remote image result unknown after {type(exc).__name__}: {exc}", ambiguous=True) from exc
+        raise ProviderTransportError(provider_name, f"Remote image result unknown after {type(exc).__name__}: {exc}",
+            status='timeout_failure' if isinstance(reason, (TimeoutError,ConnectionResetError,ConnectionAbortedError)) else 'transport_failure',
+            ambiguous=True) from exc
     finally:
         if transport_observer and request_audit and request_audit.get('provider_error'):
             transport_observer('headers', b'', request_audit)
@@ -358,13 +379,25 @@ def _raise_image_rejection(provider_name: str, text: str, status: int, *, reques
         }
     if funding_action:
         raise ProviderTransportError(provider_name, f'HTTP {status}: {code}; {funding_action}', ambiguous=True)
+    if status==400 and not has_result and isinstance(error,dict) and (
+            code in {'unsupported_parameter','unknown_parameter'} or
+            code in {'invalid_request','invalid_request_error'} and re.search(
+                r'\b(?:unsupported parameter|unknown parameter|does not support background)\b',str(error.get('message','')),re.I)):
+        raise ProviderRequestError(provider_name, f'HTTP 400: {_image_error_text(text, api_key)}')
     if code in {'model_not_found', 'invalid_api_key', 'insufficient_quota', 'permission_denied'}:
         raise ProviderConfigurationError(provider_name, f'Image request rejected: {code}')
-    admission_refused = status == 503 and code == 'upstream_admission_unavailable' and not (request_audit or {}).get('upstream_task_id')
-    if admission_refused or status == 429 or code in {'rate_limit_exceeded', 'no_available_channel', 'image_account_selection_timeout'}:
+    has_remote_work = has_result or (request_audit or {}).get('upstream_task_id') or any(
+        obj.get(k) for obj in (payload,error) if isinstance(obj,dict) for k in ('task_id','job_id'))
+    if status == 429 or code in {'rate_limit_exceeded', 'no_available_channel', 'image_account_selection_timeout'} or (
+            status == 503 and code == 'upstream_admission_unavailable'):
+        if has_remote_work:
+            raise ProviderTransportError(provider_name, f'Conflicting admission evidence: HTTP {status}', ambiguous=True)
+        if request_audit is not None:
+            request_audit['provider_error']['next_action']='switch_provider'
         raise ProviderTransportError(provider_name, f'Image request rejected before generation: HTTP {status}: {code}')
     if status == 408 or status >= 500 or (status < 400 and error and not has_result):
-        raise ProviderTransportError(provider_name, f'Remote image result unknown after HTTP {status}: {_image_error_text(text, api_key)}', ambiguous=True)
+        raise ProviderTransportError(provider_name, f'Remote image result unknown after HTTP {status}: {_image_error_text(text, api_key)}',
+            status='timeout_failure' if not has_remote_work and status in {408,504,522,524} else 'transport_failure', ambiguous=True)
     return payload
 
 
@@ -406,7 +439,7 @@ def _openai_images_edit_multipart_body(
     # OpenAI-compatible edit endpoints can choose their native square pixel
     # size. The production contract is an aspect ratio, not a hard-coded
     # provider pixel dimension.
-    if str(edit_request.size or "").strip().lower() not in {"", "1:1", "square"}:
+    if edit_request.size:
         add_field("size", edit_request.size)
     image_field = "image[]" if len(bounded_images) > 1 else "image"
     for index, bounded_image in enumerate(bounded_images):
@@ -441,8 +474,12 @@ def _provider_api_key(spec: ImageProviderSpec) -> str:
     return ""
 
 
-def _provider_url(spec: ImageProviderSpec) -> str:
-    return spec.url
+def _provider_url(spec: ImageProviderSpec, audit=None) -> str:
+    from .provider_policy import image_endpoints, load_provider_policy
+    target = (audit or {}).get('image_node') or spec.url
+    if target != spec.url and target not in image_endpoints(spec.url, load_provider_policy()):
+        raise ProviderConfigurationError(spec.name, 'Node is outside this image provider configuration')
+    return target
 
 
 def _canonical_image_edit_request(
@@ -452,8 +489,8 @@ def _canonical_image_edit_request(
         raise ProviderConfigurationError(spec.name, "image provider requires square output_contract and request_size")
     return ImageEditRequest(
         prompt=str(prompt or ""),
-        size=spec.request_size,
-        background=str((spec.protocol_profile or {}).get("background") or "auto"),
+        size="" if spec.request_size == '1:1' else spec.request_size,
+        background="" if spec.model == "gpt-image-2-4k" else str((spec.protocol_profile or {}).get("background", "auto") or ""),
         moderation="",
         quality=str((spec.protocol_profile or {}).get("quality") or "low"),
     )

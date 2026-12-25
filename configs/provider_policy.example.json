@@ -2,7 +2,23 @@
   "forbidden_provider_accounts": {
     "modelshare": []
   },
+  "subrouter": {
+    "planning_providers": [
+      "subrouter_sol_leonstart", "subrouter_sol_xcgx", "subrouter_sol_lingai",
+      "subrouter_sol_relai", "subrouter_sol_qingqing", "subrouter_sol_fxpayback"
+    ],
+    "nodes": {
+      "https://subrouter.ai/v1": "main",
+      "https://hk.orbitlink.me/v1": "regional",
+      "https://ai.orbitlink.me/v1": "cdn",
+      "https://usawest.up.railway.app/v1": "regional",
+      "https://usaeast.up.railway.app/v1": "regional",
+      "https://euwest.up.railway.app/v1": "regional",
+      "https://asiasouth.up.railway.app/v1": "regional"
+    }
+  },
   "image_generation": {
+    "allowed_key_envs": ["CXK_FIXED_API_KEY", "QC_YC_FIXED_API_KEY", "KRIORA_FIXED_API_KEY"],
     "forbidden_providers": [],
     "forbidden_image_providers": [],
     "max_parallel_provider_jobs": 2,

@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from contextlib import closing
 import json
-from tests.continuity_flow_fixture import verify_partial_scope, verify_sibling_currentness, verify_download_recheck
+from tests.continuity_flow_fixture import verify_partial_scope, verify_download_recheck
 
 
 def verify_routes(test):
@@ -126,7 +126,7 @@ def verify_provider_cooldown_wakeup(test):
     from core.io import write_json
     provider={'name':'fixture-image','family':'image_generation','scope':'image_generation',
         'model':'gpt-image-2','api_type':'openai_images_edit',
-        'url':'https://fixture.invalid/v1/images/edits','api_key':'synthetic',
+        'url':'https://fixture.invalid/v1/images/edits','key_env':'CXK_FIXED_API_KEY',
         'capabilities':['image_edit','reference_image','square_output']}
     with TemporaryDirectory() as tmp:
         job=Path(tmp);(job/'reports').mkdir()
@@ -144,7 +144,7 @@ def verify_provider_cooldown_wakeup(test):
             'image_generation|old_backup|gpt-image-2':{'last_status':'timeout_failure'},
         }})
         retired = dict(provider, name='old_backup', key_env='MODEL_SHARE_FIXED_API_KEY')
-        env={'AMAZON_FACTORY_API_REGISTRY':json.dumps({'providers':[provider, retired]})}
+        env={'AMAZON_FACTORY_API_REGISTRY':json.dumps({'providers':[provider, retired]}),'CXK_FIXED_API_KEY':'synthetic'}
         with (
             patch('core.io.environment_values',return_value=env),
             patch('core.model_call_health.model_call_health_ledger_path',return_value=health_path),

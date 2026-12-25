@@ -23,9 +23,6 @@ def _bounded_bytes(path):
 def _context(job,release=None):
     from .template_contract import TEMPLATE_INPUT_POLICY_VERSION
     from .final_source_intents import SOURCE_INTENT_REVIEW_ARTIFACT,FINAL_SOURCE_INTENT_ARTIFACT
-    from .image_tasks import IMAGE_TASK_ARTIFACT
-    from .image_prompt_compiler import IMAGE_PROMPT_ARTIFACT
-    from .visual_design_kit import VISUAL_DESIGN_KIT_ARTIFACT
     from .run_scope import RUN_SCOPE_ARTIFACT
     from .io import read_jsonl
     metadata=read_json(job/'job.json')
@@ -47,13 +44,10 @@ def _context(job,release=None):
             'shipping_template','dangerous_goods','batteries_required','batteries_included','contains_battery',
             'is_fragile','package_level','business_input','conditional_dispositions','publication_policy','design_inputs','measurement_decisions')
     plan=read_json(job/'template/plan.json')
+    # Each approved binding covers its task and original prompt. Unused drafts are not package inputs.
     def decision_hash(name):
         path=job/'reports'/name
         if not path.is_file():return None
-        if name in (IMAGE_TASK_ARTIFACT,IMAGE_PROMPT_ARTIFACT):
-            from .io import read_image_inventory
-            rows,issues=read_image_inventory(path, lambda row: None)
-            return input_revision_id({'rows':rows,'issues':issues} if issues else rows)
         return input_revision_id(read_jsonl(path) if name.endswith('.jsonl') else read_json(path))
     return {'job':_redact({key:metadata.get(key) for key in fields},{}),
         'listing_rules':{'required_roles':release['required_role_policy_id'],'template':TEMPLATE_INPUT_POLICY_VERSION,
@@ -64,8 +58,7 @@ def _context(job,release=None):
                                            key=lambda r:(r['child'],r['role']))},
         'template_sha256':file_sha256(Path(plan['template_path'])) if plan.get('template_path') else None,
         'decisions':{name:decision_hash(name)
-        for name in (SOURCE_INTENT_REVIEW_ARTIFACT,FINAL_SOURCE_INTENT_ARTIFACT,
-                     IMAGE_TASK_ARTIFACT,IMAGE_PROMPT_ARTIFACT,VISUAL_DESIGN_KIT_ARTIFACT,RUN_SCOPE_ARTIFACT)}}
+        for name in (SOURCE_INTENT_REVIEW_ARTIFACT,FINAL_SOURCE_INTENT_ARTIFACT,RUN_SCOPE_ARTIFACT)}}
 
 
 def _bound_evidence(job,approved,selected,generated):
@@ -161,7 +154,7 @@ def _structured_values(name, path, source_hash, semantic_hash):
 
 
 def commit_delivery(job_dir,plugin, *, config_path=''):
-    from .release_manifest import RELEASE_ARTIFACT, build_release_manifest,release_submit_ready,release_order_complete
+    from .release_manifest import RELEASE_ARTIFACT, build_release_manifest,release_submit_ready,release_order_complete,image_progress
     from .template_contract import template_plan_current
     from .publish import url_record_current
     job=Path(job_dir).resolve();release=build_release_manifest(job_dir=job,plugin=plugin)
@@ -213,7 +206,7 @@ def commit_delivery(job_dir,plugin, *, config_path=''):
         mapping[str(path.resolve())]=name;mapping[path.relative_to(job).as_posix()]=name
     context=_context(job,release);bindings={};source_seen={};source_semantics={}
     context['delivery']={'completion':'order_complete' if complete else 'listing_ready',
-                         'required_urls':required_urls}
+                         'image_progress':image_progress(release,job),'required_urls':required_urls}
     try:
         existing=_check_delivery(job,release=release)
         if existing['context']==context:return existing

@@ -142,7 +142,7 @@ def _bound_unsent(error):
 
 @contextmanager
 def request_admission_scope(receipt_path, request_id=None, *, submission_observer=None,
-                            transport_observer=None, another_route=False):
+                            transport_observer=None, planning_lease=None):
     """Bind transport admission to its existing service or planning authority."""
     from .batch_ledger import AdmissionDenied
     if current_request_admission() is not None:
@@ -151,7 +151,7 @@ def request_admission_scope(receipt_path, request_id=None, *, submission_observe
     token=_REQUEST_ADMISSION.set({'id':path if request_id is None else path+'#'+str(request_id),
                                  'receipt_path':path,'admitted':False,'submission_started':False,
                                  'submission_observer':submission_observer,'transport_observer':transport_observer,
-                                 'another_route':another_route})
+                                 'planning_lease':planning_lease})
     try:yield
     finally:_REQUEST_ADMISSION.reset(token)
 

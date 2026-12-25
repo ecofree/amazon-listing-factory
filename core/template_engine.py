@@ -1733,21 +1733,6 @@ def _family_specific(child: dict[str, Any], plugin: ProductPlugin) -> dict[str, 
     facts = effective_product_facts(child, plugin.category_id)
     facts = _normalized_template_fact_keys(facts)
     facts.update(template_dimensions_from_facts(facts, category_id=plugin.category_id))
-    if plugin.category_id == 'artificial_tree':
-        statements = ' '.join(str(s) for s in [child.get('title', ''), *(child.get('bullets') or [])])
-        variation = ' '.join(str(v) for v in (child.get('variation_values') or {}).values())
-        lighting_text = variation if re.search(r'\b(?:unlit|pre[- ]?lit)\b', variation, re.I) else statements
-        flag = str(facts.get('has_lights', facts.get('has_builtin_light', ''))).strip().casefold()
-        unlit = bool(re.search(r'\bunlit\b', lighting_text, re.I)) and not re.search(
-            r'\b(?:not (?:an? )?unlit|pre[- ]?lit)\b', lighting_text, re.I)
-        if flag in {'false', 'no', '0'} or unlit:
-            for name in ('light_color', 'lighting_color', 'light_colour', 'light_type'):
-                facts.pop(name, None)
-            if flag not in {'true', 'yes', '1'} and str(facts.get('light_count') or '0').strip() == '0':
-                facts['has_lights'] = 'No'
-            else:
-                for name in ('has_lights', 'has_builtin_light', 'has_led'):
-                    facts.pop(name, None)
     return {str(key): value for key, value in facts.items() if value not in (None, "", [], {})}
 
 def _normalized_template_fact_keys(facts: dict[str, Any]) -> dict[str, Any]:

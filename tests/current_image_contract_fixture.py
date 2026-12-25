@@ -13,50 +13,12 @@ from core.image_tasks import (
     IMAGE_TASK_POLICY_VERSION,
     IMAGE_TASK_SCHEMA_VERSION,
     _task_fingerprint,
-    _edit_contract,
     validate_image_task,
 )
 
 
-def planner_wire(raw):
-    """Author model fixtures without the compiler's program-owned source binding."""
-    return {**raw, 'image_briefs': [{k:v for k,v in row.items() if k not in {'source_id','source_sha256','source_intent_revision_id'}}
-                                  for row in raw['image_briefs']]}
-
-
 def current_product_feature(*, feature='frame_support', object_id='frame'):
     return {'feature_id': feature, 'object_id': object_id, 'physical_facts': ['Visible frame support and its joints']}
-
-
-def current_measurement_rows():
-    from core.final_source_intents import _local_measurements
-    return _local_measurements(["Cabinet Width 17 in"])
-
-
-def current_art_direction() -> dict[str, Any]:
-    return {
-        "audience_and_market": "US homeowners seeking calm, practical bathroom storage with a residential rather than commercial impression.",
-        "palette_direction": {},
-        "photography_direction": {"lighting": "soft_daylight", "exposure": "balanced"},
-        "typography_direction": {"font_family": "Inter", "title_style": "Semibold sentence case", "body_style": "Regular with readable spacing", "numeric_style": "Tabular figures with unit spacing"},
-        "graphic_direction": {"text_color": "#303634", "line_color": "#637470", "icon_color": "#303634", "icon_style": "outline", "line_style": "fine"},
-    }
-
-
-def current_observed_measurement(text='17 in', object_name='Cabinet', axis='width', *, key='width', kind='dimension', evidence_type=None):
-    evidence_type = evidence_type or ('dimension_line' if kind == 'dimension' else 'text_spec')
-    return {'measurement_id': key, 'text': text, 'object': object_name, 'axis': axis,
-            'kind': kind, 'evidence_type': evidence_type}
-
-
-
-def current_image_direction(*, environment: str = "designed_environment", source_id: str = 'source_00', measurement_ids=None) -> dict[str, Any]:
-    return {"visual_goal": "Explain the visible physical feature at a glance",
-            "presentation": {"scope": "whole_product", "state": "Show the complete product with its functional parts visible",
-                             "components": []},
-            "product_sources": [source_id], "measurement_ids": list(measurement_ids or []),
-            "design_transfer": [],
-            "environment_mode": environment}
 
 
 def current_image_task(
@@ -89,34 +51,7 @@ def current_image_task(
         base["formation_reason_code"] = reason_code or "deterministic_block"
         base['formation_failure_owner'] = 'brief'
     else:
-        story = (
-            {
-                "mode": "source_claims",
-                "title": "Flexible Shelf Storage",
-                "labels": ["Adjustable Shelf", "Open Storage Access"],
-                "bindings": [
-                    {'target': None, "evidence_ids": ["title"], "text": "Flexible Shelf Storage"},
-                    {'target': None, "evidence_ids": ["label-1"], "text": "Adjustable Shelf"},
-                    {'target': None, "evidence_ids": ["label-2"], "text": "Open Storage Access"},
-                ],
-            }
-            if family == "func"
-            else {"mode": "source_claims" if family == "size" else "none", "title": "", "labels": [], "bindings": []}
-        )
-        strings = [story["title"], *story["labels"]] if family == "func" else []
-        measurement = (
-            {
-                "mode": "source_image",
-                "source_sha256": source_sha256,
-                "source_intent_revision_id": "source-intent-revision",
-                "render_text": [],
-                "measurement_groups": [],
-                "ocr_role": "definite_error_warning_only",
-                "relationship_policy": "Preserve every source-visible measurement relationship exactly.",
-            }
-            if family == "size"
-            else {"mode": "none", "render_text": [], "measurement_groups": []}
-        )
+        measurement={'mode':'source_image' if family=='size' else 'optional','measurement_groups':[]}
         references = [
             {
                 "kind": "edit_base", "child": child, "source_id": "source_00",
@@ -128,32 +63,15 @@ def current_image_task(
         ]
         base.update({
             "family_design_id": "family-design",
-            "family_art_direction": current_art_direction(),
+            "family_art_direction": {'style':'White oak and warm neutral daylight.'},
             "source_intent_revision_id": "source-intent-revision",
             "source_index": 0,
             "generation_references": references,
             "edit_base_sha256": source_sha256,
             "reference_mode": f"{family}_source_edit",
-            "product_facts": {
-                "asin": child,
-                "product_type": "BATHROOM_CABINET",
-                "color": "soft white",
-                "size": "",
-                "variation": {},
-                "sold_unit_count": 1,
-            },
-            "measurement_authority": measurement,
-            "display_copy_contract": story,
-            "renderable_text_contract": {
-                "mode": (
-                    "exact"
-                    if family in {"func", "size"}
-                    else "none"
-                ),
-                "strings": strings,
-            },
-            "image_direction": current_image_direction(),
-            "edit_contract": _edit_contract(family, measurement, base["category_image_policy"]),
+            "product_facts": {"product": category_id, "sold_unit_count":1},
+            "measurement_authority":measurement,
+            "image_direction":dict(extent='whole_view',cues=[],features=[]),
             "execution_profile": (
                 "reference_infographic_design"
                 if family == "func"
@@ -162,8 +80,6 @@ def current_image_task(
                 else "reference_edit_soft_lock"
             ),
         })
-        if family == 'size':
-            base['image_direction'] = current_image_direction(environment='graphic_canvas')
     base["task_fingerprint"] = _task_fingerprint(base)
     base["input_revision_id"] = base["task_fingerprint"]
     validate_image_task(base)

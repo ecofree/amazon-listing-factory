@@ -24,6 +24,7 @@
       <label>品牌<input name="brand" value="safeplus"></label>
       <label id="children-input" hidden>目标子体 ASIN<input name="child_ids" disabled></label>
     </div>
+    <label><input type="checkbox" name="retry_initial_planning" checked> 单图规划已发送、回查仍无结果时，每个子体最多换线补一次，可能重复计费</label>
     <p id="previous-scope" class="muted" hidden></p>
     <p id="task-description" class="muted" hidden></p>
     <div id="listing-inputs" class="grid" hidden>
@@ -51,9 +52,13 @@ async function act(action,extra={},reason='操作员明确执行此动作',risk=
 async function workspace(action){if(!state)return;let d=await submitDecision({action,decision_id:crypto.randomUUID(),reason:'操作员'+action+'工作区',expected_snapshot:state.workspace_revision});say(JSON.stringify(d));await refresh()}
 async function refresh(){try{state=await api('/api/status');render()}catch(e){say(e.message,true)}}
 function imageProgress(images) {
-    return '网关有回执 '+(images.source_submitted??'—')+'/'+(images.source_count??'—')+' · 已交付原图覆盖 '+(images.source_covered??'—')+'/'+(images.source_count??'—')+(images.historical_coverage!=null?'（旧清单登记 '+images.historical_coverage+'）':'')+' · 仅参考 '+(images.reference_only??'—')+' · 原图待定 '+(images.source_unresolved??'—')+' · 已成图 '+images.done+'/'+(images.planned_total??images.total)+' · 未形成 '+(images.unformed??'—')+' · 必需 '+images.required_done+'/'+(images.required_total??'待形成')+
+    const unconfirmed=images.source_started!=null && images.source_submitted!=null?images.source_started-images.source_submitted:'—';
+    const unsent=images.source_count!=null && images.source_started!=null?images.source_count-images.source_started:'—';
+    const scope=images.requested_roles?.length?'指定图位':'全图库';
+    return (images.full_image_delivery_complete==null?'':scope+(images.full_image_delivery_complete?'交付齐备 · ':'交付有缺口 · '))+'未进入请求 '+unsent+' · 提交未确认 '+unconfirmed+' · 网关确认 '+(images.source_submitted??'—')+'/'+(images.source_count??'—')+' · 有响应正文 '+(images.source_responded??'—')+'/'+(images.source_count??'—')+' · 参与交付的原图 '+(images.source_covered??'—')+'/'+(images.source_count??'—')+(images.historical_coverage!=null?'（旧清单登记 '+images.historical_coverage+'）':'')+' · 仅参考 '+(images.reference_only??'—')+' · 原图待定 '+(images.source_unresolved??'—')+' · 已成图 '+images.done+'/'+(images.planned_total??images.total)+' · 未形成 '+(images.unformed??'—')+' · 必需 '+images.required_done+'/'+(images.required_total??'待形成')+
         ' · 附加 '+images.optional_done+'/'+images.optional_total+' · 附加等待 '+images.optional_waiting+
-        ' · 原回执待查 '+images.receipt_waiting+' · 可执行图位 '+images.actionable+
+        ' · 规划待处理 '+(images.planning_pending??0)+(images.waiting_children?.length?' · 整套待规划 '+images.waiting_children.join('、'):'')+
+        ' · 生图回执待查 '+images.receipt_waiting+' · 可执行图位 '+images.actionable+
         (images.delivered_revision_waits?.length?' · 已交图待修订 '+images.delivered_revision_waits.length+'（'+images.delivered_revision_waits.join('、')+'）':'');
 }
 function archiveStatus(job) {
@@ -142,12 +147,6 @@ function renderPlanning(panel) {
         await act('planning_retry',{child:child.child,request_id:receipt.request_id},reason.value,true);
       },'danger'));
       card.append(row);
-    }
-    for(const slot of (view.planning.rows||[]).filter(r=>r.child===child.child&&r.saved_brief_status!=='ready')) {
-      card.append(button('修正规划 '+slot.role,async()=>{
-        if(!risk.checked)throw Error('请确认本次图位修订');
-        await act('planning_review',{child:child.child,role:slot.role,visual_design_kit_id:child.visual_design_kit_id},reason.value,true);
-      }));
     }
     details.append(card);
   }
@@ -278,6 +277,7 @@ createForm.onsubmit = async event => {
   try {
     const fields = new FormData(createForm);
     const spec = {purpose:fields.get('purpose'), seed_asin:fields.get('seed_asin').trim().toUpperCase(),
+      retry_initial_planning:fields.has('retry_initial_planning'),
       brand:fields.get('brand').trim(), category:fields.get('category'), marketplace:'US'};
     const children = (fields.get('child_ids')||'').toUpperCase().split(/[\s,，]+/).filter(Boolean);
     if (children.length) spec.child_ids = children;

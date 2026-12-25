@@ -51,7 +51,7 @@ def runtime_presence(job_dir: str | Path, state: dict) -> dict:
     from .release_manifest import RELEASE_ARTIFACT
     reports=Path(job_dir)/'reports'
     times={name:(reports/name).stat().st_mtime for name in ('production_summary_v3.json',RELEASE_ARTIFACT,
-        'image_tasks_v13.jsonl','visual_design_kits_v21.jsonl') if (reports/name).is_file()}
+        'image_tasks_v13.jsonl','visual_design_kits_v22.jsonl') if (reports/name).is_file()}
     candidate_time=max((p.stat().st_mtime for p in (reports/'candidate_manifests').glob('*/*/*/candidate*.json')),default=0)
     if candidate_time:times['latest_candidate_manifest']=candidate_time
     return {'runtime_observed_at':utc_now(),'production_lock_held':active,

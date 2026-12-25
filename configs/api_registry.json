@@ -1,6 +1,93 @@
 {
   "providers": [
     {
+      "name": "subrouter_sol_leonstart",
+      "family": "openai_vision",
+      "scope": "visual_planning",
+      "protocol": "openai_responses",
+      "base_url": "https://subrouter.ai/v1",
+      "key_env": "ALF_SOL_LEONSTART_API_KEY",
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "xhigh",
+      "store": false,
+      "protocol_profile": {"chat_image_max_side": 896, "chat_image_jpeg_quality": 80},
+      "capabilities": ["vision_input", "json_output", "visual_planning"],
+      "priority": 250,
+      "enabled": false
+    },
+    {
+      "name": "subrouter_sol_xcgx",
+      "family": "openai_vision",
+      "scope": "visual_planning",
+      "protocol": "openai",
+      "base_url": "https://subrouter.ai/v1",
+      "key_env": "ALF_SOL_XCGX_API_KEY",
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "xhigh",
+      "protocol_profile": {"chat_image_max_side": 896, "chat_image_jpeg_quality": 80},
+      "capabilities": ["vision_input", "json_output", "visual_planning"],
+      "priority": 260,
+      "enabled": false
+    },
+    {
+      "name": "subrouter_sol_lingai",
+      "family": "openai_vision",
+      "scope": "visual_planning",
+      "protocol": "openai_responses",
+      "base_url": "https://subrouter.ai/v1",
+      "key_env": "ALF_SOL_LINGAI_API_KEY",
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "xhigh",
+      "store": false,
+      "protocol_profile": {"chat_image_max_side": 896, "chat_image_jpeg_quality": 80},
+      "capabilities": ["vision_input", "json_output", "visual_planning"],
+      "priority": 300,
+      "enabled": true
+    },
+    {
+      "name": "subrouter_sol_relai",
+      "family": "openai_vision",
+      "scope": "visual_planning",
+      "protocol": "openai_responses",
+      "base_url": "https://subrouter.ai/v1",
+      "key_env": "ALF_SOL_RELAI_API_KEY",
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "xhigh",
+      "store": false,
+      "protocol_profile": {"chat_image_max_side": 896, "chat_image_jpeg_quality": 80},
+      "capabilities": ["vision_input", "json_output", "visual_planning"],
+      "priority": 270,
+      "enabled": true
+    },
+    {
+      "name": "subrouter_sol_qingqing",
+      "family": "openai_vision",
+      "scope": "visual_planning",
+      "protocol": "openai",
+      "base_url": "https://subrouter.ai/v1",
+      "key_env": "ALF_SOL_QINGQING_API_KEY",
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "xhigh",
+      "protocol_profile": {"chat_image_max_side": 896, "chat_image_jpeg_quality": 80},
+      "capabilities": ["vision_input", "json_output", "visual_planning"],
+      "priority": 280,
+      "enabled": true
+    },
+    {
+      "name": "subrouter_sol_fxpayback",
+      "family": "openai_vision",
+      "scope": "visual_planning",
+      "protocol": "openai",
+      "base_url": "https://subrouter.ai/v1",
+      "key_env": "ALF_SOL_FXPAYBACK_API_KEY",
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "xhigh",
+      "protocol_profile": {"chat_image_max_side": 896, "chat_image_jpeg_quality": 80},
+      "capabilities": ["vision_input", "json_output", "visual_planning"],
+      "priority": 290,
+      "enabled": true
+    },
+    {
       "name": "railway_gpt_62_sol_896_visual_planning",
       "family": "openai_vision",
       "scope": "visual_planning",
@@ -24,9 +111,8 @@
       "reasoning_effort": "low",
       "protocol_profile": {"chat_image_max_side": 896, "chat_image_jpeg_quality": 80},
       "capabilities": ["vision_input", "json_output", "visual_planning", "stored_responses"],
-      "priority": 180,
-      "enabled": true,
-      "workspace_fallback": true
+      "priority": 210,
+      "enabled": true
     },
     {
       "name": "zivv_gemini_38_flash_tiered_visual_planning",
@@ -57,7 +143,7 @@
       "protocol_profile": {"image_endpoint": "images_edits", "request_size": "1024x1024", "output_contract": "square", "quality": "high"},
       "capabilities": ["image_edit", "reference_image", "multiple_reference_images", "square_output"],
       "priority": 165,
-      "enabled": true
+      "enabled": false
     },
     {
       "name": "openai_official_gpt_image_26_sunburst",
@@ -74,7 +160,7 @@
       "protocol_profile": {"image_endpoint": "images_edits", "request_size": "1024x1024", "output_contract": "square", "quality": "high"},
       "capabilities": ["image_edit", "reference_image", "multiple_reference_images", "square_output"],
       "priority": 165,
-      "enabled": true
+      "enabled": false
     },
     {
       "name": "aicost_gpt_image_2",
@@ -230,7 +316,7 @@
       "prompt_max_chars": 12000,
       "protocol_profile": {
         "image_endpoint": "images_edits",
-        "request_size": "1024x1024",
+        "request_size": "1:1",
         "output_contract": "square",
         "quality": "high"
       },
@@ -249,6 +335,7 @@
         "main",
         "scene"
       ],
+      "role_priority": {"main": 30, "scene": 30},
       "resource_group": "qc_yc_gpt_image_25_flare",
       "display": "qc_yc-gpt-image-2.5-flare",
       "family": "image_generation",
@@ -261,7 +348,7 @@
       "prompt_max_chars": 12000,
       "protocol_profile": {
         "image_endpoint": "images_edits",
-        "request_size": "1024x1024",
+        "request_size": "1:1",
         "output_contract": "square",
         "quality": "high"
       },
@@ -298,7 +385,7 @@
       "prompt_max_chars": 12000,
       "protocol_profile": {
         "image_endpoint": "images_edits",
-        "request_size": "1024x1024",
+        "request_size": "1:1",
         "output_contract": "square",
         "quality": "high"
       },
@@ -327,7 +414,7 @@
       "prompt_max_chars": 12000,
       "protocol_profile": {
         "image_endpoint": "images_edits",
-        "request_size": "1024x1024",
+        "request_size": "1:1",
         "output_contract": "square",
         "quality": "high"
       },
@@ -336,8 +423,442 @@
       "enabled": true
     },
     {
+      "name": "kriora_fixed",
+      "fallback_only": true,
+      "allowed_roles": ["main", "scene", "func", "size"],
+      "resource_group": "kriora_fixed",
+      "display": "kriora-fixed",
+      "family": "image_generation",
+      "scope": "image_generation",
+      "api_type": "openai_images_edit",
+      "base_url": "https://subrouter.ai/v1",
+      "base_url_env": "SUBROUTER_BASE_URL",
+      "key_env": "KRIORA_FIXED_API_KEY",
+      "model": "gpt-image-2",
+      "prompt_max_chars": 12000,
+      "protocol_profile": {
+        "image_endpoint": "images_edits",
+        "request_size": "1:1",
+        "output_contract": "square",
+        "quality": "high"
+      },
+      "capabilities": ["image_edit", "reference_image", "multiple_reference_images", "square_output"],
+      "priority": 155,
+      "enabled": true
+    },
+    {
+      "name": "kriora_gpt_image_25",
+      "allowed_roles": ["main", "scene"],
+      "role_priority": {"main": 30, "scene": 30},
+      "resource_group": "kriora_gpt_image_25",
+      "display": "kriora-gpt-image-2.5",
+      "family": "image_generation",
+      "scope": "image_generation",
+      "api_type": "openai_images_edit",
+      "base_url": "https://subrouter.ai/v1",
+      "base_url_env": "SUBROUTER_BASE_URL",
+      "key_env": "KRIORA_FIXED_API_KEY",
+      "model": "gpt-image-2.5",
+      "prompt_max_chars": 12000,
+      "protocol_profile": {
+        "image_endpoint": "images_edits",
+        "request_size": "1:1",
+        "output_contract": "square",
+        "quality": "high"
+      },
+      "capabilities": ["image_edit", "reference_image", "multiple_reference_images", "square_output"],
+      "priority": 155,
+      "enabled": true
+    },
+    {
+      "name": "kriora_gpt_image_25_flare",
+      "allowed_roles": ["main", "scene"],
+      "role_priority": {"main": 30, "scene": 30},
+      "resource_group": "kriora_gpt_image_25_flare",
+      "display": "kriora-gpt-image-2.5-flare",
+      "family": "image_generation",
+      "scope": "image_generation",
+      "api_type": "openai_images_edit",
+      "base_url": "https://subrouter.ai/v1",
+      "base_url_env": "SUBROUTER_BASE_URL",
+      "key_env": "KRIORA_FIXED_API_KEY",
+      "model": "gpt-image-2.5-flare",
+      "prompt_max_chars": 12000,
+      "protocol_profile": {
+        "image_endpoint": "images_edits",
+        "request_size": "1:1",
+        "output_contract": "square",
+        "quality": "high"
+      },
+      "capabilities": ["image_edit", "reference_image", "multiple_reference_images", "square_output"],
+      "priority": 155,
+      "enabled": true
+    },
+    {
+      "name": "kriora_gpt_image_25_sunburst",
+      "allowed_roles": ["main", "scene", "func", "size"],
+      "role_priority": {"func": 30, "size": 30},
+      "resource_group": "kriora_gpt_image_25_sunburst",
+      "display": "kriora-gpt-image-2.5-sunburst",
+      "family": "image_generation",
+      "scope": "image_generation",
+      "api_type": "openai_images_edit",
+      "base_url": "https://subrouter.ai/v1",
+      "base_url_env": "SUBROUTER_BASE_URL",
+      "key_env": "KRIORA_FIXED_API_KEY",
+      "model": "gpt-image-2.5-sunburst",
+      "prompt_max_chars": 12000,
+      "protocol_profile": {
+        "image_endpoint": "images_edits",
+        "request_size": "1:1",
+        "output_contract": "square",
+        "quality": "high"
+      },
+      "capabilities": ["image_edit", "reference_image", "multiple_reference_images", "square_output"],
+      "priority": 155,
+      "enabled": true
+    },
+    {
+      "name": "kriora_gpt_image_26",
+      "allowed_roles": [
+        "main",
+        "scene"
+      ],
+      "role_priority": {"main": 30, "scene": 30},
+      "resource_group": "kriora_gpt_image_26",
+      "display": "kriora-gpt-image-2.6",
+      "family": "image_generation",
+      "scope": "image_generation",
+      "api_type": "openai_images_edit",
+      "base_url": "https://subrouter.ai/v1",
+      "base_url_env": "SUBROUTER_BASE_URL",
+      "key_env": "KRIORA_FIXED_API_KEY",
+      "model": "gpt-image-2.6",
+      "prompt_max_chars": 12000,
+      "protocol_profile": {
+        "image_endpoint": "images_edits",
+        "request_size": "1:1",
+        "output_contract": "square",
+        "quality": "high"
+      },
+      "capabilities": [
+        "image_edit",
+        "reference_image",
+        "multiple_reference_images",
+        "square_output"
+      ],
+      "priority": 155,
+      "enabled": false
+    },
+    {
+      "name": "kriora_gpt_image_26_flare",
+      "allowed_roles": [
+        "main",
+        "scene"
+      ],
+      "role_priority": {"main": 30, "scene": 30},
+      "resource_group": "kriora_gpt_image_26_flare",
+      "display": "kriora-gpt-image-2.6-flare",
+      "family": "image_generation",
+      "scope": "image_generation",
+      "api_type": "openai_images_edit",
+      "base_url": "https://subrouter.ai/v1",
+      "base_url_env": "SUBROUTER_BASE_URL",
+      "key_env": "KRIORA_FIXED_API_KEY",
+      "model": "gpt-image-2.6-flare",
+      "prompt_max_chars": 12000,
+      "protocol_profile": {
+        "image_endpoint": "images_edits",
+        "request_size": "1:1",
+        "output_contract": "square",
+        "quality": "high"
+      },
+      "capabilities": [
+        "image_edit",
+        "reference_image",
+        "multiple_reference_images",
+        "square_output"
+      ],
+      "priority": 155,
+      "enabled": true
+    },
+    {
+      "name": "kriora_gpt_image_26_sunburst",
+      "allowed_roles": [
+        "main",
+        "scene",
+        "func",
+        "size"
+      ],
+      "role_priority": {
+        "func": 30,
+        "size": 30
+      },
+      "resource_group": "kriora_gpt_image_26_sunburst",
+      "display": "kriora-gpt-image-2.6-sunburst",
+      "family": "image_generation",
+      "scope": "image_generation",
+      "api_type": "openai_images_edit",
+      "base_url": "https://subrouter.ai/v1",
+      "base_url_env": "SUBROUTER_BASE_URL",
+      "key_env": "KRIORA_FIXED_API_KEY",
+      "model": "gpt-image-2.6-sunburst",
+      "prompt_max_chars": 12000,
+      "protocol_profile": {
+        "image_endpoint": "images_edits",
+        "request_size": "1:1",
+        "output_contract": "square",
+        "quality": "high"
+      },
+      "capabilities": [
+        "image_edit",
+        "reference_image",
+        "multiple_reference_images",
+        "square_output"
+      ],
+      "priority": 155,
+      "enabled": true
+    },
+    {
+      "name": "cxk_fixed_4k",
+      "allowed_roles": [
+        "main",
+        "scene",
+        "func",
+        "size"
+      ],
+      "role_priority": {"main": 30, "scene": 30},
+      "resource_group": "cxk_fixed_4k",
+      "display": "cxk-fixed-4k",
+      "family": "image_generation",
+      "scope": "image_generation",
+      "api_type": "openai_images_edit",
+      "base_url": "https://subrouter.ai/v1",
+      "base_url_env": "SUBROUTER_BASE_URL",
+      "key_env": "CXK_FIXED_API_KEY",
+      "model": "gpt-image-2-4k",
+      "prompt_max_chars": 12000,
+      "protocol_profile": {
+        "image_endpoint": "images_edits",
+        "request_size": "1:1",
+        "output_contract": "square",
+        "quality": "high"
+      },
+      "capabilities": [
+        "image_edit",
+        "reference_image",
+        "multiple_reference_images",
+        "square_output"
+      ],
+      "priority": 155,
+      "enabled": true
+    },
+    {
+      "name": "cxk_gpt_image_25_4k",
+      "allowed_roles": [
+        "main",
+        "scene"
+      ],
+      "role_priority": {"main": 30, "scene": 30},
+      "resource_group": "cxk_gpt_image_25_4k",
+      "display": "cxk-gpt-image-2.5-4k",
+      "family": "image_generation",
+      "scope": "image_generation",
+      "api_type": "openai_images_edit",
+      "base_url": "https://subrouter.ai/v1",
+      "base_url_env": "SUBROUTER_BASE_URL",
+      "key_env": "CXK_FIXED_API_KEY",
+      "model": "gpt-image-2.5-4k",
+      "prompt_max_chars": 12000,
+      "protocol_profile": {
+        "image_endpoint": "images_edits",
+        "request_size": "1:1",
+        "output_contract": "square",
+        "quality": "high"
+      },
+      "capabilities": [
+        "image_edit",
+        "reference_image",
+        "multiple_reference_images",
+        "square_output"
+      ],
+      "priority": 155,
+      "enabled": true
+    },
+    {
+      "name": "cxk_gpt_image_25_flare_4k",
+      "allowed_roles": [
+        "main",
+        "scene"
+      ],
+      "role_priority": {"main": 30, "scene": 30},
+      "resource_group": "cxk_gpt_image_25_flare_4k",
+      "display": "cxk-gpt-image-2.5-flare-4k",
+      "family": "image_generation",
+      "scope": "image_generation",
+      "api_type": "openai_images_edit",
+      "base_url": "https://subrouter.ai/v1",
+      "base_url_env": "SUBROUTER_BASE_URL",
+      "key_env": "CXK_FIXED_API_KEY",
+      "model": "gpt-image-2.5-flare-4k",
+      "prompt_max_chars": 12000,
+      "protocol_profile": {
+        "image_endpoint": "images_edits",
+        "request_size": "1:1",
+        "output_contract": "square",
+        "quality": "high"
+      },
+      "capabilities": [
+        "image_edit",
+        "reference_image",
+        "multiple_reference_images",
+        "square_output"
+      ],
+      "priority": 155,
+      "enabled": true
+    },
+    {
+      "name": "cxk_gpt_image_25_sunburst_4k",
+      "allowed_roles": [
+        "main",
+        "scene",
+        "func",
+        "size"
+      ],
+      "role_priority": {
+        "func": 30,
+        "size": 30
+      },
+      "resource_group": "cxk_gpt_image_25_sunburst_4k",
+      "display": "cxk-gpt-image-2.5-sunburst-4k",
+      "family": "image_generation",
+      "scope": "image_generation",
+      "api_type": "openai_images_edit",
+      "base_url": "https://subrouter.ai/v1",
+      "base_url_env": "SUBROUTER_BASE_URL",
+      "key_env": "CXK_FIXED_API_KEY",
+      "model": "gpt-image-2.5-sunburst-4k",
+      "prompt_max_chars": 12000,
+      "protocol_profile": {
+        "image_endpoint": "images_edits",
+        "request_size": "1:1",
+        "output_contract": "square",
+        "quality": "high"
+      },
+      "capabilities": [
+        "image_edit",
+        "reference_image",
+        "multiple_reference_images",
+        "square_output"
+      ],
+      "priority": 155,
+      "enabled": true
+    },
+    {
+      "name": "cxk_gpt_image_26_4k",
+      "allowed_roles": [
+        "main",
+        "scene"
+      ],
+      "role_priority": {"main": 30, "scene": 30},
+      "resource_group": "cxk_gpt_image_26_4k",
+      "display": "cxk-gpt-image-2.6-4k",
+      "family": "image_generation",
+      "scope": "image_generation",
+      "api_type": "openai_images_edit",
+      "base_url": "https://subrouter.ai/v1",
+      "base_url_env": "SUBROUTER_BASE_URL",
+      "key_env": "CXK_FIXED_API_KEY",
+      "model": "gpt-image-2.6-4k",
+      "prompt_max_chars": 12000,
+      "protocol_profile": {
+        "image_endpoint": "images_edits",
+        "request_size": "1:1",
+        "output_contract": "square",
+        "quality": "high"
+      },
+      "capabilities": [
+        "image_edit",
+        "reference_image",
+        "multiple_reference_images",
+        "square_output"
+      ],
+      "priority": 155,
+      "enabled": true
+    },
+    {
+      "name": "cxk_gpt_image_26_flare_4k",
+      "allowed_roles": [
+        "main",
+        "scene"
+      ],
+      "role_priority": {"main": 30, "scene": 30},
+      "resource_group": "cxk_gpt_image_26_flare_4k",
+      "display": "cxk-gpt-image-2.6-flare-4k",
+      "family": "image_generation",
+      "scope": "image_generation",
+      "api_type": "openai_images_edit",
+      "base_url": "https://subrouter.ai/v1",
+      "base_url_env": "SUBROUTER_BASE_URL",
+      "key_env": "CXK_FIXED_API_KEY",
+      "model": "gpt-image-2.6-flare-4k",
+      "prompt_max_chars": 12000,
+      "protocol_profile": {
+        "image_endpoint": "images_edits",
+        "request_size": "1:1",
+        "output_contract": "square",
+        "quality": "high"
+      },
+      "capabilities": [
+        "image_edit",
+        "reference_image",
+        "multiple_reference_images",
+        "square_output"
+      ],
+      "priority": 155,
+      "enabled": true
+    },
+    {
+      "name": "cxk_gpt_image_26_sunburst_4k",
+      "allowed_roles": [
+        "main",
+        "scene",
+        "func",
+        "size"
+      ],
+      "role_priority": {
+        "func": 30,
+        "size": 30
+      },
+      "resource_group": "cxk_gpt_image_26_sunburst_4k",
+      "display": "cxk-gpt-image-2.6-sunburst-4k",
+      "family": "image_generation",
+      "scope": "image_generation",
+      "api_type": "openai_images_edit",
+      "base_url": "https://subrouter.ai/v1",
+      "base_url_env": "SUBROUTER_BASE_URL",
+      "key_env": "CXK_FIXED_API_KEY",
+      "model": "gpt-image-2.6-sunburst-4k",
+      "prompt_max_chars": 12000,
+      "protocol_profile": {
+        "image_endpoint": "images_edits",
+        "request_size": "1:1",
+        "output_contract": "square",
+        "quality": "high"
+      },
+      "capabilities": [
+        "image_edit",
+        "reference_image",
+        "multiple_reference_images",
+        "square_output"
+      ],
+      "priority": 155,
+      "enabled": true
+    },
+    {
       "name": "cxk_gpt_image_25",
       "allowed_roles": ["main", "scene"],
+      "role_priority": {"main": 30, "scene": 30},
       "resource_group": "cxk_gpt_image_25",
       "display": "cxk-gpt-image-2.5",
       "family": "image_generation",
@@ -350,7 +871,7 @@
       "prompt_max_chars": 12000,
       "protocol_profile": {
         "image_endpoint": "images_edits",
-        "request_size": "1024x1024",
+        "request_size": "1:1",
         "output_contract": "square",
         "quality": "high"
       },
@@ -361,6 +882,7 @@
     {
       "name": "cxk_gpt_image_25_flare",
       "allowed_roles": ["main", "scene"],
+      "role_priority": {"main": 30, "scene": 30},
       "resource_group": "cxk_gpt_image_25_flare",
       "display": "cxk-gpt-image-2.5-flare",
       "family": "image_generation",
@@ -373,7 +895,7 @@
       "prompt_max_chars": 12000,
       "protocol_profile": {
         "image_endpoint": "images_edits",
-        "request_size": "1024x1024",
+        "request_size": "1:1",
         "output_contract": "square",
         "quality": "high"
       },
@@ -397,7 +919,7 @@
       "prompt_max_chars": 12000,
       "protocol_profile": {
         "image_endpoint": "images_edits",
-        "request_size": "1024x1024",
+        "request_size": "1:1",
         "output_contract": "square",
         "quality": "high"
       },
@@ -545,6 +1067,7 @@
         "main",
         "scene"
       ],
+      "role_priority": {"main": 30, "scene": 30},
       "resource_group": "cxk_gpt_image_26",
       "display": "cxk-gpt-image-2.6",
       "family": "image_generation",
@@ -557,7 +1080,7 @@
       "prompt_max_chars": 12000,
       "protocol_profile": {
         "image_endpoint": "images_edits",
-        "request_size": "1024x1024",
+        "request_size": "1:1",
         "output_contract": "square",
         "quality": "high"
       },
@@ -576,6 +1099,7 @@
         "main",
         "scene"
       ],
+      "role_priority": {"main": 30, "scene": 30},
       "resource_group": "cxk_gpt_image_26_flare",
       "display": "cxk-gpt-image-2.6-flare",
       "family": "image_generation",
@@ -588,7 +1112,7 @@
       "prompt_max_chars": 12000,
       "protocol_profile": {
         "image_endpoint": "images_edits",
-        "request_size": "1024x1024",
+        "request_size": "1:1",
         "output_contract": "square",
         "quality": "high"
       },
@@ -625,7 +1149,7 @@
       "prompt_max_chars": 12000,
       "protocol_profile": {
         "image_endpoint": "images_edits",
-        "request_size": "1024x1024",
+        "request_size": "1:1",
         "output_contract": "square",
         "quality": "high"
       },
@@ -644,6 +1168,7 @@
         "main",
         "scene"
       ],
+      "role_priority": {"main": 30, "scene": 30},
       "resource_group": "qc_yc_gpt_image_26_flare",
       "display": "qc_yc-gpt-image-2.6-flare",
       "family": "image_generation",
@@ -656,7 +1181,7 @@
       "prompt_max_chars": 12000,
       "protocol_profile": {
         "image_endpoint": "images_edits",
-        "request_size": "1024x1024",
+        "request_size": "1:1",
         "output_contract": "square",
         "quality": "high"
       },
@@ -693,7 +1218,7 @@
       "prompt_max_chars": 12000,
       "protocol_profile": {
         "image_endpoint": "images_edits",
-        "request_size": "1024x1024",
+        "request_size": "1:1",
         "output_contract": "square",
         "quality": "high"
       },
@@ -736,7 +1261,7 @@
         "square_output"
       ],
       "priority": 145,
-      "enabled": true,
+      "enabled": false,
       "workspace_fallback": true
     }
   ]

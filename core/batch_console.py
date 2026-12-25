@@ -61,6 +61,7 @@ def _template_preflight(job, job_hash, family_hash):
 
 
 def evidence(ledger,key):
+    from .release_manifest import image_progress
     from .production_batch import review_revision
     from .release_manifest import RELEASE_ARTIFACT
     from .final_source_intents import FINAL_SOURCE_INTENT_ARTIFACT, FINAL_SOURCE_INTENT_POLICY_VERSION
@@ -69,7 +70,7 @@ def evidence(ledger,key):
     metadata=_optional(job/'job.json',{});family=_optional(job/'source/product_family_v3.json',{})
     release=_optional(job/'reports'/RELEASE_ARTIFACT,{})
     receipts=_receipts(job)
-    safe_fields=('seed_asin','brand','seller_id','marketplace','listing_intent','category_id','sku_prefix','gtin_exempt','business_input','publication_policy','execution_policy','conditional_dispositions')
+    safe_fields=('retry_initial_planning','image_generation_retries','seed_asin','brand','seller_id','marketplace','listing_intent','category_id','sku_prefix','gtin_exempt','business_input','publication_policy','execution_policy','conditional_dispositions')
     from .template_runtime import child_sku
     children=family.get('family',{}).get('children',[])
     declarations=[{'child':c['asin'],'sku':child_sku(metadata,c,i)} for i,c in enumerate(children,1)]
@@ -125,7 +126,7 @@ def evidence(ledger,key):
     result={'id':key,'seed_asin':spec.get('seed_asin',''),'state':row['state'],'reason':row.get('reason',''),'archive_revision':row.get('package'),
         'job':{k:metadata.get(k) for k in safe_fields},'job_sha256':job_hash,'facts_sha256':family_hash,
         'rows':release.get('rows',[]),'sources':sources,'skus':declarations,'receipts':receipts,'planning':planning,'images':image_progress(release,job),
-        'task_type':task_type,'listing':listing,'history_only':task_type not in BATCH_TASKS or row['state']=='superseded',
+        'task_type':task_type,'listing':listing,'history_only':bool(row['isolated']) or task_type not in BATCH_TASKS or row['state']=='superseded',
         'family_progress':{'discovered_count':source.get('expected_child_count'),'target_count':len(frozen) if frozen else None,
                            'target_children':frozen,'facts_ready_count':len(skus.keys() & target),
                            'pending_members':[member for member in source.get('child_fetch_errors',[]) if member.get('asin') in target]},
@@ -141,43 +142,8 @@ def evidence(ledger,key):
     return result
 
 
-def image_progress(release,job=None):
-    slots=release.get('rows',[])
-    completion=release.get('production_task_completion') or {}
-    required=completion.get('required',{})
-    actionable=lambda s: s.get('final_decision') in {'switch_provider','recover_local'} or (
-        s.get('final_decision')=='awaiting_generation' and (bool(s.get('receipt_evidence')) or
-        (s.get('request_outcome')!='unknown' and (s.get('recovery') or {}).get('remote_request_allowed') is not False)))
-    approved=sum(s.get('final_decision')=='approved' for s in slots)
-    optional=[s for s in slots if not s.get('required_slot')]
-    coverage = release.get('source_inventory_coverage') or {}
-    unformed=completion.get('unformed_planned_slots',coverage.get('unformed_slots',[]))
-    inventory=coverage.get('rows',[])
-    covered=coverage.get('covered_count')
-    basis='sent_attachments'
-    unresolved=coverage.get('unresolved_count')
-    if inventory and all('sent_attachments' in row for row in inventory):
-        covered=sum(bool(row['sent_attachments']) for row in inventory)
-    elif inventory or coverage.get('source_count'):
-        from .delivery_package import archived_source_count
-        covered=archived_source_count(job,release) if job and inventory else None
-        basis='archived_receipts' if covered is not None else 'unverified'
-        unresolved=None if covered is None else max(0,sum(r.get('status') not in {'reference_only','excluded_wrong_variant','outside_slot_selection'} for r in inventory)-covered)
-    return {'source_count':coverage.get('source_count'),'source_covered':covered,'source_coverage_basis':basis,
-        'source_submitted':coverage.get('submitted_source_count'),'source_started':coverage.get('submission_started_source_count'),
-        'historical_coverage':coverage.get('covered_count') if basis!='sent_attachments' else None,
-        'source_unresolved':unresolved, 'unformed':len(unformed),
-        'reference_only':sum(r.get('status')=='reference_only' for r in coverage.get('rows',[])),
-        'planned_total':len({(r.get('child'),r.get('role')) for r in [*slots,*unformed]}),
-        'total':len(slots),'done':approved,'optional_total':len(optional),
-        'optional_done':sum(s.get('final_decision')=='approved' for s in optional),
-        'receipt_waiting':sum(s.get('final_decision')=='awaiting_receipt' or (s.get('request_outcome')=='unknown' and not actionable(s) and s.get('final_decision')!='approved') for s in slots),
-        'required_done':required.get('approved_count',0),'required_total':required.get('expected_count'),
-        'optional_waiting':sum(not s.get('required_slot') and s.get('final_decision')!='approved' and not actionable(s) for s in slots),
-        'actionable':sum(actionable(s) for s in slots)}
-
-
 def status_snapshot(ledger):
+    from .release_manifest import image_progress
     from .batch_notifications import notification_configuration
     from .status import logical_task_id
     from .production_batch import production_revision,order_configuration_hold
@@ -189,13 +155,13 @@ def status_snapshot(ledger):
         item={k:row[k] for k in ('id','state','attempt','automatic_retries','elapsed','reason','package','lease_until')}
         item.update(seed_asin=spec.get('seed_asin','diagnostic'),category=spec.get('category','diagnostic'),task_type=order_type(spec),archive_available=False,
                     current_eligibility='not_checked')
-        pointer=_optional(job/'delivery/current.json',{})
+        pointer=_optional(job/'delivery/current.json',{}) if not row['isolated'] or row['package'] else {}
         revision=str(pointer.get('revision') or '')
         if re.fullmatch(r'[0-9a-f]{64}',revision) and (job/'delivery'/revision/'listing-package.zip').is_file():
             item['archive_available']=True;item['archive_revision']=pointer['revision'];item['download']='/download/'+row['id']
             # Download verifies all bytes. Polling a status page never re-hashes a large ZIP or calls storage.
         from .release_manifest import RELEASE_ARTIFACT
-        history=order_type(spec) not in BATCH_TASKS or row['state']=='superseded'
+        history=bool(row['isolated']) or order_type(spec) not in BATCH_TASKS or row['state']=='superseded'
         item['history_only']=history
         item['claimable']=source_current and not history and free_worker and not settings['paused'] and row['state'] in {'queued','retry'} and row['due']<=time.time()
         if not history and row['state'] in {'queued','retry'}:
@@ -296,7 +262,7 @@ def recover_authorized_order(ledger,row,*,preview=False):
     """Apply a standing remote retry decision to a current, bound failure."""
     settings=ledger.settings();grant=settings['policy'].get('recovery_authorization') or {}
     now=time.time()
-    if (settings['paused'] or row['state']!='exception' or row['id'] not in grant.get('jobs',[]) or
+    if (settings['paused'] or row.get('isolated') or row['state']!='exception' or row['id'] not in grant.get('jobs',[]) or
             grant.get('expires_at',0)<=now):return False
     prefix='auto-recovery:'+str(grant['id'])+':'+row['id']+':'
     with ledger.transaction() as db:
@@ -315,7 +281,8 @@ def recover_authorized_order(ledger,row,*,preview=False):
                 pending.append({**task,'child':parts[1],'slot':parts[2] if len(parts)>2 else ''})
     if not pending:return False
     view=evidence(ledger,row['id']);choices=[];seen=set()
-    for receipt in sorted(view['receipts'],key=lambda r:(r.get('submitted_at') or '',r['path']),reverse=True):
+    initial_only=grant.get('scope')=='initial_planning'
+    for receipt in sorted([] if initial_only else view['receipts'],key=lambda r:(r.get('submitted_at') or '',r['path']),reverse=True):
         owners=receipt['owners']
         relevant=[]
         for task in pending:
@@ -340,15 +307,17 @@ def recover_authorized_order(ledger,row,*,preview=False):
                     and not receipt.get('provider_error',{}).get('code','').startswith('funding_')):
                 choices.append({'action':'resolve_image','receipt':receipt['path'],
                     'receipt_sha256':receipt['sha256'],'resolution':'approve_one_resend'})
-    # Planning retains its own journal and one-replacement consumption semantics.
+    # A new order owns this decision, including an explicit opt-out. Never stack the older grant.
     from .planning_journal import journal_path,PlanningJournal
-    for child in {t['child'] for t in pending if t['owner_stage']=='brief'}:
+    legacy_plans='retry_initial_planning' not in _optional(job/'job.json',{})
+    for child in sorted({t['child'] for t in pending if legacy_plans and t['owner_stage']=='brief'}):
         journal=_optional(journal_path(job,child),{})
         roles={t['slot'] for t in pending if t['child']==child and t['owner_stage']=='brief'}
         for request_id in PlanningJournal.pending_request_ids(journal,roles):
             request=journal['requests'][request_id]
-            if request['status']=='unknown':
-                choices.append({'action':'planning_retry','child':child,'request_id':request_id})
+            if request['status']!='unknown':continue
+            if initial_only and request['kind']!='plan':continue
+            choices.append({'action':'planning_retry','child':child,'request_id':request_id})
     for choice in choices:
         decision=prefix+identity({**choice,'source_revision':settings['source_revision']})
         if decision in {d['id'] for d in decisions}:continue
@@ -360,6 +329,7 @@ def recover_authorized_order(ledger,row,*,preview=False):
                 from .planning_identity import journal_scope
                 child=choice['child']
                 planner=PlanningJournal(journal_path(job,child),child=child,scope_key=journal_scope(job,child),initialize=False)
+                if initial_only and not planner.lost_initial_plan(job,choice['request_id']):continue
                 planner.resolve_request(choice['request_id'],reason='Validate the bound planning request',preview=True)
         except (ValueError,OSError,KeyError,RuntimeError):
             continue
@@ -445,12 +415,13 @@ def _apply_action_locked(ledger,body,result_path):
             ledger.acknowledge(body['alert_id'],decision_id=decision+'/authority',reason=body['reason']);result={'status':'acknowledged','requests_sent':0}
         elif action=='cancel':
             # Stopping an idle order must not depend on readable image artifacts.
-            if order_type(json.loads(_row(ledger,key)['spec'])) not in BATCH_TASKS:raise ValueError('该任务仅供查看记录')
+            row=_row(ledger,key)
+            if row['isolated'] or order_type(json.loads(row['spec'])) not in BATCH_TASKS:raise ValueError('该任务仅供查看记录')
             ledger.cancel_order(key,decision_id=decision+'/authority',reason=body['reason'])
             result={'status':'cancelled','requests_sent':0}
         else:
             row=_row(ledger,key);job=Path(row['path'])
-            if row['state']=='superseded':raise ValueError('原订单已留档，请操作新的正式订单')
+            if row['isolated'] or row['state']=='superseded':raise ValueError('原订单已留档，请操作新的正式订单')
             view=evidence(ledger,key)
             if row['state']=='running':raise ValueError('A worker owns this order; pause and wait for settlement before changing evidence')
             if body.get('expected_snapshot')!=view['snapshot']:raise ValueError('Order evidence changed; refresh the page before deciding')
@@ -461,7 +432,7 @@ def _apply_action_locked(ledger,body,result_path):
             from .plugin import load_plugin
             plugin=load_plugin(json.loads(row['spec'])['category'])
             reason=body['reason']
-            if action in {'revise','planning_review','resolve_service','resolve_image','planning_retry','publication_refresh','download_recheck'}:
+            if action in {'revise','resolve_service','resolve_image','planning_retry','publication_refresh','download_recheck'}:
                 if body.get('acknowledge_risk') is not True:raise ValueError('Explicit acknowledgement required for this action')
             if action=='business_input':
                 from .job import update_business_inputs,_validate_business_input,load_job
@@ -479,13 +450,6 @@ def _apply_action_locked(ledger,body,result_path):
                 from .final_source_intents import record_source_intent_review
                 result=record_source_intent_review(job,child=body['child'],source_index=int(body['source_index']),role=body['role'],reason=reason,
                     expected_source_sha256=body['source_sha256'])
-            elif action=='planning_review':
-                from .visual_design_kit import preflight_planning_tasks
-                selection={k:body[k] for k in ('child','role','visual_design_kit_id')}
-                selection['revision_note']=reason
-                preflight_planning_tasks(job,plugin,[selection])
-                ledger.queue_revision(key,decision,{'authority':'planning',**selection,'reason':reason,'outcome':'pending'})
-                result={'status':'planning_revision_queued','decision_id':decision,'requests_sent':0}
             elif action=='revise':
                 from .image_tasks import read_image_tasks
                 from .image_prompt_compiler import read_image_prompts,prompt_for_task
@@ -515,21 +479,7 @@ def _apply_action_locked(ledger,body,result_path):
                     intent.update(task_fingerprint=task['task_fingerprint'],prompt_sha256=prompt['prompt_sha256'],
                                   revision_mode=mode,revision=next_candidate_revision(job,task,candidate['candidate_revision']+1,skip_existing=True),
                                   outcome='pending',status='revision_queued',upscale_artifact_confirmed=body.get('upscale_artifact_confirmed',False))
-                    if 'display_copy' in body:
-                        if mode=='publication_reprocess' or original:raise ValueError('Use the current edit candidate for a copy correction')
-                        from .image_tasks import revision_edit_task
-                        corrected=revision_edit_task(job,plugin,task,display_copy=body['display_copy'])
-                        if corrected['display_copy_contract']==task['display_copy_contract'] and mode=='full_redraw':
-                            raise ValueError('The selected copy already matches the original full-redraw instructions')
-                        intent['display_copy']=body['display_copy']
-                    elif original:intent.update(original_candidate=original,redraw_source_sha256=task['source_sha256'])
-                    elif mode!='publication_reprocess' and task['role'].split('_',1)[0] in {'func','size'}:
-                        from .candidate_state import _manifest_path
-                        from .visual_design_kit import _read_previous
-                        parent=_manifest_path(job,{**task,'task_fingerprint':Path(candidate['candidate_path']).name.split('.')[0]},candidate['candidate_revision'])
-                        kit=_read_previous(job,plugin.category_id)[task['child']]
-                        intent.update(authority='planning',visual_design_kit_id=kit['visual_design_kit_id'],revision_note=reason,
-                                      planned_parent={'path':str(parent.relative_to(job)),'sha256':file_sha256(parent)})
+                    if original:intent.update(original_candidate=original,redraw_source_sha256=task['source_sha256'])
                     ledger.queue_revision(key,decision,intent)
                 result={'status':'revision_queued','decision_id':decision,'requests_sent':0}
             elif action in {'resolve_service','resolve_image'}:
@@ -562,7 +512,7 @@ def _apply_action_locked(ledger,body,result_path):
                 ledger.publication_refresh(key,decision_id=decision+'/authority',reason=reason)
                 result={'status':'queued_publish_and_template_only','requests_sent':0}
             else:raise ValueError('Unsupported authority action')
-            if action not in {'revise','planning_review'}:
+            if action not in {'revise'}:
                 result={**result,'queued':_resume_decided_work(ledger,row,body)}
             result={'status':'applied' ,'owner_result':result,'requests_sent':0,'note':'Resident dispatcher may resume within the original order limits'}
         return _finish_action(ledger,body,result_path,result)
@@ -596,7 +546,7 @@ def make_server(path, *, port=8766):
                 elif route.path=='/api/status':self.respond(status_snapshot(ledger))
                 elif route.path=='/healthz':
                     from .production_batch import production_revision,order_configuration_hold
-                    settings=ledger.settings();now=time.time();rows=ledger.rows()
+                    settings=ledger.settings();now=time.time();rows=ledger.rows(active_only=True)
                     dispatcher=getattr(self.server,'dispatcher_thread',None)
                     notifier=getattr(dispatcher,'notification_thread',None) if dispatcher else getattr(self.server,'notification_thread',None)
                     reasons=[]
@@ -606,7 +556,7 @@ def make_server(path, *, port=8766):
                     from .batch_notifications import notification_configuration
                     if notification_configuration()[2]:reasons.append(notification_configuration()[2])
                     if any(r['state']=='running' and r['lease_until']<now-15 for r in rows):reasons.append('expired_worker_unsettled')
-                    if any(not r['ack'] and (delivery:=json.loads(r['delivery'] or '{}')).get('status')!='delivered' and delivery.get('attempt',0)>=5 for r in ledger.alerts()):reasons.append('notification_delivery_exhausted')
+                    if any(not r['ack'] and (delivery:=json.loads(r['delivery'] or '{}')).get('status')!='delivered' and delivery.get('attempt',0)>=5 for r in ledger.alerts(active_only=True)):reasons.append('notification_delivery_exhausted')
                     waiting=sorted(r['id'] for r in rows if r['state'] in {'queued','retry'} and r['due']<=now
                                    and order_type(spec:=json.loads(r['spec'])) in BATCH_TASKS and not order_configuration_hold(spec,r['path']))
                     signature=(tuple(waiting),max((r['started'] or 0 for r in rows),default=0))

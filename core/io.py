@@ -87,7 +87,7 @@ def read_jsonl(path: str | Path) -> list[Any]:
     return rows
 
 
-def read_image_inventory(path, validate, *, category_id='', children=None, task_keys=None):
+def read_image_inventory(path, validate, *, category_id='', children=None, task_keys=None, child_role=None):
     rows, issues, seen = {}, [], set()
     for line_no, line in enumerate(_read_artifact_text(Path(path),binary=True).splitlines(), 1):
         if not line.strip():
@@ -95,9 +95,11 @@ def read_image_inventory(path, validate, *, category_id='', children=None, task_
         key = None
         try:
             row = json.loads(line.decode('utf-8-sig'))
-            if not isinstance(row, dict) or not all(isinstance(row.get(f), str) and row[f] for f in ('child','role')):
+            child = row.get('child') if isinstance(row, dict) else None
+            role = child_role or (row.get('role') if isinstance(row, dict) else None)
+            if not isinstance(child, str) or not child or not isinstance(role, str) or not role:
                 raise ValueError('Missing image slot identity')
-            key = row['child'], row['role']
+            key = child, role
             if children is not None and key[0] not in children or task_keys is not None and key not in task_keys:
                 continue
             if key in seen:
@@ -107,8 +109,10 @@ def read_image_inventory(path, validate, *, category_id='', children=None, task_
                 raise ValueError('Image slot category differs from the active plugin')
             validate(row)
             rows[key] = row
-        except (ValueError, RuntimeError, KeyError, TypeError, AttributeError, IndexError) as exc:
-            if local_read_issue(exc):
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError, IndexError) as exc:
+            # A kit also reads its child's original receipt. A missing local
+            # receipt belongs to that child, unlike a failed read of the file above.
+            if local_read_issue(exc) and not (child_role and key):
                 raise OSError(local_read_issue(exc)) from exc
             rows.pop(key, None)
             issues.append({'artifact': Path(path).name, 'line': line_no, 'child': key[0] if key else '',

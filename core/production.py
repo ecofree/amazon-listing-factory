@@ -63,7 +63,6 @@ class JobRunRequest:
     child_ids: tuple[str, ...] = ()
     image_roles: tuple[str, ...] = ()
     generation_tasks: tuple[dict[str, str], ...] | None = None
-    planning_tasks: tuple[dict[str, str], ...] | None = None
     all_generation_tasks: bool = False
     brand_brief_path: str = ""
     upload: bool = False
@@ -211,6 +210,7 @@ def _run_work_units(request: JobRunRequest) -> dict[str, Any]:
     dispatched = set()
     folder = export_family_folder(request.job_dir, family['family'])
     def generate_ready(manifest, required):
+        from .release_manifest import image_actionable
         slots = []
         changes_candidates = False
         state = load_status(request.job_dir).get('tasks', {})
@@ -219,7 +219,7 @@ def _run_work_units(request: JobRunRequest) -> dict[str, Any]:
             if child not in goal or slot in dispatched or bool(row.get('required_slot')) != required or row.get('formation_status') == 'blocked':
                 continue
             delivery = state.get(logical_task_id('generate',child=child,role=role), {})
-            if row['final_decision'] in {'awaiting_generation','recover_local','switch_provider'} or (row.get('candidate_sha256')
+            if image_actionable(row) or (row.get('candidate_sha256')
                     and not local_delivery_current(request.job_dir, folder, row, delivery)):
                 slots.append(slot)
                 changes_candidates |= not bool(row.get('candidate_sha256'))
@@ -326,11 +326,6 @@ def _run_job_locked(request: JobRunRequest, stages: Iterable[str] | None = None)
         raise ProductionPipelineError('Debug task selection requires generate-only execution without production or brand-brief changes')
     if request.all_generation_tasks and ('generate' not in selected or request.generation_tasks is not None):
         raise ProductionPipelineError('--all-generation-tasks requires generation without a task selection')
-    if request.planning_tasks is not None:
-        if request.production or selected!=['brief'] or request.brand_brief_path or request.child_ids or request.limit:
-            raise ProductionPipelineError('Planning selection requires brief-only execution without changing shared inputs or RunScope')
-        from .visual_design_kit import preflight_planning_tasks
-        preflight_planning_tasks(request.job_dir,request.plugin,request.planning_tasks)
     if request.production and not request.upload and _production_upload_required(selected):
         raise ProductionPipelineError("Production requires --upload")
     if request.production and request.limit:
@@ -480,7 +475,7 @@ def _run_job_locked(request: JobRunRequest, stages: Iterable[str] | None = None)
                     request = replace(request, template_mode="draft")
                     submit_ready_template = False
                     draft_template_requested = True
-            if stage=='brief' and not request.work_roles and not request.planning_tasks:
+            if stage=='brief' and not request.work_roles:
                 from .final_source_intents import FINAL_SOURCE_INTENT_ARTIFACT, reconcile_ocr_results
                 from .run_scope import read_run_scope
                 if (request.job_dir/'reports'/FINAL_SOURCE_INTENT_ARTIFACT).is_file():
@@ -798,14 +793,14 @@ def _run_stage(stage: str, *, request: JobRunRequest, attempt_id: str = "", rele
             read_visual_design_kits,
             visual_design_kits_current,
         )
+        from .run_scope import execution_children
         design_kits = (
-            read_visual_design_kits(job, plugin=plugin)
-            if not request.work_children and not request.planning_tasks and visual_design_kits_current(job, plugin, config_path=request.config_path)
+            read_visual_design_kits(job, plugin=plugin,children=execution_children(job,()))
+            if not request.work_children and visual_design_kits_current(job, plugin)
             else build_visual_design_kits(
-                planning_tasks=request.planning_tasks,work_children=request.work_children,required_only=request.required_only,work_roles=request.work_roles,
+                work_children=request.work_children,
                 job_dir=job,
                 plugin=plugin,
-                config_path=request.config_path,
                 workers=request.workers,
                 deadline_monotonic=request.deadline_monotonic,
             )
@@ -814,7 +809,8 @@ def _run_stage(stage: str, *, request: JobRunRequest, attempt_id: str = "", rele
             if not design_kits.get('failures'):
                 raise ProductionPipelineError('Visual planning produced no current child plan')
             return {'tasks': [], 'failures': design_kits['failures']}
-        if not request.work_children and image_tasks_current(job, plugin, limit=0, include_optional=True):
+        ready_children=tuple(design_kits['children']) if design_kits.get('failures') else request.work_children
+        if not ready_children and image_tasks_current(job, plugin, limit=0, include_optional=True):
             image_tasks = read_image_tasks(job, category_id=plugin.category_id)
             image_tasks["reused"] = True
         else:
@@ -822,16 +818,16 @@ def _run_stage(stage: str, *, request: JobRunRequest, attempt_id: str = "", rele
                 job_dir=job,
                 plugin=plugin,
                 workers=request.workers,
-                include_optional=True,work_children=request.work_children,
+                include_optional=True,work_children=ready_children,
             )
-        if not request.work_children and image_prompts_current(job, plugin):
+        if not ready_children and image_prompts_current(job, plugin):
             image_prompts = read_image_prompts(job, category_id=plugin.category_id)
             image_prompts["failures"] = prompt_formation_failures(
                 image_prompts.get("prompts") or [], image_tasks.get("tasks") or [],
             )
             image_prompts["reused"] = True
         else:
-            image_prompts = build_image_prompts(job_dir=job, plugin=plugin,work_children=request.work_children)
+            image_prompts = build_image_prompts(job_dir=job, plugin=plugin,work_children=ready_children)
         formed_tasks = [
             {
                 "logical_task_id": logical_task_id("brief", child=str(child), role="design_kit"),
@@ -863,7 +859,7 @@ def _run_stage(stage: str, *, request: JobRunRequest, attempt_id: str = "", rele
             "image_prompts": image_prompts,
             "subtask_diagnostics": {
                 "visual_design": {
-                    "ready_children": sorted(key for key, kit in (design_kits.get("children") or {}).items() if kit.get('image_briefs') and all(row['status'] == 'ready' for row in kit['image_briefs'])),
+                    "ready_children": sorted(key for key, kit in (design_kits.get("children") or {}).items() if kit.get('output_inventory')),
                     "failure_count": len(design_kits.get("failures") or []),
                 },
                 "image_task": {
@@ -1023,23 +1019,6 @@ def _stage_has_usable_output(stage: str, result: Any) -> bool:
     return True
 
 
-def _stage_failure_summary(prefix: str, failures: list[dict[str, Any]]) -> str:
-    samples: list[str] = []
-    for row in failures[:3]:
-        task = row.get("task") if isinstance(row.get("task"), dict) else row
-        label = "/".join(
-            part for part in (
-                str(task.get("child") or task.get("logical_task_id") or ""),
-                str(task.get("role") or task.get("source_index") or ""),
-            )
-            if part
-        )
-        error = str(row.get("error") or row.get("message") or row.get("status") or "failed")
-        samples.append(f"{label}: {error}" if label else error)
-    suffix = "; ".join(samples)
-    return f"{prefix}: {suffix}" if suffix else prefix
-
-
 def _error_details(exc: Exception) -> dict[str, Any]:
     details = dict(getattr(exc, "details", {}) or {})
     if getattr(exc,'reason_code',None):details['reason_code']=exc.reason_code
@@ -1148,7 +1127,6 @@ def _stage_input_revision(stage: str, request: JobRunRequest) -> str:
         }
         payload["required_role_policy_id"] = required_role_policy(request.plugin).policy_id
         payload["category_image_policy_id"] = image_policy["policy_id"]
-        payload['planning_tasks']=request.planning_tasks
     elif stage == "generate":
         from .image_generation import image_generation_policy_versions
         from .image_prompt_compiler import IMAGE_PROMPT_ARTIFACT
@@ -1583,7 +1561,6 @@ def _run_environment(request: JobRunRequest, selected: list[str]) -> dict[str, A
         'stages': list(selected),
         'scope': {'child_ids': list(request.child_ids),
                   'generation_tasks':None if request.generation_tasks is None else list(request.generation_tasks),
-                  'planning_tasks':None if request.planning_tasks is None else list(request.planning_tasks),
                   'all_generation_tasks':request.all_generation_tasks,
                   'generation_selection_sha256': generation_scope(request.generation_tasks)['selection_sha256'],
                   'limit': request.limit, 'workers': request.workers,
@@ -1617,7 +1594,7 @@ def _run_environment(request: JobRunRequest, selected: list[str]) -> dict[str, A
                 'AMAZON_FACTORY_VISUAL_PLANNER_ATTEMPTS', 'AMAZON_FACTORY_VISUAL_PLANNER_TIMEOUT_SECONDS',
                 'AMAZON_FACTORY_VISUAL_PLANNER_MAX_MODELS', 'AMAZON_FACTORY_IMAGEGEN_MODE',
                 'AMAZON_FACTORY_IMAGEGEN_ROLE_DEADLINE_SECONDS',
-                'AMAZON_FACTORY_IMAGEGEN_RETRY_DELAY_SECONDS', 'AMAZON_FACTORY_IMAGEGEN_QUEUE_STALL_SECONDS')
+                'AMAZON_FACTORY_IMAGEGEN_QUEUE_STALL_SECONDS')
         result['configured_limits'] = {key: os.environ[key] for key in keys if key in os.environ}
         from .image_generation import image_generation_policy_versions, _generation_execution_revision
         from .image_provider_routing import provider_order

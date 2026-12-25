@@ -22,7 +22,8 @@ def verify_native_and_transport(test):
     from core.imagegen_artifacts import assert_native_image, assert_image_output, normalize_native_image
     from core.image_provider_common import CandidateCommitError, ImageOutputRejected
     good = native_bytes()
-    test.assertEqual([1024, 1024], assert_native_image(good)['size'])
+    for side in (768,1024,1254,2048):
+        test.assertEqual([side,side],assert_native_image(native_bytes((side,side)))['size'])
     for data in (native_bytes((2, 2)), native_bytes((1024, 1000))):
         with test.assertRaises(CandidateCommitError):
             assert_native_image(data)
@@ -130,7 +131,7 @@ def verify_rejection_disposition(test):
         receipt = begin_response(response_directory(task), provider='fixture', audit=audit)
         submit_response(receipt, audit)
         save_response(receipt, native_bytes((2,2)), audit)
-        with patch('core.image_generation_executor.generate_with_provider_retries') as remote, patch(
+        with patch('core.image_generation_executor.send_provider_request') as remote, patch(
                 'core.image_generation_executor.reserve_image'), patch('core.image_generation_executor.release_image'):
             saved = generate_one(task, plugin=None)
             with test.assertRaises(CandidateCommitError):
@@ -229,182 +230,3 @@ def verify_rejection_disposition(test):
                 result = resolve_response(job, receipt.relative_to(job).as_posix(), action='approve_one_resend', reason='Explicit fixture disposition')
                 test.assertEqual(0, result['requests_sent'])
                 test.assertEqual(1, response_submission_metrics(job)['image_provider_submission_count'])
-
-
-def verify_instance_projection(test, job, source, compiled, kit, plugin):
-    from copy import deepcopy
-    from core.image_reference_context import resolve_edit_references
-    from core.image_prompt_compiler import compile_task_prompt
-    from core.image_tasks import _form_task, _task_fingerprint
-    from core.required_role_policy import compiled_image_policy
-    scene = deepcopy(compiled); scene['role']='scene'
-    source = deepcopy(source)
-    source['observation']['objects'].extend([
-        dict(object_id='unselected_back',kind='same product',state='behind the selected unit',
-             sale_membership='product',visibility='visible',membership_evidence=[]),
-        dict(object_id='included_anchor',kind='installation anchor',state='detail view',
-             sale_membership='included_accessory',visibility='visible',membership_evidence=[])])
-    edit = {'create': 'Edit attachment 1 directly.', 'replace': [], 'preserve': []}
-    resolve_edit_references(scene, [source], job=job,measurements={}, child='B1', edit_contract=edit)
-    selection = edit['create'].split('\n',1)[1]
-    owner = scene['retained_object_ids'][0]
-    test.assertIn(owner, selection)
-    test.assertIn('exactly 1 selected source-visible', selection)
-    test.assertIn('unselected_back',selection)
-    test.assertNotIn('included_anchor',selection)
-    scene_kit = {**kit, 'image_briefs': [scene], 'source_references': [source]}
-    task = _form_task(job=job, plugin=plugin, child={'asin':'B1'}, spec={'role':'scene', 'source':source},
-        design_kit=scene_kit, image_policy=compiled_image_policy(plugin), product_type='BED_FRAME')
-    test.assertEqual('ready', task['formation_status'])
-    test.assertIn(selection, task['edit_contract']['create'])
-    ordinary = compile_task_prompt(task=task)
-    target,reference=ordinary.split('[REFERENCE]',1)
-    test.assertNotIn('Remove these unselected primary instances:',target)
-    test.assertIn('unselected_back',reference.split('[STYLE]',1)[0])
-    # Targeted repair must not project original-source windows into candidate coordinates.
-    prompt = compile_task_prompt(task=task, targeted_edit=True)
-    test.assertNotIn('normalized windows', prompt)
-    from tests.current_image_contract_fixture import current_image_task
-    previous='Align each caption with its zone and use fine #545950 leaders where needed to the bag rather than the tilt-out panel.'
-    task['image_direction']['visual_goal']=previous
-    saved_note='Arrange the whole cabinet with four unframed actual detail photographs and adjacent labels.'
-    combined=compile_task_prompt(task=task,revision_goal=saved_note)
-    test.assertIn(saved_note,combined)
-    test.assertNotIn('Align each caption with its zone',combined)
-    test.assertNotIn('use fine #545950 leaders',combined)
-    from core.image_provider_transport import eligible_imagegen_providers
-    from unittest.mock import patch
-    with patch('core.image_provider_transport.provider_prompt_max_chars',side_effect={'short':len(combined)-1,'long':len(combined)}.__getitem__):
-        test.assertEqual(['long'],eligible_imagegen_providers(combined,['short','long']))
-    for role in ('main', 'scene', 'func', 'size'):
-        repair = current_image_task(role)
-        original = {**repair['generation_references'][0], 'kind': 'product_evidence'}
-        candidate = {**original, 'kind': 'edit_base', 'source_id': 'candidate_0', 'sha256': 'c'*64, 'path': 'candidate.png'}
-        repair['generation_references'] = [candidate, original]
-        repair['edit_base_sha256'] = candidate['sha256']
-        if role == 'func':
-            repair['display_copy_contract']['bindings'][1]['target'] = dict(
-                source_id=original['source_id'], feature_id=original['visible_evidence'][0]['feature_id'])
-        if role == 'size':
-            repair['measurement_authority']['measurement_groups'] = [dict(id='width', source_id=original['source_id'],
-                measured_part='cabinet', axis='width', render_text='24 in', evidence_type='dimension')]
-        before = deepcopy(repair)
-        reason = 'Correct only the selected defect, including its necessary text or graphic change.'
-        complete = compile_task_prompt(task=repair,targeted_edit=True,revision_goal=reason)
-        test.assertEqual(before, repair)
-        test.assertIn(reason, complete)
-        test.assertNotIn('Use a different person in different clothing',complete)
-        test.assertNotIn('Use the planned changes within these editable areas',complete)
-        test.assertIn('Keep the current people, clothing, reflections',complete)
-        test.assertIn('Attachment 1: edit_base (candidate_0)', complete)
-        test.assertIn('Attachment 2: product_evidence (source_00)', complete)
-        test.assertIn('color=soft white; sold quantity=1', complete)
-        # Inspect the whole request, not only the repair introduction: no other
-        # section may invite global redesign or re-render all candidate copy.
-        test.assertNotRegex(complete, r'Design [^.]*freely|Remove or replace all other source|Use a (?:plain )?technical canvas|Present the complete sold product|Render only the authored strings')
-        style = complete.split('[STYLE]\n', 1)[1].split('[TEXT]\n', 1)[0]
-        test.assertIn('except where the requested correction explicitly requires a change', style)
-        test.assertIn('constrain that correction', style)
-        test.assertIn('do not re-render unaffected text', complete)
-        test.assertIn('Do not automatically reuse source coordinates on the candidate', complete)
-        test.assertIn('restoration target only when the correction explicitly requests it', complete)
-        test.assertIn('changes explicitly required by the requested correction' if role not in {'func','size'} else 'Keep each correct label with its', complete)
-        test.assertNotIn('Original-source coordinates do not apply', complete)
-        test.assertNotIn('Supplementary facts or depicted details only', complete)
-        if role in {'func', 'size'}:
-            test.assertIn('text_color = #303634', style)
-            test.assertIn('Keep photographs and captions outside the requested change intact.', style)
-        if role == 'func':
-            test.assertIn('<RENDERABLE_TEXT>\nFlexible Shelf Storage\nAdjustable Shelf\nOpen Storage Access\n</RENDERABLE_TEXT>', complete)
-            test.assertIn('Keep unaffected candidate labels in place', complete)
-        if role == 'size':
-            test.assertIn('cabinet / width: 24 in', complete)
-    from tests.current_image_contract_fixture import current_product_feature
-    function = current_image_task('func')
-    reference = function['generation_references'][0]
-    reference['visible_evidence'].append(current_product_feature(feature='surface_finish'))
-    feature_facts = ['Left demonstration is cropped at the canopy; the right view shows the complete tree.',
-                     'Step 1 shows the spike cap separated from the disk by a visible gap.']
-    reference['visible_evidence'][0]['physical_facts'] = feature_facts + ['Unselected source nine-row mode table and green capsule layout']
-    function['display_copy_contract']['bindings'][0]['target'] = dict(source_id='source_00', feature_id='frame_support')
-    for binding, feature_id in zip(function['display_copy_contract']['bindings'][1:], ('frame_support', 'surface_finish')):
-        binding['target'] = dict(source_id='source_00', feature_id=feature_id)
-    function['display_copy_contract']['bindings'][0]['evidence_ids']=['physical:source_00:frame_support:0']
-    function['display_copy_contract']['bindings'][1]['evidence_ids']=['physical:source_00:frame_support:1']
-    without_windows = compile_task_prompt(task=function)
-    test.assertIn('Move or scale each intact product view in the planned layout.', without_windows)
-    test.assertIn('Keep the visible part count and placement', without_windows)
-    test.assertIn('Keep measured endpoints', without_windows)
-    test.assertNotIn('Unselected source nine-row mode table', without_windows)
-    text = without_windows.split('[TEXT]\n', 1)[1].split('[OUTPUT]', 1)[0]
-    bindings = without_windows.split('[REFERENCE]\n', 1)[1].split('[STYLE]', 1)[0]
-    test.assertNotIn('F1: attachment', text)
-    test.assertIn('F1: attachment 1 (source_00), object frame, feature frame_support.', bindings)
-    test.assertIn('[1,"F1",[0]]', bindings)
-    test.assertIn('[2,"F1",[1]]', bindings)
-    for fact in feature_facts:
-        test.assertEqual(1, bindings.count(fact), 'Each caption must retain only its selected physical fact')
-        test.assertNotIn(fact, text.split('<RENDERABLE_TEXT>', 1)[1])
-    for environment in ('graphic_canvas', 'source_setting', 'designed_environment'):
-        scoped = deepcopy(function); scoped['image_direction']['environment_mode'] = environment
-        prompt = compile_task_prompt(task=scoped)
-        style = prompt.split('[STYLE]\n', 1)[1].split('[TEXT]\n', 1)[0]
-        test.assertEqual(environment == 'graphic_canvas', 'complete indoor/outdoor setting' in style)
-        if environment == 'graphic_canvas':
-            test.assertIn('planned action with physical evidence in REFERENCE, not future use', style)
-        test.assertEqual(text, prompt.split('[TEXT]\n', 1)[1].split('[OUTPUT]', 1)[0])
-    # The planner chooses presentation; physical copy bindings remain factual.
-    original_direction = deepcopy(function['image_direction'])
-    function['image_direction']['visual_goal'] = 'Keep both existing detail views; place nearby captions without leaders or a new inset.'
-    function['image_direction']['presentation']['state'] = 'An exposed spike remains attached to the trunk, not inserted into soil.'
-    unchanged = deepcopy(function)
-    prompt = compile_task_prompt(task=function)
-    test.assertEqual(unchanged, function)
-    test.assertIn('Keep both existing detail views',prompt)
-    unbound = deepcopy(function)
-    for binding in unbound['display_copy_contract']['bindings']:
-        binding['target'] = None
-    unbound['image_direction']['visual_goal'] = 'Use fine #545950 leaders where needed. Keep the demonstrated bend.'
-    unbound['image_direction']['presentation']['state'] = 'Source upper-right inset: two hands flex the branch.'
-    edited = compile_task_prompt(task=unbound)
-    test.assertNotIn('Use fine #545950 leaders', edited)
-    test.assertNotIn('upper-right inset:', edited)
-    test.assertIn('two hands flex the branch', edited)
-    test.assertIn('without a caption leader', edited)
-    from core.image_tasks import _edit_contract
-    extra=current_image_task('main');extra['role']='main_02'
-    extra['edit_contract']={**extra['edit_contract'],'create':_edit_contract(extra['role'],extra['measurement_authority'],extra['category_image_policy'])['create']}
-    test.assertIn('supplementary',compile_task_prompt(task=extra))
-    test.assertNotIn('one square Amazon US main image',compile_task_prompt(task=extra))
-    extra['category_image_policy'].update(main_image_policy='product_first_lifestyle',role_specific_rules={'main':['Show the product in a furnished room.']})
-    extra['image_direction'].update(environment_mode='graphic_canvas',visual_goal='Show the bare frame as a secondary identification view on white.')
-    extra['edit_contract']=_edit_contract(extra['role'],extra['measurement_authority'],extra['category_image_policy'],environment_mode='graphic_canvas')
-    issued=compile_task_prompt(task=extra)
-    test.assertIn('on the planned graphic canvas',issued)
-    test.assertNotIn('in a furnished room',issued)
-    test.assertNotIn('Redesign non-sold surroundings and staging',issued)
-    extra['image_direction']['environment_mode']='designed_environment'
-    room=_edit_contract('main',extra['measurement_authority'],extra['category_image_policy'],environment_mode='designed_environment')
-    test.assertIn('in a furnished room',compile_task_prompt(task={**extra,'role':'main','edit_contract':room}))
-    role, reference = prompt.split('[REFERENCE]',1)
-    test.assertIn('Source-visible product state/action: ' + function['image_direction']['presentation']['state'], reference.split('[STYLE]',1)[0])
-    test.assertNotIn('Source-visible product state/action:',role)
-    test.assertIn('Keep both existing detail views',role)
-    test.assertNotIn('Target product state/use:', prompt)
-    test.assertIn('visible part without a connector', prompt)
-    function['image_direction']['visual_goal'] = 'Show the evidenced soil installation; use a leader on the visible spike collar.'
-    function['image_direction']['presentation']['state'] = 'The demonstrated spike is inserted into the local soil cross-section.'
-    test.assertIn(function['image_direction']['presentation']['state'], compile_task_prompt(task=function))
-    function['display_copy_contract']['bindings'][-1]['target']=None
-    mixed=compile_task_prompt(task=function)
-    test.assertIn('Show the evidenced soil installation',mixed)
-    test.assertNotIn('use a leader on',mixed)
-    test.assertIn('without a caption leader',mixed)
-    function['image_direction'] = original_direction
-    changed=deepcopy(task);changed['edit_contract']['product_selection']['selected']=[]
-    test.assertNotEqual(task['task_fingerprint'], _task_fingerprint(changed))
-    scene['image_direction']['presentation']['scope']='detail_only'
-    edit={'create': 'Edit attachment 1 directly.', 'replace': [], 'preserve': []}
-    resolve_edit_references(scene,[source],job=job,measurements={},child='B1',edit_contract=edit)
-    test.assertNotIn('exactly 1', edit['create'])
-    test.assertNotIn('unselected_back',edit['create'])

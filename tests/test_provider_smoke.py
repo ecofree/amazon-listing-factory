@@ -143,7 +143,7 @@ class ProviderSmokeTests(unittest.TestCase):
             "scope": "image_generation",
             "api_type": "openai_images_edit",
             "base_url": "https://images.fixture.invalid/v1",
-            "api_key": "test-key",
+            "key_env": "KRIORA_FIXED_API_KEY",
             "model": "gpt-image-2",
             "prompt_max_chars": 8000,
             'allowed_roles': ['main','scene','func','size'],
@@ -163,7 +163,7 @@ class ProviderSmokeTests(unittest.TestCase):
             submit_response(receipt,audit);save_response(receipt,data,audit)
             return receipt
         with (
-            patch.dict("os.environ", {"AMAZON_FACTORY_API_REGISTRY": json.dumps(registry)}, clear=False),
+            patch.dict("os.environ", {"AMAZON_FACTORY_API_REGISTRY": json.dumps(registry), "KRIORA_FIXED_API_KEY":"test-key"}, clear=False),
             patch("core.image_provider_routing._generate_with_provider_deadline", side_effect=diagnostic_transport) as generate,
         ):
             result = provider_smoke.smoke_registry_provider("fixture_gpt_image_2", scope="image_generation")
@@ -204,7 +204,7 @@ class ProviderSmokeTests(unittest.TestCase):
         audit.update(attempt_id=receipt.stem,receipt_path=str(receipt))
         response = MagicMock(headers={}, status=200)
         response.read.side_effect = io.BytesIO(json.dumps({'data': [{'b64_json': base64.b64encode(data).decode()}]}).encode()).read
-        with patch.dict(os.environ, {'AMAZON_FACTORY_API_REGISTRY': json.dumps(registry)}, clear=False), patch(
+        with patch.dict(os.environ, {'AMAZON_FACTORY_API_REGISTRY': json.dumps(registry),'KRIORA_FIXED_API_KEY':'test-key'}, clear=False), patch(
                 'core.image_provider_transport.urllib.request.urlopen') as send:
             send.return_value.__enter__.return_value = response
             self.assertEqual(data, transport.generate_with_registry_image_provider(provider_name='fixture_gpt_image_2',

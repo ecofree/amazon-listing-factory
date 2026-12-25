@@ -49,7 +49,7 @@ def verify_exact_candidate_finalization(test, job, task, manifest):
     from tests.publication_resize_fixture import fixture_processing
     with patch('core.candidate_state.upscale_for_publication', side_effect=lambda value, **_: (value, fixture_processing(value))), patch(
             'core.image_generation_executor.reserve_image'), patch('core.image_generation_executor.release_image'), patch(
-            'core.image_generation_executor.generate_with_provider_retries') as remote:
+            'core.image_generation_executor.send_provider_request') as remote:
         ready = generate_one(runtime, plugin=None)
         with patch('core.image_generation_executor.finish_response', side_effect=OSError('interrupted after candidate commit')):
             with test.assertRaises(CandidateCommitError):
@@ -116,7 +116,7 @@ def verify_paid_response_recovery(test):
         test.assertEqual('received', saved['status'])
         test.assertEqual(metadata['raw_sha256'], saved['raw_sha256'])
 
-        with patch('core.image_generation_executor.generate_with_provider_retries') as remote, patch(
+        with patch('core.image_generation_executor.send_provider_request') as remote, patch(
                 'core.candidate_state.current_candidate', return_value={}), patch(
                 'core.image_generation_executor.commit_candidate_output', side_effect=MemoryError('local OOM')):
             ready = generate_one(task, plugin=None)
@@ -130,7 +130,7 @@ def verify_paid_response_recovery(test):
             with test.assertRaises(ProviderQueueUnavailable):
                 finalize_candidate(ready, plugin=None)
             test.assertTrue(Path(saved['raw_path']).exists())
-        with patch('core.image_generation_executor.generate_with_provider_retries') as remote, patch(
+        with patch('core.image_generation_executor.send_provider_request') as remote, patch(
                 'core.candidate_state.current_candidate', return_value={}), patch(
                 'core.image_generation_executor.commit_candidate_output',
                 side_effect=lambda job, current, data: Path(current['output_path']).write_bytes(data)):
@@ -140,8 +140,13 @@ def verify_paid_response_recovery(test):
             remote.assert_not_called()
         test.assertEqual(source.read_bytes(), Path(saved['raw_path']).read_bytes())
         test.assertEqual('finalized', read_json(receipt)['status'])
-        unknown = begin_response(response_directory(task), provider='fixture', audit={'response_binding': response_binding(task)})
-        write_json(unknown, {**read_json(receipt), 'status': 'submitted'})
+        with test.assertRaises(CandidateCommitError):
+            begin_response(response_directory(task), provider='fixture', audit={'response_binding': response_binding(task)})
+        task = {**task, 'candidate_revision': 1}
+        audit = {'response_binding': response_binding(task), 'logical_task_id': task['logical_task_id']}
+        unknown = begin_response(response_directory(task), provider='fixture', audit=audit)
+        from core.image_response import submit_response
+        submit_response(unknown, audit)
         with test.assertRaises(ProviderTransportError):
             generate_one(task, plugin=None)
         other = {**task, 'logical_task_id': 'generate:B2:main'}
@@ -224,14 +229,18 @@ def verify_interrupted_response_recovery(test):
         source = root / 'source.png'
         Image.new('RGB', (32, 32), 'white').save(source)
         spec = SimpleNamespace(api_type='openai_images_edit', model='fixture', url='https://fixture.invalid/v1/images/edits')
-        for partial in (True, False):
+        write_json(root/'job.json',{'image_generation_retries':1})
+        for partial in (True, 'read_timeout', False):
             task = {'job_dir': tmp, 'logical_task_id': f'generate:B1:{partial}', 'task_fingerprint': str(partial)}
             receipt = begin_response(response_directory(task), provider='fixture', audit={'response_binding': response_binding(task)})
             response = MagicMock()
             response.__enter__.return_value = response
             response.headers = {'x-request-id': 'remote-known-id'}
             from io import BytesIO
-            response.read.side_effect = IncompleteRead(b'partial-image', 100) if partial else BytesIO(b'{"data":[{"url":"https://fixture.invalid/paid-image.png"}]}').read
+            if partial=='read_timeout':
+                response.read.side_effect=[b'partial-image',TimeoutError('late body')]
+            else:
+                response.read.side_effect = IncompleteRead(b'partial-image', 100) if partial else BytesIO(b'{"data":[{"url":"https://fixture.invalid/paid-image.png"}]}').read
             def request(**kwargs):
                 return transport._generate_with_openai_images_edit(provider_name='fixture', image_inputs=kwargs['image_inputs'],
                     prompt='fixture', request_audit=kwargs['request_audit'], transport_observer=kwargs['transport_observer'],
@@ -256,7 +265,7 @@ def verify_interrupted_response_recovery(test):
             test.assertEqual(1, post.call_count)
             if partial:
                 test.assertTrue(outcome['ambiguous'])
-                test.assertTrue(receipt.with_suffix('.partial').exists())
+                test.assertEqual(b'partial-image',receipt.with_suffix('.partial').read_bytes())
                 with test.assertRaises(ProviderTransportError):
                     recover_response(task)
             else:
@@ -345,8 +354,8 @@ def verify_local_retry_in_same_run(test):
                                           reason='Repeat the source edit', revision_mode='full_redraw')
         request = generation._execute.call_args.args[0][0]
         test.assertEqual('full_redraw', request['revision_mode'])
-        test.assertIn('Requested change: Repeat the source edit', request['prompt'])
-        test.assertIn('Attachment 1: edit_base',request['prompt'])
+        test.assertIn('Requested revision: Repeat the source edit', request['prompt'])
+        test.assertIn('Edit the attached original',request['prompt'])
         test.assertNotIn('SOURCE EDIT REPLACEMENT REQUEST',request['prompt'])
         test.assertNotIn('FULL-REDRAW', request['prompt'])
         test.assertNotIn('Redraw a complete candidate', request['prompt'])
@@ -429,16 +438,20 @@ def verify_safe_transport_retry(test):
         transport._raise_image_rejection('fixture', '{"error":{"code":"upstream_admission_unavailable"}}',503,request_audit={'upstream_task_id':'job-1'})
     test.assertTrue(accepted.exception.ambiguous)
     for code, kind in (('model_not_found', ProviderConfigurationError), ('no_available_channel', ProviderTransportError),
-                       ('unknown_gateway_error', ProviderTransportError)):
+                       ('unknown_gateway_error', ProviderTransportError),('timeout',ProviderTransportError),
+                       ('accepted',ProviderTransportError)):
         with TemporaryDirectory() as tmp:
-            task = {'job_dir': tmp, 'logical_task_id': 'generate:B1:func', 'prompt': 'fixture'}
-            receipt = begin_response(response_directory(task), provider='fixture', audit={'response_binding': response_binding(task)})
+            task = {'job_dir': tmp, 'logical_task_id': 'generate:B1:func', 'prompt': 'fixture',
+                    'task_fingerprint':'a'*64,'candidate_revision':0,'output_dir':'images','child':'B1','role':'func'}
+            receipt = begin_response(response_directory(task), provider='fixture', audit={
+                'response_binding': response_binding(task),'logical_task_id':task['logical_task_id']})
             response = MagicMock()
             response.__enter__.return_value = response
             response.headers = {'x-request-id': 'fixture-response'}
             from io import BytesIO
             response.read.side_effect = BytesIO(('{"error":{"code":"' + code + '"}}').encode()).read
             output = MagicMock()
+            write_json(Path(tmp)/'job.json',{'image_generation_retries':1})
             def call_transport(**kwargs):
                 return transport._generate_with_openai_images_edit(**{key: kwargs[key] for key in (
                     'provider_name', 'image_inputs', 'prompt', 'request_audit', 'transport_observer', 'request_observer')})
@@ -449,17 +462,39 @@ def verify_safe_transport_retry(test):
                     transport, '_canonical_image_edit_request', return_value=SimpleNamespace(
                         prompt='fixture', quality='', background='', moderation='', size='')), patch.object(
                     transport, '_openai_images_edit_multipart_body', return_value=(b'post', 'fixture')), patch.object(
-                    transport.urllib.request, 'urlopen', return_value=response), patch.object(
+                    transport.urllib.request, 'urlopen', return_value=response,
+                    side_effect=urllib.error.HTTPError(spec.url,524,'timeout',
+                        {'x-task-id':'started'} if code=='accepted' else {},BytesIO(b'gateway'))
+                        if code in {'timeout','accepted'} else None), patch.object(
                     routing, 'generate_with_registry_image_provider', side_effect=call_transport):
                 routing._provider_worker('fixture', [str(source)], 'fixture', '', str(receipt), output)
             record = read_json(receipt)
             result = output.put.call_args.args[0]
-            if code != 'unknown_gateway_error':
+            if code in {'timeout','accepted'}:
+                # No parent executor has seen the timeout. Restart using only its original receipt.
+                from core.image_response import receipt_work
+                if code=='timeout':
+                    test.assertEqual('resend_authorized',record['status'])
+                    test.assertEqual('awaiting_generation',receipt_work(Path(tmp),task,'fixture',{})[0])
+                    dispatch={}
+                    test.assertFalse(recover_response(task,dispatch=dispatch))
+                    test.assertEqual((True,1),(dispatch['resend'],dispatch['remaining']))
+                    test.assertEqual('order_timeout',record['resolution']['authorization_source'])
+                else:
+                    test.assertEqual('submitted',record['status'])
+                    test.assertEqual('awaiting_receipt',receipt_work(Path(tmp),task,'fixture',{})[0])
+            elif code != 'unknown_gateway_error':
                 test.assertEqual('known_failure', record['status'])
                 test.assertNotIn('body_sha256', record)
                 test.assertFalse(result['local_failure'])
                 test.assertIn(kind.__name__, result['message'])
                 test.assertEqual({}, recover_response(task))
+                from core.image_response import receipt_work
+                from core.production_batch import _pending_receipts
+                wake=[p for p,_,_ in _pending_receipts(Path(tmp))]
+                test.assertEqual([receipt] if code=='no_available_channel' else [],wake)
+                if wake:
+                    test.assertEqual('switch_provider',receipt_work(Path(tmp),task,'fixture',{})[0])
             else:
                 test.assertEqual('submitted', record['status'])
                 test.assertNotIn('body_sha256', record)
@@ -470,7 +505,19 @@ def verify_safe_transport_retry(test):
                 with test.assertRaises(ProviderTransportError):
                     recover_response(task)
     from core.image_response import submit_response
-    for state in ('prepared', 'submitted', 'conflicting'):
+    # A disk fault in the final observer must not turn an unknown POST into a rejection.
+    with TemporaryDirectory() as tmp:
+        task = {'job_dir': tmp, 'logical_task_id': 'generate:B1:func', 'prompt': 'fixture'}
+        receipt = begin_response(response_directory(task), provider='fixture', audit={'response_binding': response_binding(task)})
+        def interrupted(**kwargs):
+            kwargs['request_observer'](kwargs['request_audit'])
+            raise OSError('could not persist response headers')
+        with patch.object(routing, 'generate_with_registry_image_provider', side_effect=interrupted) as post:
+            routing._provider_worker('fixture', [], 'fixture', '', str(receipt), Queue())
+            with test.assertRaises(ProviderTransportError):
+                recover_response(task)
+            post.assert_called_once()
+    for state in ('prepared', 'submitted', 'conflicting', 'saved'):
         with TemporaryDirectory() as tmp, test.subTest(worker_exit=state):
             task = {'job_dir':tmp, 'logical_task_id':'generate:B1:func', 'prompt':'fixture'}
             directory = response_directory(task)
@@ -479,8 +526,10 @@ def verify_safe_transport_retry(test):
             process.is_alive.return_value = False
             def failed_start():
                 receipt = next(directory.glob('*.json'))
-                if state == 'submitted':
+                if state in ('submitted', 'saved'):
                     submit_response(receipt, audit)
+                    if state == 'saved':
+                        Image.new('RGB', (24, 24), 'white').save(receipt.with_suffix('.bin'), 'PNG')
                 elif state == 'conflicting':
                     receipt.with_suffix('.partial').write_bytes(b'incomplete remote body')
                 raise RuntimeError('worker exited')
@@ -490,6 +539,12 @@ def verify_safe_transport_retry(test):
             with patch.object(routing, 'assert_imagegen_prompt_contract'), patch.object(
                     routing, 'has_registry_image_provider', return_value=True), patch.object(
                     routing.multiprocessing, 'get_context', return_value=context):
+                if state == 'saved':
+                    path = routing._generate_with_provider_deadline(provider_name='fixture', image_input_paths=[],
+                        prompt='fixture', request_audit=audit, response_directory=directory)
+                    test.assertEqual('received',read_json(path)['status'])
+                    process.start.assert_called_once()
+                    continue
                 with test.assertRaises(ProviderTransportError) as caught:
                     routing._generate_with_provider_deadline(provider_name='fixture', image_input_paths=[], prompt='fixture',
                         request_audit=audit, response_directory=directory)

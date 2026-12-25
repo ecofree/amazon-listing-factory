@@ -26,6 +26,28 @@ def load_provider_policy(path: str | Path | None = None) -> dict[str, Any]:
     return read_json(policy_path)
 
 
+def planning_nodes(client: dict) -> dict[str,str]:
+    """Only participating planner accounts may use the shared service addresses."""
+    pool=load_provider_policy().get('subrouter',{})
+    nodes=pool.get('nodes',{})
+    if client.get('name') in pool.get('planning_providers',()) and client['base_url'].rstrip('/') in nodes:
+        return nodes
+    return {}
+
+
+def image_endpoint_pools(policy: dict[str, Any]) -> dict[str,list[str]]:
+    nodes=policy.get('subrouter',{}).get('nodes',{})
+    return {main+'/images/edits':[url+'/images/edits' for url in nodes if url!=main]
+            for main,kind in nodes.items() if kind=='main'}
+
+
+def image_endpoints(url: str, policy: dict[str, Any]) -> tuple[str, ...]:
+    for main, nodes in image_endpoint_pools(policy).items():
+        if url == main or url in nodes:
+            return tuple(dict.fromkeys((url, main, *nodes)))
+    return (url,)
+
+
 def forbidden_registry_account(entry, accounts: dict[str, list[str]]) -> bool:
     """Identify a supplier on shared gateways, including a renamed account in a frozen registry."""
     if not accounts:

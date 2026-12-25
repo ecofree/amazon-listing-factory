@@ -489,6 +489,9 @@ class TemplateFieldPlanContractsTests(unittest.TestCase):
         self.assertEqual('No', template_engine._family_specific(unlit,tree)['has_lights'])
         lit = {**unlit, 'variation_values':{'style':'Pre-lit'}, 'specs':{'light_color':'Warm white','light_count':'200'}}
         self.assertEqual('Warm white', template_engine._family_specific(lit,tree)['light_color'])
+        self.assertEqual('Yes',template_engine._family_specific(
+            {'title':'Pre-lit tree','variation_values':{'style':'Unlit'},
+             'specs':{'has_lights':'Yes','light_count':200}},tree)['has_lights'])
         plant_field = FIELD_ALIASES["plant_or_animal_product_type"][0]
         template = template_engine.TemplateInfo(
             path=Path("template.xlsm"),
@@ -844,9 +847,13 @@ class TemplateFieldPlanContractsTests(unittest.TestCase):
         from core.release_manifest import _assign_required_slots, approved_release_rows
         names = ['scene', 'func', 'size', *(f'size_{n:02d}' for n in range(2,10))]
         rows = [dict(child='C', role=role, role_prefix=role.split('_')[0], final_decision='approved',
-                     required_slot=False, optional_size_marks=role.startswith('size') and role!='size_09') for role in names]
+                     required_slot=False) for role in names]
         counts={'scene':1,'func':1,'size':1}
-        _assign_required_slots(rows, counts)
+        ordinary=[dict(r) for r in rows]
+        _assign_required_slots(ordinary, counts)
+        self.assertEqual({'scene','func','size'}, {r['role'] for r in ordinary if r['required_slot']})
+        # A specifically requested late slot must survive template truncation.
+        _assign_required_slots(rows, counts, selected_roles=('scene','func','size_09'))
         release=dict(rows=rows,children={'C':{}},required_role_counts=counts)
         approved=approved_release_rows(release)
         keys={('C',r['role']) for r in approved}
@@ -857,6 +864,10 @@ class TemplateFieldPlanContractsTests(unittest.TestCase):
         self.assertTrue({'scene','func','size_09'} <= {r['role'] for r in kept})
         self.assertFalse(any(r['required_slot'] for r in omitted))
         self.assertEqual((kept,[]),fit_template_image_slots(kept))
+        promoted=dict(omitted[-1],template_priority='highlight')
+        ranked,_=fit_template_image_slots([*kept,promoted])
+        self.assertEqual(promoted,ranked[0])
+        self.assertTrue(all(r in ranked for r in approved if r['required_slot']))
         with self.assertRaisesRegex(ValueError,'capacity'):
             fit_template_image_slots([dict(r,required_slot=True) for r in rows])
 

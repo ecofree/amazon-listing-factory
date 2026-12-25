@@ -40,6 +40,11 @@ class FlowRegressionTests(unittest.TestCase):
             manifest = {'status':'success','rows':rows,'production_task_completion':inventory}
             self.assertTrue(release_submit_ready(manifest))
             self.assertEqual(complete,release_order_complete(manifest))
+        inventory=_production_task_completion(rows,expected_required=1,frozen={'B1':{'main','func_04'}},
+            source_coverage={'status':'warnings','rows':[{'status':'covered'},{'status':'output_missing'}]})
+        manifest['production_task_completion']=inventory
+        self.assertTrue(release_submit_ready(manifest))
+        self.assertFalse(release_order_complete(manifest))
         self.assertEqual("terminal_partial", completion["optional"]["status"])
         self.assertEqual("", _release_terminal_before_publish({
             "status": "partial_success",

@@ -121,7 +121,9 @@ def verify_formal_family(test,*,with_lost_initial=False):
                 'Item Dimensions L x W x H':'83 x 60 x 36 inches','Item Weight':'88.0 lb',
                 'Number of Doors':'2 doors' if asin==asins[0] else 'N/A'}}
     options={'category':'bed_frame','product':bed_product,'brand':'Safeplus','gtin_exempt':True}
-    with fresh_family(count=2,**options) as (job,plugin,family),ExitStack() as stack:
+    # The delayed initial plan tests independent siblings. The image-recovery
+    # case needs one complete required set alongside the two open receipts.
+    with fresh_family(count=2 if with_lost_initial else 1,**options) as (job,plugin,family),ExitStack() as stack:
         from core import api_registry, image_resources, search_terms
         # The fixture transport runs in this Python process and has no image subprocesses.
         stack.enter_context(patch.object(image_resources,'_rss',side_effect=lambda process:process.memory_info().rss))
@@ -130,7 +132,8 @@ def verify_formal_family(test,*,with_lost_initial=False):
         stack.enter_context(patch.object(search_terms,'default_search_term_db',return_value=job.parent/'fixture-search.sqlite'))
         # Both simulated workers use the same validated local providers throughout this order.
         read_entries=api_registry.load_registry_entries
-        entries=read_entries()
+        entries=read_entries(settings={'CXK_FIXED_API_KEY':'fixture-cxk','QC_YC_FIXED_API_KEY':'fixture-qc',
+                                        'KRIORA_FIXED_API_KEY':'fixture-kriora'})
         stack.enter_context(patch.object(api_registry,'load_registry_entries',
             new=lambda *,settings=None: entries if settings is None else read_entries(settings=settings)))
         stack.enter_context(patch.object(production,'_run_environment',side_effect=lambda req,stages:{'stages':stages}))
@@ -140,9 +143,9 @@ def verify_formal_family(test,*,with_lost_initial=False):
                   'scope':{k:metadata[k] for k in ('brand','marketplace','category_id','seller_id','seed_asin')},
                   'values':{'manufacturer':'Safeplus','country':'China','condition':'New','batteries_required':False,
                             'dangerous_goods':'Not Applicable','fulfillment':'Fulfillment by Merchant (Default)'},
-                  'sku_values':{'FLOW-'+a:{'quantity':1,'is_fragile':False} for a in ('B000000001','B000000002')}}
+                  'sku_values':{'FLOW-'+a:{'quantity':1,'is_fragile':False} for a in (c['asin'] for c in family['family']['children'])}}
         write_json(job/'job.json',{**metadata,**business['values'],'business_input':business})
-        a,b='B000000001','B000000002'
+        a,b='B000000001',family['family']['children'][-1]['asin']
         from tests import test_image_branch_v1 as gallery
         default_ocr=gallery.gallery_ocr
         stack.enter_context(patch.object(gallery,'gallery_ocr',side_effect=lambda i:(
@@ -199,7 +202,7 @@ def verify_formal_family(test,*,with_lost_initial=False):
             return path
         extra=[t for t in tasks if t['child']==b and t['role'] in {'scene_02','func_02'}]
         test.assertEqual(0 if with_lost_initial else 2,len(extra),[(t['child'],t['role']) for t in tasks])
-        for t in extra[:2]:
+        for t in extra:
             p=promptmap[b,t['role']]
             rt={**t,'job_dir':str(job),'prompt':p['prompt'],'candidate_revision':0}
             audit={'response_binding':response_binding(rt),'request_id':input_revision_id(rt),'provider':primary,
@@ -208,9 +211,10 @@ def verify_formal_family(test,*,with_lost_initial=False):
                                  for n,r in enumerate(t['generation_references'],1)],
                    'inputs':[{'original_sha256':r['sha256'],'sent_sha256':r['sha256']} for r in t['generation_references']]}
             receipts[t['role']]=send(response_directory(rt),primary,audit,unknown=True)
-        for t in tasks:
-            if t['child']==b and t not in extra:_candidate(job,t,promptmap[b,t['role']])
-        if not with_lost_initial:
+        if with_lost_initial:
+            for t in tasks:
+                if t['child']==b:_candidate(job,t,promptmap[b,t['role']])
+        else:
             from core import final_source_intents as intents
             from core import image_role_ocr as ocr
             from core.io import read_jsonl,write_jsonl
@@ -252,7 +256,7 @@ def verify_formal_family(test,*,with_lost_initial=False):
             start_submission()
             test.assertEqual(objects[url.rsplit('/objects/',1)[-1]],kw['expected_sha256'])
             return successful_get(url,**kw)
-        stack.enter_context(patch('core.image_generation_executor.generate_with_provider_retries',side_effect=transport))
+        stack.enter_context(patch('core.image_generation_executor.send_provider_request',side_effect=transport))
         stack.enter_context(patch.object(publish,'publish_upload_config',return_value=dict(provider='oci_par',endpoint='https://fixture.invalid/objects',public_base_url='https://fixture.invalid/objects')))
         stack.enter_context(patch.object(publish,'_preflight_upload_endpoint'))
         stack.enter_context(patch.object(publish,'_put_file_once',side_effect=put))
@@ -311,11 +315,14 @@ def verify_formal_family(test,*,with_lost_initial=False):
             _worker(ledger.path,owner['id'],owner['lease']);_settle(ledger,owner);poll()
             test.assertEqual([],ledger.revision_intents(row['id']))
             test.assertEqual('delivered',ledger.rows()[0]['state'],ledger.rows()[0]['reason'])
-            test.assertEqual('order_complete',archive_delivery(job)['context']['delivery']['completion'])
+            delivered=archive_delivery(job)['context']['delivery']
+            test.assertEqual('order_complete',delivered['completion'])
+            progress=delivered['image_progress']
+            test.assertEqual((8,8,8,True),tuple(progress[k] for k in (
+                'required_done','required_total','source_covered','full_image_delivery_complete')))
             test.assertCountEqual([logical_task_id('generate',child=a,role=role) for role in ('main','scene','func','size')],
                                   [owner for owner,_ in posts[n:]])
             test.assertEqual(1,book.read()['requests'][original]['physical_count'])
-            _verify_archived_planning(test,job,ledger,row,a,b,posts)
             return
         result={}
         class FirstArchiveWritten(BaseException):pass
@@ -328,8 +335,9 @@ def verify_formal_family(test,*,with_lost_initial=False):
             return finished
         with patch.object(production,'_run_job_locked',side_effect=interrupt_after_archive),test.assertRaises(FirstArchiveWritten):
             production.run_job(request)
+        test.assertCountEqual([logical_task_id('generate',child=b,role=role) for role in
+                               ('main','scene','func','size','scene_02','func_02')],[owner for owner,_ in posts])
         for role,path in receipts.items():
-            test.assertEqual(1,sum(owner==logical_task_id('generate',child=b,role=role) for owner,_ in posts))
             test.assertEqual(originals[role],file_sha256(path))
         from core.delivery_package import archive_delivery
         from io import BytesIO
@@ -343,6 +351,20 @@ def verify_formal_family(test,*,with_lost_initial=False):
             test.assertEqual('delivery_with_warnings',json.loads(archive.read('template_plan.json'))['artifact_state'])
             exported=archive.read('listing.xlsm')
             old=json.loads(archive.read('release.json'))
+        from core.delivery_package import _context
+        from core.image_prompt_compiler import IMAGE_PROMPT_ARTIFACT
+        prompt_path=job/'reports'/IMAGE_PROMPT_ARTIFACT
+        before={k:v for k,v in first_package['context'].items() if k!='delivery'}
+        saved=prompt_path.read_bytes()
+        try:
+            drafts=read_jsonl(prompt_path)
+            next(t for t in drafts if t['child']==b and t['role']=='func_02')['prompt']='new unsent draft'
+            write_jsonl(prompt_path,drafts)
+            test.assertEqual(before,_context(job,old))
+            changed=json.loads(json.dumps(old))
+            next(t for t in changed['rows'] if t['final_decision']=='approved')['candidate_sha256']='9'*64
+            test.assertNotEqual(before,_context(job,changed))
+        finally:prompt_path.write_bytes(saved)
         workbook_hash=sha256(exported).hexdigest()
         test.assertEqual(file_sha256(Path(plan['final_export_path'])),workbook_hash)
         workbook=load_workbook(BytesIO(exported),read_only=True)
@@ -375,15 +397,18 @@ def verify_formal_family(test,*,with_lost_initial=False):
         view={v['id']:v for v in status['jobs']}
         test.assertTrue(view[legacy['id']]['history_only']);test.assertFalse(view[legacy['id']]['claimable'])
         info=view[row['id']];test.assertTrue(info['archive_available'])
-        test.assertEqual({'done':8,'total':10,'required_done':8,'required_total':8,'optional_done':0,'optional_total':2,
-                          'receipt_waiting':2,'optional_waiting':2,'actionable':0,'source_count':10,
-                          'source_covered':8,'source_started':10,'source_submitted':8,'source_unresolved':2,'unformed':0,'reference_only':0,'planned_total':10,
+        test.assertEqual({'full_image_delivery_complete':False,'done':4,'total':6,'required_done':4,'required_total':4,'optional_done':0,'optional_total':2,
+                          'receipt_waiting':2,'optional_waiting':2,'actionable':0,'source_count':6,
+                          'requested_roles':[],'source_responded':4,'source_covered':4,'source_started':6,'source_submitted':4,'source_unresolved':2,'unformed':0,'reference_only':0,'planned_total':6,
                           'source_coverage_basis':'sent_attachments','historical_coverage':None,'delivered_revision_waits':[]},info['images'])
-        from core.batch_console import image_progress
+        from core.release_manifest import image_progress
+        shipped=first_package['context']['delivery']['image_progress']
+        test.assertEqual(shipped,image_progress(old))
+        test.assertEqual(shipped,{k:info['images'][k] for k in shipped})
         for s in old['source_inventory_coverage']['rows']:s.pop('sent_attachments',None)
-        old['source_inventory_coverage']['covered_count']=10
+        old['source_inventory_coverage']['covered_count']=6
         checked=image_progress(old,job)
-        test.assertEqual((8,10,'archived_receipts'),(checked['source_covered'],checked['historical_coverage'],checked['source_coverage_basis']))
+        test.assertEqual((4,6,'archived_receipts'),(checked['source_covered'],checked['historical_coverage'],checked['source_coverage_basis']))
         test.assertIsNone(image_progress(old)['source_covered'])
         with make_server(ledger.path,port=0) as server,console_session(server) as session:
             url=f'http://127.0.0.1:{server.server_port}'+info['workbook_download']
@@ -449,76 +474,3 @@ def verify_formal_family(test,*,with_lost_initial=False):
             test.assertTrue(Path(first_package['download_path']).is_file())
         finally:
             withheld.rename(original)
-
-
-def _verify_archived_planning(test,job,ledger,row,a,b,posts):
-    # A restarted resident receives one late original while a different slot still has no answer.
-    from threading import Event
-    from core.planning_identity import journal_scope
-    from core.planning_journal import PlanningJournal,journal_path
-    from core.vision_gemini_client import request_key_for_planning
-    from core.production_batch import _poll_source_receipts,review_revision,_worker,_settle
-    from core.delivery_package import archive_delivery
-    from core.batch_ledger import BatchLedger
-    import json
-    pending=[]
-    for child,role in ((a,'size'),(b,'scene')):
-        book=PlanningJournal(journal_path(job,child),child=child,scope_key=journal_scope(job,child))
-        trace=book.path.parent/('fixture-late-'+role);trace.mkdir()
-        (trace/'request.txt').write_text('retained original planning request')
-        key=book.reserve('tool_calls',context={'roles':[role],'provider':'fixture','trace':trace.relative_to(job).as_posix()})
-        book.physical(key,1);book.settle(key);pending.append((book,key,trace))
-    def poll():
-        resident=BatchLedger(ledger.path)
-        _poll_source_receipts(resident,[r for r in resident.rows() if r['id']==row['id']],Event())
-    before=len(posts);admitted=ledger.cost()['admitted_requests']
-    poll();test.assertEqual([],ledger.revision_intents(row['id']))
-    book,key,trace=pending[0];raw=b'{"choices":[{"message":{"content":"{}"}}]}'
-    old_revision=review_revision(job,ledger=ledger)
-    book.save_transport(key,trace,'body_received',{'http_status':200,'response_complete':True,'response_bytes':len(raw),
-        'client_request_id':request_key_for_planning(key),'provider':'fixture','model':'fixture','protocol':'openai',
-        'endpoint_path':'/v1/chat/completions','elapsed_ms':1,'max_output_tokens':500},raw)
-    test.assertEqual(old_revision,review_revision(job,ledger=ledger))
-    poll();intent,=ledger.revision_intents(row['id'])
-    test.assertEqual(('planning_receipt',a,['size'],key),(intent['authority'],intent['child'],intent['roles'],intent['request_id']))
-    from core.production import JobRunRequest
-    from core.production_batch import _execute_revision
-    from core.plugin import load_plugin
-    req=JobRunRequest(job_dir=job,plugin=load_plugin(json.loads(row['spec'])['category']),production=False)
-    with patch('core.production.run_job',side_effect=AssertionError('Already delivered size must not enter planning')):
-        test.assertEqual('',_execute_revision(ledger,{**row,'package':None},req,intent))
-    owner=ledger.claim(key=row['id'],ttl=180)
-    _worker(ledger.path,owner['id'],owner['lease']);_settle(ledger,owner);poll()
-    test.assertEqual([],ledger.revision_intents(row['id']))
-    test.assertEqual(('delivered','completed'),(ledger.rows()[0]['state'],ledger.revision_intents(row['id'],lease=owner['lease'])[0]['outcome']))
-    sibling,original_key,_=pending[1]
-    test.assertEqual(('unknown',1),(sibling.read()['requests'][original_key]['status'],sibling.read()['requests'][original_key]['physical_count']))
-    test.assertEqual((before,admitted),(len(posts),ledger.cost()['admitted_requests']))
-    test.assertEqual('order_complete',archive_delivery(job)['context']['delivery']['completion'])
-    from core.batch_console import apply_action, evidence
-    ledger.pause(True)
-    retry = dict(action='planning_retry', id=row['id'], decision_id='scoped-original-plan-retry',
-                 expected_snapshot=evidence(ledger,row['id'])['snapshot'], acknowledge_risk=True,
-                 child=b, request_id=original_key, allow_same_provider=True, reason='Retry only the frozen scene')
-    test.assertEqual('applied',apply_action(ledger,retry)['status'])
-    test.assertEqual('applied',apply_action(ledger,retry)['status'])
-    intent, = BatchLedger(ledger.path).revision_intents(row['id'])
-    test.assertEqual((b,['scene'],original_key), (intent['child'],intent['roles'],intent['request_id']))
-    test.assertEqual(sibling.read()['requests'][original_key]['resolution']['authorization_id'],intent['authorization_id'])
-    test.assertIsNone(ledger.claim(key=row['id'],ttl=180))
-    test.assertEqual(admitted,ledger.cost()['admitted_requests'])
-    from contextlib import redirect_stdout
-    from io import StringIO
-    from scripts import factory
-    queued = ledger.rows()[0]
-    for action in ('recover_received','close_unknown'):
-        argv = ['factory','resolve-planning-response','--job',str(job),'--child',b,
-                '--request-id',original_key,'--action',action,'--decision-id','cli-'+action,
-                '--reason','Process only this original planning receipt']
-        with patch('sys.argv',argv), patch('core.batch_ledger.workspace_ledger_path',return_value=ledger.path), redirect_stdout(StringIO()) as output:
-            test.assertEqual(0,factory.main(),output.getvalue())
-        current = ledger.rows()[0]
-        test.assertEqual((queued['state'],queued['reason'],queued['attempt']),(current['state'],current['reason'],current['attempt']))
-        test.assertEqual([intent],ledger.revision_intents(row['id']))
-    closed = sibling.read()['requests'][original_key]
-    test.assertEqual(('closed','unknown',1),(closed['status'],closed['resolution']['original_outcome'],closed['physical_count']))

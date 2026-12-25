@@ -55,25 +55,3 @@ def verify_fields_prices(test):
     from core.backend_keywords import generate_backend_keywords
     terms=generate_backend_keywords(category_id='artificial_tree',title='Cactus Christmas Tree',bullets=[],description='',product_specific={})
     test.assertEqual(len(terms.split()),len(set(terms.split())))
-
-
-def verify_selected_measurements(test):
-    from core.measurement_sources import measurement_authority
-    from core.visual_design_kit import compact_product_claims
-    from core.text_evidence import extract_measurements
-    source={'source_id':'source_00','measurements':[{'source_occurrence':'m1','text':'84 in','source_label':'Tree height',
-        'axis_hint':'height','measurement_kind':'dimension','canonical_pair':extract_measurements('84 in')[0]['canonical_pair'],
-        'evidence_type':'arrow_endpoints'}]}
-    facts=compact_product_claims({'specs':{'size':'7ft','height':'82 in','width':'36 in','stand_width':'18 in'}})
-    direction={'measurement_ids':['source_00:m1']}
-    authority=measurement_authority('size',direction,[source],facts)
-    group=authority['measurement_groups'][0]
-    test.assertEqual('84 in',group['render_text']);test.assertNotIn('fact_value_evidence',group)
-    test.assertEqual('84 in',source['measurements'][0]['text'])
-    source['measurements'][0]['source_label']='tree'
-    test.assertEqual('84 in',measurement_authority('size',direction,[source],facts)['render_text'][0])
-    source['measurements'][0].update(source_label='Stand width',axis_hint='width',text='16 in',canonical_pair=extract_measurements('16 in')[0]['canonical_pair'])
-    group=measurement_authority('size',direction,[source],facts)['measurement_groups'][0]
-    test.assertEqual('16 in',group['render_text'])
-    source['measurements'][0].update(source_label='Unknown bracket width')
-    test.assertEqual('16 in',measurement_authority('size',direction,[source],facts)['render_text'][0])

@@ -20,13 +20,9 @@ def verify_corrected_gallery_slot(test, job, kit):
     diagram=next(s for s in sources if s['source_id']=='source_05')
     diagram.update(role='size',claims=[],measurements=_local_measurements(['6 ft','5 in','6 in']))
     diagram['observation']['reference_purposes']=['measurement']
-    from core.measurement_sources import alternate_size_diagram, optional_source_marks
     partial={**diagram,'source_id':'source_11','source_sha256':'f'*64,
              'measurements':[{**m,'source_label':'Headboard height'} for m in diagram['measurements'][:1]]}
     test.assertEqual([{'role':'size','source_id':'source_11'}],initial_output_inventory([partial],requested_roles=['size']))
-    test.assertFalse(optional_source_marks('size_02','source_11',[partial]))
-    test.assertEqual(diagram['source_id'], alternate_size_diagram('size_02','source_11',[diagram,partial]))
-    test.assertFalse(optional_source_marks('size_02','source_11',[{**diagram,'source_sha256':partial['source_sha256']},partial]))
     table = _local_measurements(['Holds no box spring needed | 600 lbs', 'Shipping weight | 70 lbs',
                                  'Supports 3 shelves | 500 lbs'], diagram=True)
     test.assertEqual([('600 lb','capacity')], [(m['text'],m['measurement_kind']) for m in table])
@@ -64,16 +60,25 @@ def verify_corrected_gallery_slot(test, job, kit):
         unrelated=receipt.parent.parent/('2'*64)/'old.json'
         unrelated.parent.mkdir()
         unrelated.write_text('{',encoding='utf-8')
-        test.assertNotIn('func_02',bindings())
-        test.assertNotIn('func_02',bindings(requested_roles=['func_02']))
+        test.assertEqual('source_05',bindings()['func_02'])
+        test.assertEqual({'func_02':'source_05'},bindings(requested_roles=['func_02']))
         unassigned={'role':'func_09','source_id':''}
         waiting={**kit,'output_inventory':[unassigned]}
         test.assertEqual([unassigned],initial_output_inventory(sources,previous=waiting,job=real,requested_roles=['func_09']))
         kept=[{'role':'size_02','source_id':'source_05'}]
         test.assertEqual(kept,initial_output_inventory(sources,previous={**kit,'output_inventory':kept},
             job=real,requested_roles=['func_02','size_02']))
-        test.assertEqual({'size_02':'source_05'},bindings(requested_roles=['func_02','size_02']))
+        test.assertEqual({'func_02':'source_05','size_02':'source_05'},bindings(requested_roles=['func_02','size_02']))
+        placeholder={**kit,'output_inventory':[{'role':'func_02','source_id':''}]}
+        test.assertEqual(placeholder['output_inventory'],initial_output_inventory(sources,previous=placeholder,job=real,
+                         requested_roles=['func_02']))
         test.assertEqual(before,file_sha256(receipt))
+        test.assertEqual('source_05',bindings(requested_counts={'func':2})['func_02'])
+        # The same evidence can correct the original allocation before any image is issued.
+        real=Path(tmp)/'unissued'
+        journal=journal_path(real,kit['child'])
+        journal.parent.mkdir(parents=True)
+        copy2(journal_path(job,kit['child']),journal)
         test.assertNotEqual('source_05',bindings(requested_counts={'func':2})['func_02'])
         diagram['observation']['reference_purposes'].append('feature')
         diagram['claims']=[{'text':'$ Dims 19 | 23 / 4'}]
@@ -113,6 +118,24 @@ def verify_late_ocr(test, job, plugin, response, result):
         reconcile_ocr_results(job,plugin,queue=schedule,settings=os.environ,active=lambda:False)
         test.assertEqual(n,len(gets))
         sim[0]=max(times['late-2']+66,sim[0])
+        # Before the initial plan a due read may have finished remotely while a
+        # sibling was classified. Restore only the intent artifact for the next scenario.
+        from core.final_source_intents import FINAL_SOURCE_INTENT_ARTIFACT
+        artifact=job/'reports'/FINAL_SOURCE_INTENT_ARTIFACT
+        snapshot=artifact.read_bytes()
+        def local():
+            r=rows[2]
+            reconcile_ocr_results(job,plugin,queue=None,settings=os.environ,before_plan=(r['child'],),
+                local_sources={(r['child'],r['source_index'],r['source_sha256'])})
+        local()
+        test.assertEqual((before,n),(posts,len(gets)))
+        reconcile_ocr_results(job,plugin,queue=None,settings=os.environ,before_plan=(rows[2]['child'],))
+        test.assertEqual(['late-2'],[k for k in gets[n:] if k=='late-2'])
+        test.assertEqual(before,posts)
+        test.assertEqual('func',read_final_source_intents(job,plugin=plugin)[2]['role'])
+        artifact.write_bytes(snapshot)
+        sim[0]+=11
+        n=len(gets)
         # The sealed order has no prior wake. Retrieve only the original GET,
         # without changing the first-pass roles or dispatching another task.
         import json
@@ -127,11 +150,8 @@ def verify_late_ocr(test, job, plugin, response, result):
             _poll_source_receipts(empty,[settled_order],Event(),first_pass=True)
         test.assertEqual(before,posts)
         test.assertGreater(len(gets),n)
-        from core.final_source_intents import FINAL_SOURCE_INTENT_ARTIFACT
-        artifact=job/'reports'/FINAL_SOURCE_INTENT_ARTIFACT
-        snapshot=artifact.read_bytes()
         network_counts=(len(posts),len(gets))
-        reconcile_ocr_results(job,plugin,queue=None,settings=os.environ,before_plan=(posted['child'],))
+        local();local()
         test.assertEqual('func',read_final_source_intents(job,plugin=plugin)[2]['role'])
         test.assertEqual(network_counts,(len(posts),len(gets)))
         artifact.write_bytes(snapshot)
@@ -144,15 +164,39 @@ def verify_late_ocr(test, job, plugin, response, result):
         reconcile_ocr_results(job,plugin,queue=schedule,settings=os.environ)
         settled=read_final_source_intents(job,plugin=plugin)
         test.assertEqual(['func','size'],[settled[i]['role'] for i in (2,3)])
-        from core.production_batch import _ocr_output_roles
+        from core.production_batch import _execute_ocr_revisions
         source=settled[2];child=source['child']
-        intent={'child':child,'source_index':source['source_index'],'source_sha256':source['source_sha256'],'role':'func_02'}
-        old_release={'source_inventory_coverage':{'rows':[{**intent,'allocated_roles':[],'status':'output_missing'}]}}
-        allocation=['func_02']
-        owned={(child,'func'):{'source_sha256':'different','final_decision':'approved'}}
-        test.assertEqual(['func_02'],_ocr_output_roles(old_release,intent,owned,allocation))
-        occupied={**owned,(child,'func_02'):{'source_sha256':'another','request_outcome':'unknown'}}
-        test.assertEqual([],_ocr_output_roles(old_release,intent,occupied,allocation))
+        identity=(source['source_index'],source['source_sha256'],source['input_revision_id'])
+        intent=dict(child=child,source_index=identity[0],source_sha256=identity[1],source_revision=identity[2],
+                    ocr_job_id=source['ocr_evidence']['job_id'],role='func_02',decision_id='late')
+        from core.production import JobRunRequest
+        req=JobRunRequest(job,plugin)
+        old=dict(child=child,role='func_03',source_sha256='other',final_decision='blocked_task')
+        size=dict(child=child,role='size',source_sha256=identity[1],final_decision='approved')
+        release={'rows':[old,size],'source_inventory_coverage':{'rows':[{**intent,'allocated_roles':['size']}]}}
+        with patch('core.production_batch._current_ocr_inventory',return_value={identity:({'size':identity[1],'func_03':identity[1]}, {})}), \
+             patch('core.release_manifest.build_release_manifest',return_value=release), \
+             patch('core.production_batch._delivered_slot_proofs',return_value={(child,'size'):'ok'}), \
+             patch('core.production_batch.read_json',return_value={}), \
+             patch('core.production.run_job',return_value={}) as issue:
+            old['request_outcome']='unknown'
+            test.assertTrue(_execute_ocr_revisions(req,[intent],queue=None)['late'])
+            issue.assert_not_called()
+            del old['request_outcome']
+            test.assertTrue(_execute_ocr_revisions(req,[intent],queue=None)['late'])
+            test.assertEqual(('func_03',),issue.call_args.args[0].work_roles)
+            # A corrected edit can be dispatched even while a sibling using the same source waits.
+            from core.production_batch import _ocr_targets, _ocr_delivery
+            linked=_ocr_targets(intent,{identity:({'func_03':identity[1]},{'func':'new-anchor'})})
+            test.assertEqual({'func_03':identity[1],'func':'new-anchor'},linked)
+            test.assertEqual(['func'],_ocr_delivery(intent,{(child,'func'):{'source_sha256':'new-anchor'}},
+                                                     {(child,'func'):'ok'},linked))
+            test.assertFalse(_ocr_delivery(intent,{(child,'func'):old},{(child,'func'):'ok'},linked))
+            # A late first plan must also form the child's main and size tasks.
+            release['rows']=[]
+            test.assertTrue(_execute_ocr_revisions(req,[intent],queue=None)['late'])
+            test.assertEqual((child,),issue.call_args.args[0].work_children)
+            test.assertFalse(issue.call_args.args[0].work_roles)
         test.assertEqual(['6 ft','5 in','6 in'], [m['text'] for m in settled[3]['measurements']])
         test.assertEqual([], settled[3]['claims'])
         test.assertNotIn('feature', settled[3]['visual_evidence']['reference_purposes'])
@@ -196,6 +240,15 @@ def verify_late_ocr(test, job, plugin, response, result):
                                   job/ocr.PADDLEOCR_RECEIPTS,None,
                                   transcription={'available':True,'job_id':'stored-alternate','lines':['🌴','C','O']},allow_submit=False)
         test.assertEqual('reference_only',alternate['role'])
+        chart.write_bytes(fixture.with_name('cabinet_maker_attribution.jpg').read_bytes())
+        for height,expected in [('7ft','func'),('6ft','review_required')]:
+            photo=_prepare_source(job,plugin,{**downloaded,'source_sha256':file_sha256(chart)},
+                {**_child(),'title':height+' Tall Storage Cabinet'},None,job/ocr.PADDLEOCR_RECEIPTS,None,
+                transcription={'available':True,'job_id':'merged','lines':['7ft Amazing Height Perfect Housewarming Gift']},
+                allow_submit=False)
+            test.assertEqual(expected,photo['role'])
+            test.assertFalse(photo['feature_lines'])
+            if expected=='func':test.assertEqual(['7 ft'],[v['text'] for v in photo['measurements']])
         from core.image_task_inputs import initial_output_inventory
         from tests.test_visual_flow_contract import source
         diagram={**source(),'role':checked['role'],'source_id':'source_01','source_index':1,
@@ -215,6 +268,10 @@ def verify_late_ocr(test, job, plugin, response, result):
         recovered=ocr.ocr_evidence_for_image(job/row['source_path'],receipt_root=job/ocr.PADDLEOCR_RECEIPTS,original=mixed)
         test.assertEqual((original['job_id'],original['lines']),(recovered['job_id'],recovered['lines']))
         test.assertFalse(recovered.get('regions'))
+        claimed={**mixed,'read_method':'original-crops-v1'}
+        invalid=ocr.ocr_evidence_for_image(job/row['source_path'],receipt_root=job/ocr.PADDLEOCR_RECEIPTS,original=claimed)
+        test.assertFalse(invalid['available'])
+        test.assertEqual(before,posts)
         test.assertEqual(before,posts)
         old=settled[4]['ocr_evidence'];path=job/settled[4]['source_path'];root=job/ocr.PADDLEOCR_RECEIPTS
         new={**os.environ,'PADDLEOCR_API_URL':'https://fixture.invalid/replacement'}
@@ -300,6 +357,12 @@ def verify_late_ocr(test, job, plugin, response, result):
     from core.final_source_intents import _read_layout_text
     heading={'available':True,'lines':['TWIN SIZE'],'job_id':'whole','endpoint':'https://fixture.invalid/late'}
     pixels={'caption_layout':False,'dimension_regions':[],'caption_regions':[]}
+    numbers=['12 in','31 in','4 in']
+    coarse={**heading,'lines':numbers,'text_positions':[dict(text=v,box=[3,4,992,984]) for v in numbers]}
+    marks={**pixels,'caption_regions':[{'box':[50,70,155,110],'rotation':0}]}
+    deferred=_read_layout_text(path,marks,root,None,original=None,transcription=coarse,
+                               replace_failed=False,settings={},allow_submit=False)
+    test.assertEqual(4,len(deferred['next_read']['regions']))
     def region_read(path,*,original=None,regions,**kwargs):
         if original:return heading
         return {'available':False,'lines':[],'job_id':'regions','regions':regions,'endpoint':heading['endpoint']}
@@ -308,8 +371,15 @@ def verify_late_ocr(test, job, plugin, response, result):
                                   replace_failed=False,settings={},allow_submit=False)
         test.assertEqual(('whole',4),(waiting['job_id'],len(waiting['next_read']['regions'])))
         read.assert_not_called()
+        waiting['next_read']['at']=100.0
+        with patch('core.final_source_intents.time.time',return_value=99.0):
+            test.assertEqual(waiting,_read_layout_text(path,pixels,root,None,original=waiting,transcription=None,
+                             replace_failed=False,settings={},allow_submit=True))
+            read.assert_not_called()
         late=_read_layout_text(path,pixels,root,None,original=waiting,transcription=None,
                                replace_failed=False,settings={},allow_submit=True)
         test.assertEqual(('whole','regions'),(late['whole_image_job_id'],late['job_id']))
         test.assertEqual(4,len(late['regions']))
         test.assertEqual(2,read.call_count)
+        test.assertEqual('whole',read.call_args_list[0].kwargs['original']['job_id'])
+        test.assertEqual(waiting['next_read']['regions'],read.call_args_list[1].kwargs['regions'])

@@ -43,7 +43,7 @@ def deliver_once(ledger, *, send=None):
     from .batch_console import recover_authorized_order
     granted=set((ledger.settings()['policy'].get('recovery_authorization') or {}).get('jobs',[]))
     recovering=[]
-    for order in ledger.rows():
+    for order in ledger.rows(active_only=True):
         if order['id'] not in granted or order['state']!='exception':continue
         try:
             if recover_authorized_order(ledger,order,preview=True):recovering.append(order['id'])

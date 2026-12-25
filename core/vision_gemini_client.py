@@ -72,7 +72,7 @@ def gemini_stream_generate(
         attempts = max(2, _env_int("AMAZON_FACTORY_VISUAL_PLANNER_ATTEMPTS", attempts, 1, 4))
         max_models = _env_int("AMAZON_FACTORY_VISUAL_PLANNER_MAX_MODELS", 0, 0, 12)
     if timeout_seconds is None:
-        timeout_seconds = _env_int("AMAZON_FACTORY_VISUAL_PLANNER_TIMEOUT_SECONDS", 120, 15, 300)
+        timeout_seconds = _planning_timeout()
     attempts = max(1, min(4, int(attempts)))
     deadline = time.monotonic() + max(1, int(total_timeout_seconds)) if total_timeout_seconds > 0 else None
     if deadline_monotonic is not None:
@@ -176,6 +176,10 @@ def gemini_stream_generate(
     def record_transport_failure(client: dict[str, Any], exc: Exception) -> tuple[str, str, bool]:
         key = client_key(client)
         detail = _transport_error_summary(exc)
+        if client.get('_transport',{}).get('node_failure'):
+            release_unused_provider_probe(key)
+            return ('timeout_failure' if getattr(exc,'code',0) in (504,524) or isinstance(exc,TimeoutError)
+                    else 'transport_failure'),detail,False
         if isinstance(exc, ProviderQueueUnavailable):
             # No network request was sent.  A busy local concurrency slot must
             # not consume the visual-planning request budget.
@@ -184,9 +188,11 @@ def gemini_stream_generate(
             busy_resources.add(_vision_resource(client)[1])
             return "queue_unavailable", detail, False
         status = "transport_failure" if isinstance(exc, HTTPException) else model_status_from_exception(exc, detail)
-        terminal = status in {"auth_failure", "configuration_failure", "model_not_found", "request_failure"}
-        if terminal:
-            open_provider_run_circuit(key, task_id=request_id)
+        if status in {"auth_failure", "configuration_failure", "model_not_found", "request_failure"}:
+            if status == 'request_failure' and effective_scope == 'visual_planning':
+                release_unused_provider_probe(key)
+            else:
+                open_provider_run_circuit(key, task_id=request_id)
             return status, detail, True
         if status == 'payment_failure':
             record_provider_run_result(_vision_resource(client)[1], status)
@@ -637,9 +643,16 @@ def _response_json_error(body: str) -> str:
         if chunk in ('', '[DONE]'):
             continue
         try:
-            json.loads(chunk)
+            packet=json.loads(chunk)
         except json.JSONDecodeError as exc:
             return f'Response envelope JSONDecodeError in chunk {index}: {exc}'
+        if not isinstance(packet,dict):continue
+        kind=packet.get('type')
+        envelope=packet.get('response') if chunks else packet
+        if kind in ('response.failed','response.incomplete','response.cancelled','error') or packet.get('error'):
+            return f'Model response ended with {kind or "error"}'
+        if isinstance(envelope,dict) and envelope.get('status') in ('failed','incomplete','cancelled'):
+            return 'Unsuccessful response: '+envelope['status']
     return ''
 
 
@@ -678,7 +691,8 @@ def _emit_attempt(
         "provider": str(client.get("name") or client.get("provider") or client.get("base_url") or ""),
         "model": model,
         "protocol": protocol,
-        "provider_identity": model_client_physical_identity({**client, "model": model, "protocol": protocol}),
+        "provider_identity": model_client_physical_identity({**client, "model": model, "protocol": protocol,
+            "base_url":transport.get('planning_node',client.get('base_url'))}),
         "attempt": attempt,
         "status": status,
         "elapsed_ms": round((time.monotonic() - started) * 1000),
@@ -822,6 +836,8 @@ def _record_vision_model_event(
     *,
     error: str = "",
 ) -> None:
+    if client.get('_transport',{}).get('node_failure'):
+        return  # Already recorded against the serving node, not the supplier account.
     if status == "success":
         key = json.dumps(model_client_physical_identity(client), sort_keys=True, separators=(",", ":"), default=str)
         record_provider_run_result(key, "success")
@@ -846,6 +862,14 @@ def _vision_health_identity(client):
     return provider, hashlib.sha256(identity.encode('utf-8')).hexdigest()
 
 
+def _planning_scores(clients):
+    providers={}
+    for client in clients:
+        name,revision=_vision_health_identity(client)
+        providers[name]=(str(client.get('model') or ''),revision)
+    return model_health_scores(scope='visual_planning', providers=providers)
+
+
 def ordered_gemini_clients(
     clients: list[dict[str, str]],
     prompt: str,
@@ -858,11 +882,11 @@ def ordered_gemini_clients(
         return clients
     effective_scope = gemini_client_effective_scope(client_scope)
     if effective_scope == "visual_planning":
-        choices = [(*_vision_health_identity(client), client) for client in clients]
-        scores = model_health_scores(scope=effective_scope, providers={
-            provider: (str(client.get('model') or ''), revision) for provider, revision, client in choices})
-        # Stable registry priority when route health is the same.
-        return [client for _, _, client in sorted(choices, key=lambda route: -scores.get(route[0], 0))]
+        scores = _planning_scores(clients)
+        from .planning_lookup import verified_lookup
+        # Health first, then configured priority. Prefer verified recovery on ties.
+        return sorted(clients, key=lambda c: (
+            -scores.get(_vision_health_identity(c)[0], 0), -int(c.get("priority") or 0), not verified_lookup(c)))
     key = request_id or (prompt[:500] + "|" + "|".join(str(path) for path in image_paths))
     start = int(hashlib.sha1(key.encode("utf-8", errors="ignore")).hexdigest()[:8], 16) % len(clients)
     return clients[start:] + clients[:start]
@@ -1049,9 +1073,13 @@ def _openai_chat_payload(
             {"role": "system", "content": "You are a precise visual reasoning assistant for Amazon listing production."},
             {"role": "user", "content": content},
         ],
-        "max_tokens": _client_token_limit(client),
-        "temperature": max(0.0, min(2.0, _float_or_default(client.get("temperature"), 0.2))),
     }
+    effort = str(client.get("reasoning_effort") or "").strip()
+    if effort and profile.supports_reasoning:
+        payload.update(reasoning_effort=effort, max_completion_tokens=_client_token_limit(client))
+    else:
+        payload.update(max_tokens=_client_token_limit(client),
+                       temperature=max(0.0, min(2.0, _float_or_default(client.get("temperature"), 0.2))))
     if profile.response_format == "json":
         payload["response_format"] = {"type": "json_object"}
     return payload
@@ -1109,6 +1137,58 @@ def _vision_resource(client: dict[str, Any]) -> tuple[str, str]:
     return name, "vision_" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
 
 
+def _planning_timeout():
+    return _env_int("AMAZON_FACTORY_VISUAL_PLANNER_TIMEOUT_SECONDS", 120, 15, 300)
+
+
+def acquire_planning_route(lease, clients, deadline):
+    """Own one physical slot before binding a request to a provider."""
+    from .image_provider_common import provider_timeout_seconds
+    if not clients:
+        return '', None
+    started = time.monotonic()
+    routes = [(_vision_resource(client), client) for client in clients]
+    budget = provider_timeout_seconds(routes[0][0][0])
+    end = deadline if deadline is not None else started + budget
+    # A busy first account must not hold idle peers for a model response timeout.
+    reconsider = len(routes)>1
+    def eligible(route):
+        (_,key),c=route
+        return not provider_run_circuit_open(key) and not model_provider_cooldown_active(
+            scope='visual_planning',provider=c['name'],model=c['model'])
+    while time.monotonic() < end:
+        for route in routes:
+            (provider, resource), client = route
+            if not eligible(route):
+                continue
+            now = time.monotonic()
+            if now >= end:
+                break
+            try:
+                lease.enter_context(provider_concurrency_slot(provider,
+                    deadline=end if len(routes)==1 else min(end,now+.1), resource_key=resource))
+            except ProviderQueueUnavailable:
+                continue
+            if not eligible(route):
+                lease.close()
+                continue
+            # A peer may have failed while this order was waiting. Give a healthier
+            # route one turn within the remaining budget, keeping this slot eligible.
+            if reconsider:
+                scores = _planning_scores(clients)
+                score = scores.get(client['name'], 0)
+                better = [r for r in routes if scores.get(r[1]['name'],0)>score and eligible(r)]
+                if better:
+                    lease.close()
+                    routes = better + [r for r in routes if r not in better]
+                    reconsider = False
+                    break
+            return client['name'], (resource, started)
+        if not any(map(eligible,routes)):
+            break
+    raise ProviderQueueUnavailable('visual_planning', 'No eligible planning slot available; no request sent')
+
+
 def _native_image_payload(prompt: str, paths: list[Path], client: dict[str, Any], image_labels=None) -> dict[str, Any]:
     parts=[{'text':prompt}]
     for i,path in enumerate(paths):
@@ -1129,12 +1209,7 @@ def _post_vision_request(
     service: str = "planning",
     request_id: str = "",
 ) -> str:
-    """Share a physical planning endpoint safely across parallel jobs.
-
-    Different visual-planning providers remain parallel.  Calls that use the
-    same configured endpoint wait for that endpoint's slot, preventing four
-    jobs from immediately exhausting a provider-level concurrency quota.
-    """
+    """Keep one supplier lease across gateway choices and bind the receipt before POST."""
     provider, resource = _vision_resource(client)
     client['_transport'] = {}
     from .planning_lookup import account_id, lookup_method, verified_lookup
@@ -1143,19 +1218,17 @@ def _post_vision_request(
     checkpoint = scope.get('transport_observer')
     retrievable = bool(checkpoint and verified_lookup(client))
     queued_at = time.monotonic()
-    slot_deadline = deadline
-    if scope.get('another_route'):
-        # A verified result-retrieval route gets a meaningful chance to acquire its lease.
-        # Leave part of the shared invocation for actual transport or another candidate.
-        wait = float(timeout_seconds) if retrievable else 2.0
-        if deadline is not None:wait=min(wait,max(0.0,deadline-queued_at)/2)
-        slot_deadline=queued_at+wait
-    # Queue time belongs to the local route reservation, before the HTTP deadline.
+    reserved = scope.get('planning_lease')
     with ExitStack() as lease:
-        try:lease.enter_context(provider_concurrency_slot(provider,deadline=slot_deadline,resource_key=resource))
-        except ProviderQueueUnavailable:
-            client['_transport'].update(request_outcome='not_sent',provider_queue_ms=round((time.monotonic()-queued_at)*1000))
-            raise
+        if reserved:
+            if resource != reserved[0]:
+                raise ProviderQueueUnavailable(provider, 'Planning route changed before transport')
+            queued_at = reserved[1]
+        else:
+            try:lease.enter_context(provider_concurrency_slot(provider,deadline=deadline,resource_key=resource))
+            except ProviderQueueUnavailable:
+                client['_transport'].update(request_outcome='not_sent',provider_queue_ms=round((time.monotonic()-queued_at)*1000))
+                raise
         queue_ms = round((time.monotonic() - queued_at) * 1000)
         client['_transport']['provider_queue_ms']=queue_ms
         if provider_run_circuit_open(resource):
@@ -1175,14 +1248,25 @@ def _post_vision_request(
                 f'Vision input preflight failed before POST: {exc}', metadata={'physical_request_count':0}) from exc
         timeout = _bounded_deadline_timeout(timeout_seconds, deadline)
         from .batch_ledger import admit_paid_request
+        from .provider_policy import planning_nodes
+        from .model_call_health import planning_node_attempt
+        # Keep the account lease and any verified lookup tied to their original identity.
+        nodes=planning_nodes(client) if reserved and not retrievable else {}
+        physical=client
+        if nodes:
+            base=lease.enter_context(planning_node_attempt(nodes,whole=reserved[2]=='plan',
+                timeout=timeout,audit=client['_transport']))
+            url=url.replace(client['base_url'].rstrip('/'),base,1)
+            physical={**client,'base_url':base}
         options = {}
         if checkpoint:
             endpoint = urllib.parse.urlsplit(url)
             route = {'provider': str(client.get('name') or client.get('provider') or ''), 'model': str(client['model']),
                      'protocol': str(client.get('protocol') or 'gemini'),
                      'endpoint_host': endpoint.hostname, 'endpoint_path': endpoint.path,
-                     'physical_identity': hashlib.sha256(json.dumps(model_client_physical_identity(client),sort_keys=True).encode()).hexdigest(),
+                     'physical_identity': hashlib.sha256(json.dumps(model_client_physical_identity(physical),sort_keys=True).encode()).hexdigest(),
                      'max_output_tokens': _client_token_limit(client), 'provider_queue_ms':queue_ms}
+            if nodes:route['regional_pool']='subrouter'
             if retrievable:
                 route.update(result_lookup=lookup_method(client),lookup_account=account_id(client),endpoint_authority=endpoint.netloc)
             headers = {**headers, 'X-Client-Request-Id': correlation_id}
@@ -1221,6 +1305,8 @@ def _post_json_once(url: str, payload: dict[str, Any] | bytes, headers: dict[str
 
     def save(stage, body=None):
         audit['elapsed_ms'] = round((time.monotonic() - started) * 1000)
+        if stage in ('body_received','transport_interrupted'):
+            audit[stage+'_ms']=audit['elapsed_ms']
         if checkpoint:
             checkpoint(stage, {key: value for key, value in audit.items() if not key.startswith('_')}, body)
             if body is not None:
@@ -1232,7 +1318,9 @@ def _post_json_once(url: str, payload: dict[str, Any] | bytes, headers: dict[str
     async def trace(event, info):
         nonlocal method, connect_failed
         # HTTPX shares the trace with the proxy CONNECT. Body-complete has no request.
-        if event.endswith('send_request_headers.started'):
+        if event in {'connection.connect_tcp.complete','connection.start_tls.complete','proxy.start_tls.complete'}:
+            audit['connected_ms'] = round((time.monotonic() - started) * 1000)
+        elif event.endswith('send_request_headers.started'):
             method = getattr(info.get('request'), 'method', None)
             if method == b'CONNECT':
                 audit['proxy_tunnel_started'] = True
@@ -1278,30 +1366,37 @@ def _post_json_once(url: str, payload: dict[str, Any] | bytes, headers: dict[str
                     # reporting must not perform another blocking read on the live socket.
                     raw = b''; complete = True
                     async for chunk in response.aiter_bytes():
+                        if chunk and not raw:audit['first_byte_ms']=round((time.monotonic()-started)*1000)
                         remaining = 4096 - len(raw)
                         raw += chunk[:remaining]
                         if len(chunk) > remaining:
                             complete = False; break
                     audit.update(response_complete=complete, response_bytes=len(raw),
                                  _response_body=raw.decode('utf-8', errors='replace'))
-                    if complete:
-                        save('body_received', raw)
                     try:
                         parsed = json.loads(raw)
                         error = parsed.get('error', parsed) if isinstance(parsed, dict) else {}
-                        code = str(error.get('type') or error.get('code') or '') if isinstance(error, dict) else ''
-                    except (ValueError, UnicodeError):code = ''
+                        if not isinstance(error,dict):error={}
+                        code = str(error.get('code') or error.get('type') or '')
+                        if isinstance(parsed,dict) and parsed.get('cloudflare_error'):
+                            audit['gateway_zone']=parsed.get('zone')
+                            code=str(parsed.get('error_code') or code)
+                        if error.get('cloudflare_error') or error.get('code')=='system_cpu_overloaded':
+                            audit['gateway_error']=True
+                    except (ValueError, UnicodeError):error,code = {},''
                     audit['error_code'] = code
+                    if complete:
+                        save('body_received', raw)
                     # Only this explicit complete account refusal proves a rejected model request.
                     # A 5xx, truncated body, or unrecognized 402 remains ambiguous.
-                    if complete and response.status_code == 402 and code == 'insufficient_balance':
+                    if complete and response.status_code == 402 and 'insufficient_balance' in (code,error.get('type')):
                         audit['request_outcome'] = 'rejected'
                         from .service_response import rejected_submission
                         rejection=rejected_submission(submission,raw)
                         if rejection is not None:raise rejection
                     raise urllib.error.HTTPError(url, response.status_code, response.reason_phrase,
                                                  response.headers, io.BytesIO(raw))
-                body = await _read_vision_body(response, audit, on_response_id=lambda:save('response_identified'))
+                body = await _read_vision_body(response, audit, started=started, on_response_id=lambda:save('response_identified'))
                 audit.update(response_bytes=len(body), response_complete=True, request_outcome='response_received')
                 save('body_received', body)
                 return body.decode('utf-8', errors='replace')
@@ -1371,7 +1466,7 @@ def _stream_progress(packet):
     return False
 
 
-async def _read_vision_body(response, audit, *, progress_timeout=120, on_response_id=None):
+async def _read_vision_body(response, audit, *, progress_timeout=120, on_response_id=None, started=None):
     """Finish at a complete protocol event, not a gateway's eventual socket close.
 
     Incomplete streams retain their bytes for diagnosis, never a success or a
@@ -1388,6 +1483,7 @@ async def _read_vision_body(response, audit, *, progress_timeout=120, on_respons
             try:
                 async with asyncio.timeout(remaining if streaming else None):chunk=await anext(iterator)
             except StopAsyncIteration:break
+            if not body and chunk and started is not None:audit['first_byte_ms']=round((time.monotonic()-started)*1000)
             if len(body)+len(chunk)>16*1024*1024:
                 raise VisionError('Vision response exceeds the bounded 16 MiB response contract')
             body.extend(chunk)
@@ -1410,9 +1506,12 @@ async def _read_vision_body(response, audit, *, progress_timeout=120, on_respons
                         audit['response_id']=response_id
                         if on_response_id:on_response_id()
                 events+=1
-                if _stream_progress(packet):progress_at=time.monotonic()
+                if _stream_progress(packet):
+                    progress_at=time.monotonic()
+                    if started is not None and 'first_progress_ms' not in audit:
+                        audit['first_progress_ms']=round((progress_at-started)*1000)
                 else:empty_events+=1
-                if packet.get('type') in {'response.completed','response.failed','response.incomplete'}:
+                if packet.get('type') in {'response.completed','response.failed','response.incomplete','response.cancelled','error'}:
                     return bytes(body)
                 for index,candidate in enumerate(packet.get('candidates') or []):
                     if isinstance(candidate,dict):
@@ -1474,25 +1573,24 @@ def _parse_generate_content_candidates(body: str) -> list[str]:
 
 
 def _parse_openai_chat_candidates(body: str) -> list[str]:
-    try:
-        payload = json.loads(body)
-    except json.JSONDecodeError:
-        return []
-    choices = payload.get("choices") if isinstance(payload, dict) else None
-    if isinstance(choices, list):
-        candidates: list[str] = []
-        for choice in choices:
-            if not isinstance(choice, dict):
-                continue
-            message = choice.get("message") or choice.get("delta") or {}
-            content = message.get("content") if isinstance(message, dict) else None
-            text = _openai_content_text(content)
-            if text:
-                candidates.append(text)
-        if candidates:
-            return candidates
-    fallback = _openai_content_text(payload.get("output_text") if isinstance(payload, dict) else None)
-    return [fallback] if fallback else []
+    chunks=[line[5:].strip() for line in body.splitlines() if line.startswith('data:')]
+    parts={}
+    for chunk in chunks or [body]:
+        if not chunk or chunk=='[DONE]':continue
+        try:packet=json.loads(chunk)
+        except ValueError:return []
+        if not isinstance(packet,dict):continue
+        choices=packet.get('choices')
+        for i,choice in enumerate(choices if isinstance(choices,list) else []):
+            if not isinstance(choice,dict):continue
+            message=choice.get('message') or choice.get('delta') or {}
+            content=message.get('content') if isinstance(message,dict) else None
+            # Whitespace inside a quoted JSON value can straddle two events.
+            text=content if isinstance(content,str) else _openai_content_text(content)
+            if text:parts.setdefault(choice.get('index',i) if chunks else i,[]).append(text)
+        if not parts and packet.get('output_text'):
+            parts[0]=[_openai_content_text(packet['output_text'])]
+    return [text for values in parts.values() if (text:=''.join(values).strip())]
 
 
 def _parse_openai_responses_candidates(body: str) -> list[str]:

@@ -11,21 +11,21 @@ def verify_registry_contract(test):
         errors,_=api_registry.validate_registry();test.assertTrue(errors)
         with test.assertRaises(ValueError):api_registry.load_registry_entries()
     image={'name':'fixture','family':'image_generation','scope':['image_generation'],'model':'gpt-image-2',
-        'api_type':'openai_images_edit','url':'https://example.invalid/images/edits','api_key':'dummy',
+        'api_type':'openai_images_edit','url':'https://example.invalid/images/edits','key_env':'QC_YC_FIXED_API_KEY',
         'allowed_roles':['main','scene','func','size'],'capabilities':['image_edit','reference_image','square_output'],
         'prompt_max_chars':20000,'protocol_profile':{'request_size':'1024x1024','output_contract':'square'}}
-    with patch.dict(os.environ,{'AMAZON_FACTORY_API_REGISTRY':json.dumps([image])}):
+    with patch.dict(os.environ,{'QC_YC_FIXED_API_KEY':'dummy','AMAZON_FACTORY_API_REGISTRY':json.dumps([image])}):
         test.assertTrue(model_router.validate_routes()[0])
         test.assertEqual([],model_router.validate_routes(required_scopes=('image_generation',))[0])
         test.assertEqual([],model_router.validate_routes(required_scopes=())[0])
     clients=[image,*[{'name':scope,'family':'gemini','scope':[scope],'protocol':'openai','base_url':'https://example.invalid/v1',
         'api_key':'dummy','model':'fixture-vision','capabilities':list(api_registry.REQUIRED_SCOPE_CAPABILITIES[scope])}
         for scope in ('visual_planning',)]]
-    with patch.dict(os.environ,{'AMAZON_FACTORY_API_REGISTRY':json.dumps(clients)}):
+    with patch.dict(os.environ,{'QC_YC_FIXED_API_KEY':'dummy','AMAZON_FACTORY_API_REGISTRY':json.dumps(clients)}):
         test.assertEqual([],model_router.validate_routes()[0])
         test.assertTrue(model_router.clients_for_scope('visual_planning'))
     for retired in ('async_image_generation','openai_chat_completions_image','highwayapi'):
-        with patch.dict(os.environ,{'AMAZON_FACTORY_API_REGISTRY':json.dumps([{**image,'api_type':retired}])}):
+        with patch.dict(os.environ,{'QC_YC_FIXED_API_KEY':'dummy','AMAZON_FACTORY_API_REGISTRY':json.dumps([{**image,'api_type':retired}])}):
             test.assertTrue(api_registry.validate_registry()[0])
             test.assertEqual([],api_registry.image_provider_names())
     from types import SimpleNamespace

@@ -111,6 +111,8 @@ class CopyV1ContractTests(unittest.TestCase):
                 data['rows'][data['child_map']['B1']]['description'] += ' Revised child text.'
                 with self.assertRaisesRegex(CopyPolishError, 'current child copy'):
                     _validate_artifact_provenance(data)
+        from core.copy_writer import load_copy_writer_config
+        self.assertFalse(load_copy_writer_config({'COPY_AI_KEY_ENV':'FIXTURE_MISSING_NAME','DEEPSEEK_API_KEY':'dummy'}).api_key)
         from core.copy_writer import _validate_copy_compliance
         for negative in ('Unlit design for your own lights.', 'Lights are not included.', 'No lights or ornaments are included.'):
             with self.assertRaisesRegex(CopyWriterError, 'lighting inclusion'):

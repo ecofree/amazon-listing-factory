@@ -1,0 +1,24 @@
+{
+  "US": {
+    "B0BQCM4ZL5": {
+      "source": "operator_confirmed_20261216",
+      "parts": {
+        "leaf": "Polyester",
+        "outer wrapping": "Polyester",
+        "internal trunk support": "Metal",
+        "branch support": "Metal"
+      },
+      "image_size": "Show nominal height only (7 ft per palm). Do not use conflicting catalog width or depth. Use a standalone height label where no measured endpoints are shown."
+    },
+    "B0CRR712N6": {
+      "source": "operator_confirmed_20261216",
+      "parts": {
+        "leaf": "Polyester",
+        "outer wrapping": "Polyester",
+        "internal trunk support": "Metal",
+        "branch support": "Metal"
+      },
+      "image_size": "Use 6 ft for height. The pictured crown spread of 48 inches applies only to the illustrated arrangement. Keep the pot dimensions on the pot. Do not use catalog width for crown spread."
+    }
+  }
+}

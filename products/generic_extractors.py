@@ -95,6 +95,8 @@ def product_pack_counts(value: str, *, title: str = "", display: bool = False) -
     if display:
         # Do not count cabinet doors / tree branches as additional whole units.
         text = re.sub(r'\b(?:(?:a\s+)?pair\s+of|both)\s+(?=' + product + ')', '2 ', text, flags=re.I)
+        # A unit count is a standalone integer, never the tail of a dimension.
+        text = re.sub(r'\b\d+(?:\.\d+)?(?:\s*[x×*]\s*\d+(?:\.\d+)?)+\b', ' ', text, flags=re.I)
         patterns = (rf'\b{count}\s+{product}',)
     counts = set()
     for pattern in patterns:
@@ -317,9 +319,12 @@ def extract_specs_by_fields(raw: dict[str, Any], field_labels: FieldLabels) -> d
             specs.pop('dimensions', None)
             for row in tuple_rows:
                 row['scope_conflict'] = 'dimension disagrees with another bound value for '+key
-            observations.extend(rows)
         else:
             specs.setdefault(key, values[0])
+    # A disputed axis invalidates the composite, not its independently labelled axes.
+    if any(row.get('scope_conflict') for row in tuple_rows):
+        for rows in projected.values():
+            observations.extend(rows)
     for key, unit_key in (
         ("height", "height_unit"),
         ("item_weight", "item_weight_unit"),

@@ -156,8 +156,7 @@ def build_release_manifest(*, job_dir: str | Path, plugin: ProductPlugin, limit:
             "child": task["child"],
             "role": task["role"],
             "role_prefix": role_prefix(task["role"]),
-            **({'optional_size_marks':True} if ((authority := task.get('measurement_authority') or {}).get('optional_source_marks')
-                 or role_prefix(task['role'])=='size' and authority.get('mode')=='source_image' and not authority.get('source_annotations')) else {}),
+            "template_priority": (task.get("image_direction") or {}).get("template_priority","normal"),
             "required_slot": False,
             "local_path": str(candidate.get("candidate_path") or ""),
             "candidate_sha256": str(candidate.get("candidate_sha256") or ""),
@@ -195,9 +194,9 @@ def build_release_manifest(*, job_dir: str | Path, plugin: ProductPlugin, limit:
     _assign_required_slots(rows, required_counts, selected_roles=named if source_coverage.get('scope_mode')!='production' else ())
     children = _child_status(rows, required_counts, expected_children)
     from .run_scope import requested_image_slots
-    minimum = requested_image_slots({'image_roles':named,'mode':source_coverage.get('scope_mode')},policy.counts) or [family if i == 1 else f'{family}_{i:02d}'
-                        for family, count in policy.counts.items() for i in range(1, count + 1)]
-    frozen = {child: minimum for child in expected_children} if active is None else {}
+    named_scope=requested_image_slots({'image_roles':named,'mode':source_coverage.get('scope_mode')},policy.counts)
+    frozen={child:named_scope or [r['role'] for r in rows if r['child']==child]
+            for child in expected_children} if active is None else {}
     production_completion = _production_task_completion(
         rows, expected_required=len(expected_children)*sum(required_counts.values()), source_coverage=source_coverage,
         frozen=frozen)
@@ -239,6 +238,59 @@ def release_submit_ready(manifest: dict[str, Any]) -> bool:
     ))
 
 
+def image_actionable(s):
+    return s.get('final_decision') in {'switch_provider','recover_local'} or (
+        s.get('final_decision')=='awaiting_generation' and (bool(s.get('receipt_evidence')) or
+        (s.get('request_outcome')!='unknown' and (s.get('recovery') or {}).get('remote_request_allowed') is not False)))
+
+
+def image_progress(release,job=None):
+    slots=release.get('rows',[])
+    completion=release.get('production_task_completion') or {}
+    required=completion.get('required',{})
+    approved=sum(s.get('final_decision')=='approved' for s in slots)
+    optional=[s for s in slots if not s.get('required_slot')]
+    coverage = release.get('source_inventory_coverage') or {}
+    unformed=completion.get('unformed_planned_slots',coverage.get('unformed_slots',[]))
+    inventory=coverage.get('rows',[])
+    covered=coverage.get('covered_count')
+    basis='sent_attachments'
+    unresolved=coverage.get('unresolved_count')
+    if (inventory or coverage.get('source_count')) and not (inventory and all('sent_attachments' in row for row in inventory)):
+        from .delivery_package import archived_source_count
+        covered=archived_source_count(job,release) if job and inventory else None
+        basis='archived_receipts' if covered is not None else 'unverified'
+        unresolved=None if covered is None else max(0,sum(r.get('status') not in {'reference_only','excluded_wrong_variant','outside_slot_selection'} for r in inventory)-covered)
+    pending=0
+    whole=[]
+    if job:
+        from .planning_journal import PlanningJournal, journal_path
+        for child in sorted({r['child'] for r in [*slots,*unformed,*inventory] if r.get('child')}):
+            path=journal_path(Path(job),child)
+            if not path.is_file():continue
+            try:book=read_json(path)
+            except (OSError,ValueError):continue  # The read-only planning detail reports damaged journals.
+            ids=PlanningJournal.pending_request_ids(book)
+            pending+=len(ids)
+            if any(book['requests'][key]['kind']=='plan' for key in ids):whole.append(child)
+    return {**({'planning_pending':pending,'waiting_children':whole} if pending else {}),
+        'requested_roles':coverage.get('requested_roles') or [],
+        'source_responded':coverage.get('responded_source_count'),
+        'full_image_delivery_complete':completion.get('full_image_delivery_complete'),
+        'source_count':coverage.get('source_count'),'source_covered':covered,'source_coverage_basis':basis,
+        'source_submitted':coverage.get('submitted_source_count'),'source_started':coverage.get('submission_started_source_count'),
+        'historical_coverage':coverage.get('covered_count') if basis!='sent_attachments' else None,
+        'source_unresolved':unresolved, 'unformed':len(unformed),
+        'reference_only':sum(r.get('status')=='reference_only' for r in coverage.get('rows',[])),
+        'planned_total':len({(r.get('child'),r.get('role')) for r in [*slots,*unformed]}),
+        'total':len(slots),'done':approved,'optional_total':len(optional),
+        'optional_done':sum(s.get('final_decision')=='approved' for s in optional),
+        'receipt_waiting':sum(s.get('final_decision')=='awaiting_receipt' or (s.get('request_outcome')=='unknown' and not image_actionable(s) and s.get('final_decision')!='approved') for s in slots),
+        'required_done':required.get('approved_count',0),'required_total':required.get('expected_count'),
+        'optional_waiting':sum(not s.get('required_slot') and s.get('final_decision')!='approved' and not image_actionable(s) for s in slots),
+        'actionable':sum(image_actionable(s) for s in slots)}
+
+
 def required_task_keys(manifest: dict[str, Any], children=()) -> set[tuple[str,str]]:
     """Use the same best-usable role slots for scheduling and release."""
     selected=set(children)
@@ -247,11 +299,8 @@ def required_task_keys(manifest: dict[str, Any], children=()) -> set[tuple[str,s
 
 
 def release_order_complete(manifest: dict[str, Any]) -> bool:
-    """All frozen outputs, not merely the minimum listing role coverage."""
-    rows = manifest.get('rows') or []
-    return (release_submit_ready(manifest) and bool(rows)
-            and manifest['production_task_completion'].get('frozen_inventory_complete') is True
-            and all(row.get('final_decision')=='approved' for row in rows))
+    """Qualified inventory. A finished test run can still have uncovered originals."""
+    return release_submit_ready(manifest) and manifest['production_task_completion'].get('full_image_delivery_complete') is True
 
 
 def receipt_source_attachments(record,key,path, *, include_pending=False):
@@ -377,6 +426,22 @@ def source_inventory_coverage(
         downloads.extend({'child': child, 'index': idx, 'status': 'missing',
                           'error': 'Frozen source has no download record'} for idx in indexes if (child,idx) not in present)
     named = scope.get('image_roles', [])
+    from .visual_design_kit import _read_previous,VISUAL_DESIGN_KIT_ARTIFACT
+    planned={};observed=set()
+    try:
+        if (job_path/'reports'/VISUAL_DESIGN_KIT_ARTIFACT).is_file():
+            design_issues=[]
+            kits=_read_previous(job_path,plugin.category_id,children=selected,issues=design_issues)
+            authority_errors.extend(f"{e['child']}: {e['reason']}" for e in design_issues)
+            for c,kit in kits.items():
+                if c in selected:
+                    planned[c]=kit['output_inventory']
+                    observed.update((c,r['source_id'],r['source_sha256'],r['input_revision_id']) for r in kit['source_references'])
+    except (OSError,ValueError,RuntimeError) as exc:
+        authority_errors.append('Plan inventory unavailable: '+str(exc)[:240])
+    task_keys={(r['child'],r['role']) for r in tasks}
+    unformed=[{'child':c,**slot} for c,slots in planned.items() for slot in slots if (c,slot['role']) not in task_keys]
+    missing_sources={(r['child'],r['source_id']) for r in unformed}
     sent = _sent_source_attachments(job_path,tasks,delivered_bindings,authority_errors)
     allocated = {}
     for task in tasks:
@@ -453,6 +518,11 @@ def source_inventory_coverage(
             })
             continue
         matches = sorted({use['role'] for use in uses})
+        if ((child,base['source_id'],base['source_sha256'],revision) in observed and not base['allocated_roles'] and not requests
+                and role in {'main','scene','func','size','reference_only'} and (child,base['source_id']) not in missing_sources):
+            coverage_rows.append({**base,'final_role':role,'source_intent_revision_id':revision,'image_task_roles':[],
+                'status':'outside_slot_selection','blocking_reason':'','disposition_reason':'Not used by the selected gallery'})
+            continue
         if role == "excluded_wrong_variant" or (role == "reference_only" and not base['allocated_roles'] and not uses):
             coverage_rows.append({**base, "final_role": role, "source_intent_revision_id": revision,
                                   "image_task_roles": [], "status": role, "blocking_reason": "",
@@ -518,15 +588,16 @@ def source_inventory_coverage(
     from .image_task_inputs import initial_output_inventory
     from .run_scope import requested_image_slots
     formed_children={t['child'] for t in tasks}
-    unformed=[]
     for child in sorted(selected):
-        if child in formed_children:continue
+        if child in planned or child in formed_children:continue
         available=[intents[child,row['source_index']] for row in coverage_rows if row['child']==child
                    and row.get('source_intent_revision_id') and row['final_role'] in {'main','func','scene','size','reference_only','review_required','excluded_wrong_variant'}]
         if any(r['role']!='excluded_wrong_variant' for r in available):
             counts=required_role_policy(plugin).counts
+            required=requested_image_slots(scope,counts) or [
+                family if index==1 else f'{family}_{index:02d}' for family,count in counts.items() for index in range(1,count+1)]
             unformed.extend({'child':child,**slot} for slot in initial_output_inventory(available,
-                requested_counts=counts,requested_roles=requested_image_slots(scope,counts)))
+                requested_counts=counts,requested_roles=required))
     return {
         "status": (
             "success"
@@ -541,6 +612,8 @@ def source_inventory_coverage(
         "excluded_count": sum(row["status"] == "excluded_wrong_variant" for row in coverage_rows),
         "covered_count": sum(bool(row['sent_attachments']) for row in coverage_rows),
         "submitted_source_count": sum(any(u['phase']!='local_submission_started' for u in row['request_attachments'])
+                                      for row in coverage_rows),
+        "responded_source_count": sum(any(u['phase'] in {'response_received','delivered'} for u in row['request_attachments'])
                                       for row in coverage_rows),
         "submission_started_source_count": sum(bool(row['request_attachments']) for row in coverage_rows),
         "unresolved_count": len(issues),
@@ -624,7 +697,7 @@ def _assign_required_slots(rows: list[dict[str, Any]], required: dict[str, int],
             candidates = [
                 row for row in rows
                 if str(row.get("child") or "") == child and row.get("role_prefix") == family
-                and (row['role'] in selected_roles if selected_roles else not row.get('optional_size_marks'))
+                and (not selected_roles or row['role'] in selected_roles)
             ]
             candidates.sort(key=lambda row: (rank.get(str(row.get("final_decision") or ""), 99), str(row.get("role") or "")))
             for row in candidates[: max(0, int(count))]:
@@ -668,7 +741,8 @@ def _production_task_completion(
     expected = {(child, role) for child, roles in frozen.items() for role in roles}
     expected.update((s['child'],s['role']) for s in (source_coverage or {}).get('unformed_slots',[]))
     formed = {(row['child'], row['role']) for row in rows}
-    scope_complete = bool(expected) and expected.issubset(formed) and bool(source_coverage) and not source_coverage.get('authority_errors')
+    scope_complete = (bool(expected) and expected.issubset(formed) and not required['not_formed_count']
+                      and bool(source_coverage) and not source_coverage.get('authority_errors'))
     in_scope_issues = [r for r in source_issues if not named or any(
         s.get('child') == r['child'] and s.get('source_id') == r['source_id'] and set(s.get('allocated_roles') or ()).intersection(named)
         for s in source_coverage['rows'])]
@@ -691,7 +765,7 @@ def _task_completion_section(rows: list[dict[str, Any]], *, require_nonempty: bo
     active = [
         {"child": row.get("child"), "role": row.get("role"), "decision": row.get("final_decision")}
         for row in rows
-        if row.get("final_decision") in {"awaiting_generation","recover_local","switch_provider"}
+        if image_actionable(row)
     ]
     approved = sum(row.get("final_decision") == "approved" for row in rows)
     terminal_other = len(rows) - approved - len(active)

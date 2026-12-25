@@ -9,12 +9,11 @@ from .image_provider_common import ImageGenerationError
 
 
 IMAGEGEN_OUTPUT_CACHE_VERSION = "imagegen-output-v13-visible-native-integrity"
-NATIVE_IMAGE_POLICY = "native-square-v2-visible-rgb-1024-4096"
+NATIVE_IMAGE_POLICY = "native-square-v3-visible-rgb"
 IMAGE_OUTPUT_MAX_BYTES = 32 * 1024 * 1024
 IMAGE_RESPONSE_MAX_BYTES = 48 * 1024 * 1024
 IMAGE_OUTPUT_MAX_DIMENSION = 4096
 IMAGE_OUTPUT_MAX_PIXELS = 4096 * 4096
-NATIVE_IMAGE_MIN_DIMENSION = 1024
 
 
 def _is_invalid_image_encoding(exc: OSError) -> bool:
@@ -38,10 +37,10 @@ def assert_native_image(data: bytes) -> dict:
             raise ValueError('Native image is empty or exceeds the output byte limit')
         with Image.open(BytesIO(data)) as image:
             width, height = image.size
-            if (width != height or min(width, height) < NATIVE_IMAGE_MIN_DIMENSION
+            if (width != height
                     or max(width, height) > IMAGE_OUTPUT_MAX_DIMENSION
                     or width * height > IMAGE_OUTPUT_MAX_PIXELS):
-                raise ValueError(f'Native canvas must be square, 1024..4096 pixels: {width}x{height}')
+                raise ValueError(f'Native canvas must be square within the pixel budget: {width}x{height}')
             image.verify()
         with Image.open(BytesIO(data)) as image:
             if ('A' in image.getbands() or 'transparency' in image.info) and image.convert('RGBA').getchannel('A').getextrema()[1] == 0:

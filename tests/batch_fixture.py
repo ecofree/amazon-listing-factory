@@ -32,24 +32,47 @@ def verify_scoped_wakes(test):
             revision='old-unscoped-hash' if kind=='legacy' else review_revision(job,ledger=ledger)
             ledger.complete(worker,state='exception',reason=kind,review_revision=revision)
             rows.append((row,revision,file_sha256(candidate)))
-        # Reopen a pre-change workspace with exhausted order/workspace settings.
-        with ledger.transaction() as db:
-            db.execute("UPDATE batch SET policy=?", (json.dumps({'workers':2,'max_paid_calls':0,'budget_microunits':0}),))
-            db.execute("UPDATE jobs SET state='waiting_budget',spec=json_set(spec,'$.max_paid_calls',0) WHERE id=?",(rows[0][0]['id'],))
-        ledger.pause();ledger.rebind_source(expected='before',revision='after',decision_id='source',reason='Retire spending limits')
+        ledger.pause()
+        before=ledger.rows()
+        ledger.rebind_source(expected='before',revision='after',decision_id='source',reason='Verified code only')
+        test.assertEqual(before,ledger.rows())
         formerly_waiting,content,legacy=rows
-        test.assertEqual('queued',next(r['state'] for r in ledger.rows() if r['id']==formerly_waiting[0]['id']))
-        test.assertEqual({'workers':2},ledger.settings()['policy'])
         test.assertFalse(ledger.requeue(content[0]['id'],review_revision=review_revision(Path(content[0]['path']),ledger=ledger)))
         test.assertFalse(ledger.requeue(legacy[0]['id'],review_revision=review_revision(Path(legacy[0]['path']),ledger=ledger)))
         test.assertTrue(ledger.settings()['paused'])
         ledger.pause(False)
-        worker=ledger.claim(ttl=60,key=formerly_waiting[0]['id'])
+        test.assertFalse(ledger.claim(ttl=60,key=formerly_waiting[0]['id']))
+        fresh=ledger.enqueue({'seed_asin':'B999999999'},root/'fresh')
+        ledger.initialized(fresh['id'])
+        worker=ledger.claim(ttl=60,key=fresh['id'])
         for n in range(8):
             ledger.reserve(key=worker['id'],lease=worker['lease'],service='image',request_id=f'resumed-{n}')
         test.assertEqual(10,ledger.cost()['admitted_requests'])
         ledger.complete(worker,state='completed')
         for row,_,digest in rows:test.assertEqual(digest,file_sha256(Path(row['path'])/'saved.png'))
+        ledger.pause()
+        old=ledger.enqueue({'seed_asin':'B111111111'},root/'queued')['id']
+        ledger.initialized(old)
+        ledger.record_alert(old,'needs_attention','Old task')
+        cut=dict(expected='after',revision='next',decision_id='isolate',reason='Keep history',isolate_existing=True)
+        ledger.rebind_source(**cut)
+        test.assertTrue(ledger.settings()['paused'])
+        test.assertFalse(ledger.rows(active_only=True))
+        test.assertFalse(ledger.claim_notice())
+        test.assertEqual('queued',next(r['state'] for r in ledger.rows() if r['id']==old))
+        new=ledger.enqueue({'seed_asin':'B222222222'},root/'new')['id']
+        ledger.initialized(new)
+        ledger.rebind_source(**cut)  # Retrying the same decision cannot sweep in later orders.
+        ledger.pause(False)
+        test.assertIsNone(ledger.claim(ttl=60,key=old))
+        worker=ledger.claim(ttl=60)
+        test.assertEqual(new,worker['id'])
+        ledger.complete(worker,state='completed')
+        ledger.pause()
+        ledger.rebind_source(expected='next',revision='next',decision_id='return-one',
+                             reason='Only the selected order',restore_orders=[old])
+        test.assertEqual({new,old},{r['id'] for r in ledger.rows(active_only=True)})
+        test.assertEqual(10,ledger.cost()['admitted_requests'])
 def verify_closed_planning_receipt(test):
     from core import production_batch as batch
     from core.planning_journal import PlanningJournal,journal_path
@@ -60,7 +83,7 @@ def verify_closed_planning_receipt(test):
         child=family['family']['children'][0]['asin']
         ensure_run_scope(job_dir=job,child_ids=(child,))
         book=PlanningJournal(journal_path(job,child),child=child,scope_key=journal_scope(job,child))
-        key=book.reserve('tool_calls',context={'roles':['scene'],'provider':'fixture'})
+        key=book.reserve('plan',context={'provider':'fixture'})
         book.physical(key,1);book.settle(key)
         ledger=BatchLedger(job.parent/'closed.sqlite')
         ledger.create(policy={},source_revision='closed-test')
@@ -236,11 +259,12 @@ def verify_selected_stage_batch(test):
               'sku_prefix':'EXACT','config_path':str(config),'purpose':'selected_production','child_ids':selected,'stages':['fetch']}
         ledger=batch.create_batch(root/'ledger.sqlite',{'policy':policy,'jobs':[spec]})
         test.assertEqual('accepted',ledger.enrollment_results[0]['status'])
-        for invalid in ({'purpose':'production'},{'child_ids':[]},{'child_ids':[selected[0]]*2},
+        for invalid in ({'purpose':'production'},{'retry_initial_planning':'false'},{'child_ids':[]},{'child_ids':[selected[0]]*2},
                         {'purpose':'family_production'}):
             with test.assertRaises(ValueError):
                 batch.create_batch(ledger.path,{'policy':policy,'jobs':[{**spec,**invalid}]})
         ledger.pause(False);row=ledger.claim(ttl=60);job=Path(row['path']);calls=[]
+        test.assertIs(read_json(job/'job.json')['retry_initial_planning'],True)
         full_members=['B000000004','B000000005','B000000006']
         class Client:
             def fetch_product(self,asin):
@@ -326,13 +350,14 @@ def verify_selected_stage_batch(test):
                 ledger.revise_order(row['id'],spec=revised,expected_spec=identity(original),decision_id='change-scope',reason='fixture')
 
         image={key:spec[key] for key in ('seed_asin','category','config_path')}
-        image.update(purpose='image_test')
+        image.update(purpose='image_test',retry_initial_planning=False)
         for stage in ('copy','publish','template'):
             with test.assertRaisesRegex(ValueError,'图片测试只运行'):
                 batch.create_batch(ledger.path,{'policy':policy,'jobs':[{**image,'stages':['fetch',stage]}]})
         ledger=batch.create_batch(ledger.path,{'policy':policy,'jobs':[image,{**full,'seed_asin':full_members[0]}]})
         test.assertEqual(['accepted','accepted'],[item['status'] for item in ledger.enrollment_results])
         image_row=ledger.claim(ttl=60);calls.clear();stages=[]
+        test.assertIs(read_json(Path(image_row['path'])/'job.json')['retry_initial_planning'],False)
         test.assertNotEqual(row['id'],image_row['id'])
         test.assertNotEqual(row['path'],image_row['path'])
         real_stage=production._run_stage
@@ -379,7 +404,8 @@ def verify_selected_stage_batch(test):
                          unformed_planned_slots=[{'child':children[1],'role':'size'}])
             with patch('core.release_manifest.build_release_manifest',return_value={**full,'production_task_completion':pending}):
                 batch._settle(ledger,image_row)
-            test.assertIn('图位 1/2，原图实发',done.call_args.kwargs['reason'])
+            test.assertIn('图位 1/2，网关确认',done.call_args.kwargs['reason'])
+            test.assertIn('参与交付的原图',done.call_args.kwargs['reason'])
             test.assertIn(children[1]+'/size 未形成',done.call_args.kwargs['reason'])
             export.unlink()
             batch._settle(ledger,image_row)
@@ -389,38 +415,6 @@ def verify_selected_stage_batch(test):
         test.assertEqual('rejected',denied['status'])
         test.assertIn('只交付本地成图',denied['error'])
 
-        # A delivered gallery can still own a single pending planning revision.
-        from threading import Event
-        from core.planning_identity import journal_scope
-        from core.planning_journal import PlanningJournal,journal_path
-        from core.release_manifest import RELEASE_ARTIFACT
-        child=children[0];key=image_row['id'];decision='change-framing'
-        book=PlanningJournal(journal_path(job_path,child),child=child,scope_key=journal_scope(job_path,child))
-        trace=job_path/'reports'/'pending-framing';trace.mkdir()
-        original=book.reserve('tool_calls',context={'roles':['main'],'provider':'fixture','trace':trace.relative_to(job_path).as_posix()})
-        book.physical(original,1);book.settle(original)
-        export.write_bytes(b'current frozen image');write_json(job_path/'reports'/RELEASE_ARTIFACT,full)
-        note={'authority':'planning','child':child,'role':'main','reason':'Reframe the same product'}
-        ledger.begin_action(key,decision,note);ledger.queue_revision(key,decision,note)
-        worker=ledger.claim(ttl=60,key=key)
-        ledger.revision_execution(key,worker['lease'],decision,waiting={'evidence':'original','reason':'Original planning request awaits reconciliation: '+original})
-        with patch('core.release_manifest.build_release_manifest',return_value=full):
-            batch._settle(ledger,worker)
-        def current():return next(r for r in ledger.rows() if r['id']==key)
-        test.assertEqual('completed',current()['state'])
-        batch._poll_source_receipts(ledger,[current()],Event())
-        test.assertIsNone(ledger.claim(ttl=60,key=key))
-        body=trace/'raw_response.txt';body.write_text('{"decisions":[]}',encoding='utf-8')
-        book.settle(original,result_path=body.relative_to(job_path).as_posix(),result_sha256=file_sha256(body))
-        batch._poll_source_receipts(ledger,[current()],Event())
-        intent,=ledger.revision_intents(key)
-        test.assertEqual((decision,original,'queued'),(intent['decision_id'],intent['original_arrival']['request_id'],intent['outcome']))
-        test.assertEqual(1,book.read()['requests'][original]['physical_count'])
-        worker=ledger.claim(ttl=60,key=key)
-        ledger.revision_execution(key,worker['lease'],decision,completed=True)
-        with patch('core.release_manifest.build_release_manifest',return_value=full):
-            batch._settle(ledger,worker)
-        test.assertEqual(('completed',digest),(current()['state'],file_sha256(export)))
 
         full_row=ledger.claim(ttl=60);calls.clear()
         with patch.dict('os.environ',{},clear=False),patch.object(apify,'ApifyClient',return_value=Client()):
@@ -460,7 +454,7 @@ def verify_delivery_contract(test):
         from copy import deepcopy
         from core.image_tasks import _task_fingerprint
         from core.candidate_state import CandidateStateError
-        changed=deepcopy(task);changed['image_direction']['visual_goal']+=' A changed presentation request.'
+        changed=deepcopy(task);changed['family_art_direction']['style']+=' A changed presentation request.'
         changed['task_fingerprint']=changed['input_revision_id']=_task_fingerprint(changed)
         with test.assertRaisesRegex(CandidateStateError,'stored|Stored'):
             current_candidate(job,changed)

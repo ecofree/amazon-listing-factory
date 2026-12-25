@@ -11,7 +11,7 @@ from typing import Any
 from .api_registry import image_provider_identity_key, image_provider_physical_identity
 from .imagegen_artifacts import (
     assert_image_output, assert_native_image, normalize_native_image, NATIVE_IMAGE_POLICY,
-    NATIVE_IMAGE_MIN_DIMENSION, IMAGE_OUTPUT_MAX_DIMENSION,
+    IMAGE_OUTPUT_MAX_DIMENSION,
     imagegen_output_marker,
     publish_staged_imagegen_output,
     replace_output,
@@ -25,7 +25,7 @@ from .image_upscale import (
 from .image_provider_common import CandidateCommitError
 from .io import file_sha256, read_json, write_json
 from .paths import resolve_job_owned_path
-from .image_reference_context import reference_semantics, validate_reference_set, canonical_selection_text
+from .image_reference_context import reference_semantics, validate_reference_set
 
 
 class CandidateStateError(CandidateCommitError):
@@ -226,9 +226,7 @@ def commit_candidate_output(job_dir: str | Path, task: dict[str, Any], data: byt
         raise CandidateStateError(f"Immutable candidate already exists: {output}")
     if staging.exists():
         staging.unlink()
-    # Providers commonly return 1024x1024.  Size the bytes before the
-    # CandidateManifest is written so candidate, publish and template all
-    # refer to the exact same 1600x1600 publication artifact.
+    # Validate native square pixels before creating the shared publication artifact.
     native_image = assert_native_image(data)
     normalized = normalize_native_image(data)
     upscale_started = time.monotonic()
@@ -355,7 +353,7 @@ def _equivalent_request(job_path, manifest, task):
     path = _job_owned_path(job_path, str(manifest.get('prompt_path') or ''))
     if not path.is_file() or not _prompt_trace_current(job_path, manifest):
         return False
-    recorded = canonical_selection_text(path.read_text(encoding='utf-8'))
+    recorded = path.read_text(encoding='utf-8')
     from .image_tasks import _recorded_task_prompt
     if manifest.get('task_fingerprint') == task.get('task_fingerprint') and recorded == _recorded_task_prompt(job_path, task, issued=True):
         return True
@@ -592,7 +590,7 @@ def _recover_bound_manifest(job_path: Path, manifest: dict[str, Any], task: dict
         "state": "manifest_recovered",
         **({'reuse_evidence': {'original_task_fingerprint': manifest['task_fingerprint'],
             'current_task_fingerprint': task['task_fingerprint'], 'candidate_sha256': sha, 'basis': 'same_edit_instructions_and_attachment_bytes',
-            'current_prompt_sha256': hashlib.sha256(canonical_selection_text(_job_owned_path(job_path, manifest['prompt_path']).read_text(encoding='utf-8')).encode('utf-8')).hexdigest()}}
+            'current_prompt_sha256': hashlib.sha256(_job_owned_path(job_path, manifest['prompt_path']).read_text(encoding='utf-8').encode('utf-8')).hexdigest()}}
            if equivalent else {'reuse_evidence':{'original_task_fingerprint':read_json(_job_owned_path(job_path,manifest['contract_adoption']['proof']['request']['candidate']['path']))['task_fingerprint'],
                'current_task_fingerprint':task['task_fingerprint'],'candidate_sha256':sha,'basis':'explicit_current_contract_adoption',
                'current_prompt_sha256':manifest['contract_adoption']['proof']['current_prompt_sha256']}}
@@ -624,7 +622,7 @@ def _validate_manifest_binding(job_path: Path, manifest: dict[str, Any], task: d
     if (not isinstance(native, dict) or set(native) != {'policy', 'sha256', 'size'}
             or native['policy'] != NATIVE_IMAGE_POLICY or not re.fullmatch('[0-9a-f]{64}', str(native['sha256']))
             or not isinstance(native['size'], list) or len(native['size']) != 2
-            or any(type(n) is not int or not NATIVE_IMAGE_MIN_DIMENSION <= n <= IMAGE_OUTPUT_MAX_DIMENSION for n in native['size'])
+            or any(type(n) is not int or not 0 < n <= IMAGE_OUTPUT_MAX_DIMENSION for n in native['size'])
             or native['size'][0] != native['size'][1]):
         raise CandidateStateError('CandidateManifest has no valid native integrity evidence')
     _validate_postprocess(manifest)

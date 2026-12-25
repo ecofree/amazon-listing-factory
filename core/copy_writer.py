@@ -140,7 +140,7 @@ def load_copy_writer_config(env: dict[str, str] | None = None) -> CopyWriterConf
         enabled_raw = values.get("COPY_AI_ENABLED", "true")
     enabled = str(enabled_raw).strip().lower() not in {"0", "false", "no", "off"}
     key_env = values.get("COPY_AI_KEY_ENV") or "DEEPSEEK_API_KEY"
-    api_key = values.get(key_env, "") or values.get("DEEPSEEK_API_KEY", "")
+    api_key = values.get(key_env, "")
     base_url = values.get("COPY_AI_BASE_URL") or values.get("DEEPSEEK_BASE_URL") or "https://api.deepseek.com"
     model = values.get("COPY_AI_MODEL") or values.get("DEEPSEEK_MODEL") or "deepseek-chat"
     timeout_raw = values.get("AMAZON_FACTORY_COPY_TIMEOUT") or values.get("COPY_AI_TIMEOUT") or "30"
@@ -1552,15 +1552,8 @@ def _validate_copy_compliance(
         members = product_specific.get('_child_facts') or [product_specific]
         negative = bool(re.search(r'\bunlit\b|\b(?:without|no) (?:built[- ]in |included |pre[- ]installed )?lights\b|\blights (?:are )?not included\b', text, re.I))
         positive = bool(re.search(r'\bpre[- ]?lit\b|\b(?:includes?|included|built[- ]in|pre[- ]installed) (?:\d+ )?(?:LED )?lights\b', text, re.I))
-        states = []
-        for member in members:
-            count = str(member.get('light_count', '')).replace(',', '').strip()
-            state = (float(count) > 0) if re.fullmatch(r'\d+(?:\.\d+)?', count) else None
-            if state is None:
-                state = {'true':True,'false':False}.get(str(member.get('light_included', '')).casefold())
-            if state is None and str(member.get('light_type', '')).casefold() in {'unlit', 'no lights', 'none'}:
-                state = False
-            states.append(state)
+        from .product_family import lighting_state
+        states = [lighting_state(member) for member in members]
         if (negative and not all(state is False for state in states)) or (positive and any(state is False for state in states)):
             violations.append('lighting inclusion contradicts supplied child facts')
     from .copy_measurements import copy_measurement_issues, bind_copy_quantity_claims

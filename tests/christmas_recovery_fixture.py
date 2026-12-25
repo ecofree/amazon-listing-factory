@@ -33,7 +33,7 @@ def verify_unsent_budget_and_account(test):
             patch.object(vision, '_record_vision_model_event'):
         journal = PlanningJournal(Path(tmp)/'budget.json', child='B1', scope_key='scope')
         def invoke():
-            identity = journal.reserve('tool_calls')
+            identity = journal.reserve('plan')
             counts = []
             def observe(event):
                 if event.get('event') == 'request_count':
@@ -53,7 +53,7 @@ def verify_unsent_budget_and_account(test):
             with test.assertRaises(VisionRequestError):
                 invoke()
             post.assert_not_called()
-        test.assertEqual(0, registered_calls(journal.read(),'tool_calls'), 'Unsent work must release its reservation')
+        test.assertEqual(0, registered_calls(journal.read(),'plan'), 'Unsent work must release its reservation')
         try:
             success = json.dumps({'choices':[{'message':{'content':'ok'}}]})
             error = urllib.error.HTTPError('https://offline.invalid', 402, 'insufficient_balance', {},
@@ -71,14 +71,14 @@ def verify_unsent_budget_and_account(test):
                 test.assertEqual('ok', result)
                 test.assertEqual([0,1,2], counts)
                 test.assertEqual(['Bearer fixture-key-a','Bearer fixture-key-b'], sent_keys)
-            test.assertEqual(2, registered_calls(journal.read(),'tool_calls'), 'Both physical submissions remain charged')
+            test.assertEqual(2, registered_calls(journal.read(),'plan'), 'Both physical submissions remain charged')
             # Already known unavailable account: no new request and no consumption.
             with patch.object(vision, 'ordered_gemini_clients', return_value=clients[:2]), \
                     patch.object(vision, '_post_json_once') as post:
                 with test.assertRaises(VisionRequestError):
                     invoke()
                 post.assert_not_called()
-            test.assertEqual(2, registered_calls(journal.read(),'tool_calls'))
+            test.assertEqual(2, registered_calls(journal.read(),'plan'))
         finally:
             reset_provider_run_circuits()
 
@@ -94,12 +94,12 @@ def verify_gateway_wait(test):
                                sleep=lambda _seconds:clock.__setitem__(0,clock[0]+30))
     task = dict(logical_task_id='generate:B1:scene', child='B1', role='scene', providers=['p'])
     with patch.object(routing,'provider_run_circuit_open',return_value=False),patch.object(routing,'provider_runtime_circuit_key',return_value='offline'),\
-            patch.object(routing,'provider_attempts',return_value=1),patch.object(routing,'provider_timeout_seconds',return_value=420),\
+            patch.object(routing,'provider_timeout_seconds',return_value=420),\
             patch.object(routing,'provider_concurrency_slot'),patch.object(routing,'admit_provider_probe',return_value=True),\
             patch.object(routing,'_generate_with_provider_deadline') as post:
         for seconds in (2,5):
             with test.assertRaises(ProviderQueueUnavailable):
-                routing.generate_with_provider_retries(provider_name='offline',image_input_paths=[],prompt='offline',total_timeout_seconds=seconds)
+                routing.send_provider_request(provider_name='offline',image_input_paths=[],prompt='offline',total_timeout_seconds=seconds)
         post.assert_not_called()
     with tempfile.TemporaryDirectory() as tmp, \
             patch.object(health, 'model_call_health_ledger_path', return_value=Path(tmp)/'health.json'), \
@@ -180,6 +180,9 @@ def verify_equivalent_facts(test):
     original={'product.specs.base_type':'base type: Stand'}
     confirmed={**original,'product.fact_resolutions.base_type':json.dumps({'status':'confirmed','value':'Stand','evidence':[{'source':'attributes'}]})}
     test.assertTrue(same_fact_meaning(original,confirmed))
+    dims={'product.specs.dimensions':'5"D x 20"W x 32"H'}
+    test.assertTrue(same_fact_meaning(dims,{'product.specs.dimensions':'5 in D x 20 in W x 32 in H'}))
+    test.assertFalse(same_fact_meaning(dims,{'product.specs.dimensions':'5 in W x 20 in D x 32 in H'}))
     test.assertNotEqual(fact_identity(original),fact_identity(confirmed),'Persisted identities are never rewritten')
     for status,value in [('conflicted','Stand'),('unconfirmed','Stand'),('confirmed','Pot')]:
         changed={**confirmed,'product.fact_resolutions.base_type':json.dumps({'status':status,'value':value,'candidates':[value]})}
@@ -261,5 +264,3 @@ def verify_saved_lane_and_accounting(test):
         test.assertEqual(1,candidate_inventory(job)['candidate_manifest_unreadable_count'])
         test.assertEqual('interrupted',runtime_presence(job,{'status':'running'})['runtime_status'])
         with job_run_lock(job):test.assertEqual('active',runtime_presence(job,{'status':'running'})['runtime_status'])
-    from core.planning_feedback import output_budget
-    test.assertLessEqual(output_budget({'work_kind':'create_draft','draft':{'text':'x'*30000}}),7000)

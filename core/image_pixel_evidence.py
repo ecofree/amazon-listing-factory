@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any
 
 
-PIXEL_EVIDENCE_VERSION = "local-pixels-v24-local-detail"
+PIXEL_EVIDENCE_VERSION = "local-pixels-v29-photo-framing"
 
 
 def inspect_image_pixel_evidence(path: Path) -> dict[str, Any]:
@@ -41,9 +41,8 @@ def inspect_image_pixel_evidence(path: Path) -> dict[str, Any]:
             for tile, edge_tile in [(sample.crop(box), edges.crop(box))]
         )
         regions, capped_rulers, studio_labels, edge_candidates = _diagram_and_label_regions(image) if has_content else ([], [], [], [])
-        caption,caption_regions = _caption_evidence(image) if has_content else (False,[])
+        caption,caption_regions,scale_labels = _caption_evidence(image) if has_content else (False,[],[])
         whole_image_caption = caption and not caption_regions
-        caption_regions.extend(region for region in studio_labels if region not in caption_regions)
         demonstrations = _demonstration_regions(image) if has_content else []
         border_sample=np.asarray(image.resize((80,80)))
         edge=np.concatenate((border_sample[0],border_sample[-1],border_sample[:,0],border_sample[:,-1]))
@@ -62,6 +61,9 @@ def inspect_image_pixel_evidence(path: Path) -> dict[str, Any]:
             if edge_candidates and not demonstrations:
                 demonstrations = _inset_demonstrations(image)
                 caption_regions.extend(demonstrations)
+        caption_regions.extend(region for region in studio_labels if region not in caption_regions)
+        sparse=bool(scale_labels and not (white_background or regions or capped_rulers or caption_regions))
+        if sparse:regions=scale_labels
         cropped_detail = has_content and (clipped_cutout or not white_background
             and not (regions or caption or demonstrations or studio_labels)
             and (bool(localized) or _cropped_detail_view(image)))
@@ -77,6 +79,8 @@ def inspect_image_pixel_evidence(path: Path) -> dict[str, Any]:
         "has_content": has_content,
         "photo_detail": has_content and detailed_tiles >= 9,
         "cropped_detail": cropped_detail,
+        "framing": (_photo_framing(image) if has_content and detailed_tiles >= 9 and not
+                    (white_background or regions or demonstrations or cropped_detail or studio_labels) else ''),
         "clipped_cutout": clipped_cutout,
         "complete_view_candidate": bool(white_background and has_content and not clipped_cutout
             and not (regions or caption or demonstrations or studio_labels) and (pale_cutout or detailed_tiles >= 9)),
@@ -84,6 +88,7 @@ def inspect_image_pixel_evidence(path: Path) -> dict[str, Any]:
         "isolated_product_view": pale_cutout,
         "has_callout_text": bool(regions or caption_regions or caption),
         "dimension_regions": regions,
+        "isolated_unit_labels": sparse,
         "demonstration_regions": demonstrations,
         "capped_rulers": capped_rulers,
         "edge_candidates": edge_candidates,
@@ -92,6 +97,64 @@ def inspect_image_pixel_evidence(path: Path) -> dict[str, Any]:
         "studio_labels": studio_labels,
         "caption_regions": caption_regions,
     }
+
+
+def _photo_framing(image):
+    """Framing hints only. Do not infer product identity, part count or materials."""
+    import numpy as np
+    from scipy import ndimage
+
+    gray = ndimage.gaussian_filter(np.asarray(image.convert("L").resize((160, 160)), float), .9)
+    dy, dx = np.abs(np.gradient(gray))
+    edges = np.maximum(dy, dx) > 13
+    # Multiple disconnected outlines surrounded by a quiet margin. A single
+    # inset or a pair of products on white is not a flat lay of components.
+    if not any(edge.any() for edge in (edges[:4], edges[-4:], edges[:, :4], edges[:, -4:])):
+        outlines, _ = ndimage.label(ndimage.binary_dilation(edges), np.ones((3, 3)))
+        spans = [max(x.stop-x.start, y.stop-y.start) for y,x in ndimage.find_objects(outlines)]
+        if sum(span >= 32 for span in spans) >= 3:
+            return 'separate'
+
+    low, high = np.percentile(gray, (5, 95))
+    shapes, _ = ndimage.label(gray < low + .3 * (high-low), np.ones((3, 3)))
+    area = np.bincount(shapes.ravel())
+    crossings = 0
+    for label in np.flatnonzero(area[1:] >= gray.size * .03) + 1:
+        region = shapes == label
+        center = region[40:-40,40:-40].mean()
+        if center < .08:
+            continue
+        sides = [side.mean() for side in (region[:3], region[-3:], region[:,:3], region[:,-3:])]
+        if not any(sides) and center > .3 and np.count_nonzero(np.diff(region[:,60:100].mean(1) > .5)) >= 8:
+            return 'open_structure'
+        if sum(s > .01 for s in sides) >= 3:
+            crossings += 1
+        if min(sides) > .05 or center > .3 and max(sides) > .04 and area[label] > .20*gray.size:
+            return 'close'
+    if crossings >= 2:
+        return 'close'
+
+    # A central blank divider spanning the photograph separates panels.
+    if any(np.any(np.std(data[60:100], axis=1) < 5) for data in (gray, gray.T)):
+        return ''
+    # Check for a substantial outline inside the image, allowing small gaps
+    # and perspective. Only a positive hint when choosing a subject photo.
+    def spans(gradient, axis):
+        mask = ndimage.maximum_filter1d(gradient, 5, axis=axis) > 9
+        lines = mask if axis else mask.T
+        score = lines[16:-16].sum(0)
+        peaks = np.flatnonzero((ndimage.maximum_filter1d(score, 11)==score) & (score>=44))
+        peaks = peaks[np.argsort(-score[peaks])[:12]]
+        return lines.cumsum(0), [(i,j) for i in peaks for j in peaks if 5<i<j<154 and j-i>=60]
+    x, cols = spans(dx, 1)
+    y, rows = spans(dy, 0)
+    for left, right in cols:
+        for top, bottom in rows:
+            if ((left < 60 and right > 100 or top < 60 and bottom > 100) and
+                    min(x[bottom,i]-x[top,i] for i in (left,right)) >= .8*(bottom-top) and
+                    min(y[right,i]-y[left,i] for i in (top,bottom)) >= .8*(right-left)):
+                return 'framed'
+    return ''
 
 
 def _inset_demonstrations(image):
@@ -165,7 +228,10 @@ def _diagram_and_label_regions(image):
     sample.thumbnail((768, 768))
     rgb = np.asarray(sample).astype("int16")
     height, width = rgb.shape[:2]
-    capped_rulers = _capped_ruler_regions(rgb) or _white_diagram_regions(rgb)
+    capped_rulers = _capped_ruler_regions(rgb)
+    hints = []
+    if not capped_rulers:
+        hints, capped_rulers = _white_diagram_regions(rgb)
     edge_candidates = []
     rules = []
     for vertical, data in ((False, rgb), (True, rgb.transpose(1, 0, 2))):
@@ -265,6 +331,8 @@ def _diagram_and_label_regions(image):
                     regions.append({"box":box,"rotation":90 if vertical else 0})
     # A lone texture cluster in a lifestyle photograph is insufficient evidence of a diagram.
     regions = sorted(regions,key=lambda r:(r["box"][1],r["box"][0])) if len(regions)>=2 else []
+    # White panel borders locate possible inscriptions but do not establish a ruler.
+    regions.extend(box for box in hints if box not in regions)
     regions.extend(box for box in capped_rulers if box not in regions)
     regions.extend(box for box in edge_candidates if box not in regions)
     return regions, capped_rulers, _studio_label_regions(rgb), edge_candidates
@@ -275,7 +343,7 @@ def _studio_label_regions(rgb):
     import numpy as np
     from scipy import ndimage
     from scipy.spatial import cKDTree
-    white = rgb.min(axis=2) > 230
+    white = rgb.min(axis=2) >= 210
     # Each caption has its own neutral surround, even on an otherwise photographic canvas.
     if not white.any():
         return []
@@ -311,13 +379,18 @@ def _studio_label_regions(rgb):
     return sorted(regions,key=lambda region:region['box'])
 
 
+def has_edge_scale(regions):
+    return any(((x1<=200 or x0>=800) and y1-y0>=500) or ((y1<=200 or y0>=800) and x1-x0>=500)
+               for x0,y0,x1,y1 in (r['box'] for r in regions if isinstance(r,dict) and 'box' in r))
+
+
 def _white_diagram_regions(rgb):
-    """Find perpendicular measurement rules, or a collinear rule interrupted by a printed dimension."""
+    """Separate OCR regions from margin scales and aligned strokes interrupted by ink."""
     import numpy as np
     from scipy import ndimage
     height, width = rgb.shape[:2]
     if min(height,width) < 40 or (rgb[::8,::8].min(2) > 237).mean() < .48:
-        return []
+        return [], []
     axes=[]; interrupted=[]
     for vertical, data in ((False, rgb), (True, rgb.transpose(1,0,2))):
         above, middle, below = data[:-6], data[3:-3], data[6:]
@@ -346,8 +419,8 @@ def _white_diagram_regions(rgb):
                     interrupted.extend((prior,spans[-1]))
             segments.append((y,xs.start,xs.stop,spans[-1]))
         axes.append(spans)
-    if all(axes):return axes[0]+axes[1]
-    return interrupted
+    regions=axes[0]+axes[1] if all(axes) else interrupted
+    return regions, regions if has_edge_scale(regions) else interrupted
 
 
 def _capped_ruler_regions(rgb):
@@ -422,6 +495,9 @@ def _demonstration_regions(image):
     hsv = np.asarray(view.convert('HSV'))
     neutral = (rgb.min(axis=2) >= 200) & (np.ptp(rgb,axis=2) <= 29)
     ink = (hsv[:,:,1] >= 125) & (hsv[:,:,2] >= 85)
+    # A change of hue inside a single object cannot isolate a printed symbol.
+    objects,_ = ndimage.label(~neutral,structure=np.ones((3,3),bool))
+    sizes=np.bincount(objects.ravel())
     symbols = []
     hue = (hsv[:,:,0].astype(int)+11)//22 % 12
     for tone in np.unique(hue[ink]):
@@ -434,10 +510,7 @@ def _demonstration_regions(image):
                 continue
             mask=marks[obj]==index
             if not .18 <= mask.mean() <= .76:continue
-            # Surrounding white space differentiates printed arrows from repetitions in photographic texture.
-            pad=max(3,min(h,w))
-            margin=neutral[max(0,sy.start-pad):sy.stop+pad,max(0,sx.start-pad):sx.stop+pad]
-            if margin.mean()<.39:continue
+            if sizes[objects[obj][mask][0]]>mask.size:continue
             box=(sx.start,sy.start,sx.stop,sy.stop)
             shape=np.array(Image.fromarray(mask).resize((22,14),resample=Image.Resampling.NEAREST))
             symbols.append((box,tone,shape))
@@ -495,14 +568,12 @@ def _caption_evidence(image: Any):
     gray = luminance.copy()
     gray.thumbnail((512, 512))
     if _has_caption_band(np.asarray(gray), margin=False):
-        return True,[]
-    # A tighter view can isolate caption cards from dense photo texture.
+        return True,[],[]
     luminance.thumbnail((768, 768))
     pixels = np.asarray(luminance)
     strip_height = max(1, round(pixels.shape[0] * .22))
     if _has_caption_band(pixels[:strip_height],margin=True) or _has_caption_band(pixels[-strip_height:],margin=True):
-        return True,[]
-    if max(image.size)<=768:return False,[]
+        return True,[],[]
     fine=image.convert('L');fine.thumbnail((1200,1200))
     a=np.asarray(fine);h,w=a.shape
     crops=[]
@@ -526,6 +597,7 @@ def _caption_evidence(image: Any):
                     bands.append({'box':[round(left*1000/w),max(0,round((top-5)*1000/h)),
                                          round(right*1000/w),min(1000,round((bottom+5)*1000/h))],'rotation':0})
             if len(bands)>=2:crops.extend(bands)
+    scale_labels=[]
     if not crops:
         # Sparse charts have small inscriptions separated by the product outline.
         # A single clock, logo or prop label cannot establish a distributed chart.
@@ -537,7 +609,33 @@ def _caption_evidence(image: Any):
                 region=np.s_[y[0]:y[-1]+1,x[0]:x[-1]+1]
                 glyph_regions+=bool(_aligned_glyphs(ink[region],True,pixels[region]))
         if glyph_regions>=3:crops.append({'box':[0,0,1000,1000],'rotation':0})
-    return bool(crops),crops
+        else:
+            scale_labels=_distributed_units(ink)
+            if scale_labels:
+                light=(pixels>210)&(pixels.astype('int16')-_local_extrema(pixels,np.minimum)>35)
+                scale_labels.extend(_distributed_units(light,angle=True))
+    return bool(crops),crops,scale_labels
+
+
+def _distributed_units(ink,*,angle=False):
+    # Short inscriptions end in a pair of raised strokes. Require separate
+    # locations. Only transcription can establish a value or product ownership.
+    from bisect import bisect_left,bisect_right
+    h,w=ink.shape
+    strokes=sorted((x,y,r,b) for x,y,r,b,area in _stroke_boxes(ink) if 4<=b-y<=54 and 1<=r-x<=1.2*(b-y) and area>=5)
+    ticks=[s for s in strokes if s[3]-s[1]<=16 and ((s[2]-s[0])>.8*(s[3]-s[1]))==angle]
+    lines=[]
+    for x,y,r,b in ticks:
+        t=b-y
+        if not angle and not any(0<=u-r<=t*.65 and abs(v-y)<=1 and abs(j-b)<=1 for u,v,i,j in ticks[bisect_left(ticks,(r,)):bisect_right(ticks,(r+t,))]):continue
+        digits=[p for p in strokes[bisect_left(strokes,(x-8*t,)):bisect_left(strokes,(x,))] if 0<=x-p[2]<=4*t and abs(p[1]-y)<=t*.35 and 2*t<=p[3]-p[1]<=4*t]
+        if len(digits)<2 or x-max(p[2] for p in digits)>t:continue
+        if angle and (len(digits)<3 or ink[y+2:b-2,x+2:r-2].all()):continue
+        start=min(p[0] for p in digits)-8*t
+        box=[max(0,round(start*1000/w)),max(0,round((y-2*t)*1000/h)),
+             min(1000,round((r+4*t)*1000/w)),min(1000,round((b+6*t)*1000/h))]
+        if all(abs(x-i)+abs(y-j)>max(w,h)*.2 for i,j,_ in lines):lines.append((x,y,box))
+    return [{'box':box,'rotation':0} for _,_,box in lines] if angle or len(lines)>=2 else []
 
 
 def _has_caption_band(pixels: Any, *, margin: bool) -> bool:

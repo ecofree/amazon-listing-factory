@@ -98,6 +98,16 @@ class RemediationExecutionTests(unittest.TestCase):
             self.assertEqual('response_received',late['slots'][0]['phase'])
             self.assertFalse(late['all_returned'])
             self.assertFalse(late['source_coverage']['complete'])
+            from core.image_response import RESPONSE_SCHEMA
+            pending=root/'binding'/'pending.json'
+            pending.parent.mkdir()
+            ref={'kind':'edit_base','source_id':'source_00','attachment_number':1,'sha256':'e'*64}
+            write_json(pending,dict(schema=RESPONSE_SCHEMA,binding='binding',status='submitted',submitted_at='now',
+                request_audit=dict(response_binding='binding',logical_task_id='generate:child:scene',revision_mode='initial',
+                    attempt_id='pending',references=[ref],inputs=[dict(original_sha256='e'*64,sent_sha256='a'*64)])))
+            audit=capture(inventory,[{**inventory[1],'原回执':str(pending)}],gallery=gallery)['source_coverage']
+            self.assertEqual((0,[],[('child','source_00','e'*64)]),
+                             (audit['covered'],audit['not_submitted'],audit['submission_unconfirmed']))
             self.assertEqual((1,{'未覆盖':1}),(late['usable'],late['focus']))
             self.assertEqual({'缺图':2,'可用待优化':1},late['quality'])
             self.assertEqual((33.33,100,100,0,33.33,0),tuple(late['metrics'][k]['percent'] for k in
@@ -175,48 +185,6 @@ class RemediationExecutionTests(unittest.TestCase):
             self.assertEqual(b'original paid body',perform_request(root,['copy:B1'],{'model':'fixture'},lambda: self.fail('No second POST')))
             self.assertEqual(1,ledger.cost()['admitted_requests'])
 
-    def test_child_galleries_plan_independently_and_keep_their_own_colors(self):
-        from copy import deepcopy
-        from threading import Barrier
-        from core import visual_design_kit as kits
-        from tests.test_image_branch_v1 import classified_workspace,_Plugin,_family,_planner_payload,planner_wire
-        with classified_workspace() as (job,intents):
-            family=_family();second=deepcopy(family['family']['children'][0]);second['asin']='B000000002'
-            second['title']='Coffee brown bathroom cabinet'
-            family['family']['children'].append(second);calls={};both_planning=Barrier(2)
-            def plan(prompt,images,**kw):
-                request=json.loads(prompt.split('\n',1)[1]);self.assertNotIn('family_design',request)
-                self.assertTrue(any('Omit incidental people' in rule and 'use of the sold product' in rule for rule in request['category_guidance']))
-                coffee=request['product_identity']['title']==second['title']
-                calls[coffee]=prompt;both_planning.wait(timeout=8)
-                color,ink=('#DBE9EE','#182023') if coffee else ('#F4F2EE','#273D51')
-                self.assertNotIn('#273D51' if coffee else '#182023',prompt)
-                raw=_planner_payload(intents);art=raw['family_art_direction']
-                art['palette_direction']={'room':{'wall':color}}
-                art['graphic_direction']['text_color']=ink
-                art['typography_direction']['font_family']='DM Sans' if coffee else 'Inter'
-                text=json.dumps(planner_wire(raw));observer=kw['attempt_observer']
-                observer({'event':'request_count','physical_request_count':1})
-                observer({'status':'success','provider':'fixture','model':'fixture','response_text':text})
-                return text
-            with patch.object(kits,'read_product_family',return_value=family), \
-                 patch('core.run_scope.execution_children',return_value=['B000000001','B000000002']), \
-                 patch.object(kits,'_intents_by_child',return_value={c['asin']:deepcopy(intents) for c in family['family']['children']}), \
-                 patch.object(kits,'gemini_stream_generate',side_effect=plan):
-                result=kits.build_visual_design_kits(job_dir=job,plugin=_Plugin(),workers=2)
-            self.assertFalse(result['failures'],result['failures']);self.assertEqual(2,len(calls))
-            first,second=[result['children'][key] for key in ('B000000001','B000000002')]
-            self.assertNotEqual(first['family_design_id'],second['family_design_id'])
-            for row,color,ink,font in [(first,'#F4F2EE','#273D51','Inter'),(second,'#DBE9EE','#182023','DM Sans')]:
-                art=row['family_art_direction']
-                self.assertEqual((color,ink,font),(art['palette_direction']['room']['wall'],art['graphic_direction']['text_color'],art['typography_direction']['font_family']))
-                self.assertTrue(kits._planner_trace_current(job,row))
-            self.assertFalse((job/'reports/family_design').exists())
-            wrong_child={**first,'child':second['child']}
-            self.assertFalse(kits._planner_trace_current(job,wrong_child))
-            tampered=deepcopy(second);tampered['family_art_direction']['typography_direction']['font_family']='Changed after planning'
-            with self.assertRaises(kits.VisualDesignKitError):kits.validate_visual_design_kit_row(tampered,job_dir=job)
-
     def test_original_revision_worker_recovers_body_and_consumes_decision_once(self):
         from contextlib import ExitStack
         import psutil
@@ -272,7 +240,7 @@ class RemediationExecutionTests(unittest.TestCase):
                 write_json(job/'reports'/RELEASE_ARTIFACT,manifest)
                 return manifest
             stack.enter_context(patch('core.release_manifest.build_release_manifest',side_effect=release))
-            summary=stack.enter_context(patch('core.production._write_summary'))
+            summary=stack.enter_context(patch('core.production._write_summary',return_value={'workflow_status':'success'}))
             stack.enter_context(patch('core.production.run_job',side_effect=lambda *a,**k:downstream.append('original-nine-stage-controller')))
             first=ledger.claim(ttl=120)
             with self.assertRaises(KeyboardInterrupt):batch._worker(ledger.path,first['id'],first['lease'])
@@ -282,68 +250,13 @@ class RemediationExecutionTests(unittest.TestCase):
             self.assertEqual([],ledger.revision_intents(row['id']));self.assertEqual(1,current_candidate(job,task)['candidate_revision'])
             self.assertEqual([],downstream)
             self.assertEqual(manifest,summary.call_args.kwargs['release'])
+            self.assertEqual('success',read_json(job/'job_state.json')['status'])
             self.assertTrue((job/'Fianl_pics'/'B000000002'/task['child']/'main.png').is_file())
             # A replay after completion resumes normal production, never allocates revision 2.
             ledger.complete(second,state='retry');third=ledger.claim(ttl=120)
             batch._worker(ledger.path,third['id'],third['lease'])
             self.assertEqual(1,len(sent));self.assertEqual(1,current_candidate(job,task)['candidate_revision'])
             ledger.complete(third,state='exception')
-            from core.planning_journal import journal_path
-            from core.visual_design_kit import _kit_identity,planning_revision_inputs_current
-            from core.status import input_revision_id
-            snapshot={'image_briefs':[{'role':task['role'],'status':'pending'}],'output_inventory':[{'role':task['role']}]}
-            first_id=_kit_identity('family','lifestyle',[],[],[],snapshot,{})
-            path=journal_path(job,task['child']).parent/'work-original'/('response-'+input_revision_id(snapshot)+'.json')
-            write_json(path,snapshot)
-            ledger.begin_action(row['id'],'planning-review',{'action':'planning_review','reason':'Correct the incomplete mask'})
-            ledger.queue_revision(row['id'],'planning-review',{'authority':'planning','child':task['child'],
-                'role':task['role'],'visual_design_kit_id':first_id,
-                'revision_note':'Correct the incomplete mask','outcome':'pending'})
-            target=ledger.revision_intents(row['id'])[0]
-            write_json(job/'source/product_family_v3.json',{'family':{'children':[{'asin':task['child']}]}})
-            receipt_book=journal_path(job,task['child'])
-            book=read_json(receipt_book) if receipt_book.exists() else {}
-            write_json(receipt_book,book);before=batch.review_revision(job,ledger=ledger,target=target)
-            arrived={'phase':'ready','origin':{'kind':'tool','content_id':'accepted','packet':{'response_sha256':'a'*64}}}
-            book.setdefault('roles',{})['other_role']=arrived;write_json(receipt_book,book)
-            self.assertEqual(before,batch.review_revision(job,ledger=ledger,target=target))
-            book['roles'][task['role']]=arrived;write_json(receipt_book,book)
-            self.assertNotEqual(before,batch.review_revision(job,ledger=ledger,target=target))
-            kit={'child':task['child'],'family_design_id':'family','main_image_policy':'lifestyle','source_references':[],
-                 'product_claims':[],'approved_design_references':[],'design_context':{},'visual_design_kit_id':'current-kit',
-                 'input_revision_id':'recompiled-prompt','image_briefs':[{'role':task['role'],'status':'ready'}],
-                 'planner':{'role_origins':{task['role']:{'kind':'tool'}}}}
-            self.assertFalse(planning_revision_inputs_current(job,{**kit,'product_claims':[{'text':'new fact'}]},first_id))
-            fourth=ledger.claim(ttl=120)
-            with patch('core.visual_design_kit._read_previous',return_value={task['child']:kit}), \
-                 patch('core.visual_design_kit.planning_revision_inputs_current',side_effect=[True,False]), \
-                 patch('core.visual_design_kit.preflight_planning_tasks') as live_sources, \
-                 patch('core.visual_design_kit._review_seen',side_effect=[False,True]), \
-                 patch('core.production.run_job') as run:
-                batch._worker(ledger.path,fourth['id'],fourth['lease'])
-                self.assertEqual(['brief'],run.call_args_list[0].kwargs['stages'])
-                self.assertFalse(run.call_args_list[0].args[0].production)
-                self.assertFalse(run.call_args_list[0].args[0].child_ids)
-                self.assertEqual('current-kit',run.call_args_list[0].args[0].planning_tasks[0]['visual_design_kit_id'])
-                self.assertEqual(1,run.call_count)
-                self.assertEqual(task['role'],live_sources.call_args.args[2][0]['role'])
-            # An unchanged design cannot justify a duplicate redraw. Editing the
-            # received pixels does use a different base and a specific correction.
-            selected={**intent,**target,'planned_parent':{'sha256':'a'*64},'prompt_sha256':'p'}
-            req=run.call_args.args[0]
-            with patch('core.visual_design_kit._read_previous',return_value={task['child']:kit}), \
-                 patch('core.visual_design_kit.planning_revision_inputs_current',return_value=True), \
-                 patch('core.visual_design_kit._review_seen',return_value=True), \
-                 patch('core.image_prompt_compiler.refresh_reviewed_slot',return_value=task), \
-                 patch('core.image_prompt_compiler.read_image_prompts'), \
-                 patch('core.image_prompt_compiler.prompt_for_task',return_value={'prompt_sha256':'p'}), \
-                 patch.object(generation,'run_image_revision',return_value={'tasks':[]}) as edits:
-                self.assertIn('unchanged',batch._execute_revision(ledger,row,req,{**selected,'revision_mode':'full_redraw'}))
-                self.assertEqual(0,edits.call_count)
-                batch._execute_revision(ledger,row,req,{**selected,'revision_mode':'targeted_edit'})
-                self.assertEqual(1,edits.call_count)
-            self.assertEqual([],ledger.revision_intents(row['id']))
-            batch._settle(ledger,dict(ledger.rows()[0]))
             for role in ('size','scene'):
                 ledger.begin_action(row['id'],role,{'reason':'Repair this role'})
                 ledger.queue_revision(row['id'],role,{**intent,'role':role})
@@ -575,7 +488,13 @@ class RemediationExecutionTests(unittest.TestCase):
             from core.io import file_sha256
             view={'snapshot':'bound','receipts':[{'path':receipt.relative_to(job).as_posix(),'sha256':file_sha256(receipt),
                 'owners':[owner],'status':'unknown','submitted_at':''}]}
-            old_state=read_json(job/'job_state.json')
+            with patch('core.batch_console.evidence',return_value=view),patch('core.batch_console.time.time',return_value=time.time()+10):
+                self.assertTrue(recover_authorized_order(ledger,current,preview=True))
+                settings=ledger.settings()
+                settings['policy']['recovery_authorization']['scope']='initial_planning'
+                with patch.object(ledger,'settings',return_value=settings):
+                    self.assertFalse(recover_authorized_order(ledger,current,preview=True))
+
     def test_scoped_revision_intents_share_one_order_and_cannot_be_replayed(self):
         from core.image_tasks import IMAGE_TASK_ARTIFACT
         from core.io import write_jsonl
@@ -608,7 +527,10 @@ class RemediationExecutionTests(unittest.TestCase):
             with self.assertRaises(ValueError):ledger.queue_revision(row['id'],'replay',intent)
             first={'authority':'ocr','child':'B1','role':'scene','source_index':2,'ocr_job_id':'one',
                    'reason':'Original OCR result arrived'}
-            latest={**first,'source_index':4,'ocr_job_id':'two','source_sha256':'a'*64}
+            latest={**first,'source_index':4,'ocr_job_id':'two','source_sha256':'a'*64,'source_revision':'original'}
+            write_json(job/'job.json',{'config_path':'','category_id':'artificial_tree'})
+            self.enterContext(patch('core.production_batch._current_ocr_inventory',
+                return_value={(4,'a'*64,'original'):({'func':'a'*64},{'scene':'b'*64})}))
             self.assertTrue(ledger.queue_revision(row['id'],'ocr-one',first))
             self.assertTrue(ledger.queue_revision(row['id'],'ocr-two',latest))
             self.assertFalse(ledger.queue_revision(row['id'],'ocr-two',latest))
@@ -631,14 +553,21 @@ class RemediationExecutionTests(unittest.TestCase):
             ledger.queue_revision(row['id'],'neighbor',{**latest,'child':'B2'})
             run=ledger.claim(ttl=120)
             ledger.revision_execution(row['id'],run['lease'],'neighbor',waiting={'reason':'Other child original pending','evidence':'other'})
-            path=job/'Fianl_pics/F/B1/func.png';path.parent.mkdir(parents=True)
+            path=job/'Fianl_pics/F/B1/scene.png';path.parent.mkdir(parents=True)
             path.write_bytes(b'original delivery');digest=file_sha256(path)
-            slot={'child':'B1','role':'func','final_decision':'approved','local_path':'images/func.png','candidate_sha256':digest,
-                  'source_sha256':'a'*64,'sent_source_attachments':[{'kind':'edit_base','phase':'delivered','original_sha256':'a'*64}]}
+            other=path.with_name('func.png')
+            other.write_bytes(path.read_bytes())
+            slot={'child':'B1','role':'scene','final_decision':'approved','local_path':'images/scene.png','candidate_sha256':digest,
+                  'source_sha256':'b'*64,'sent_source_attachments':[{'kind':'edit_base','phase':'delivered','original_sha256':'a'*64}]}
             source={'child':'B1','source_index':4,'source_sha256':'a'*64,'allocated_roles':['func']}
-            write_json(job/'reports'/RELEASE_ARTIFACT,{'rows':[slot],'source_inventory_coverage':{'rows':[source]}})
-            write_json(job/'job_state.json',{'tasks':{'generate:B1:func':{'status':'success','local_delivery_path':str(path),'candidate_sha256':digest}}})
+            write_json(job/'reports'/RELEASE_ARTIFACT,{'rows':[slot]})
+            write_json(job/'job_state.json',{'tasks':{'generate:B1:'+p.stem:dict(status='success',local_delivery_path=str(p),
+                candidate_sha256=digest) for p in (other,path)}})
             with patch('core.product_family.read_product_family',return_value={'family':{'parent_asin':'F'}}):
+                unrelated={'rows':[dict(slot,role='func',local_path='images/func.png')],'source_inventory_coverage':{'rows':[source]}}
+                self.assertEqual(0,settle_delivered_waits(ledger,run,release=unrelated))
+                stale={'rows':[dict(slot,source_sha256='a'*64)]}
+                self.assertEqual(0,settle_delivered_waits(ledger,run,release=stale))
                 path.write_bytes(b'wrong');self.assertEqual(0,settle_delivered_waits(ledger,run))
                 path.write_bytes(b'original delivery');self.assertEqual(1,settle_delivered_waits(ledger,run))
                 self.assertEqual(0,settle_delivered_waits(ledger,run))

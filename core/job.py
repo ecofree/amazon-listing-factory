@@ -58,6 +58,8 @@ def prepare_job(
     listing_intent: str = "standard",
     max_family_members: int | None = None,
     execution_policy: str = 'progressive',
+    retry_initial_planning: bool = True,
+    image_generation_retries: int = 3,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Validate and freeze operator inputs before an order claims its listing."""
     identity = listing_identity_fields({
@@ -71,6 +73,10 @@ def prepare_job(
         raise JobError('Production listing contracts currently support US only')
     if not str(brand).strip() or not str(sku_prefix).strip():
         raise JobError('Brand and SKU prefix must be explicit')
+    if type(retry_initial_planning) is not bool:
+        raise JobError('retry_initial_planning must be true or false')
+    if type(image_generation_retries) is not int or image_generation_retries not in (1,2,3):
+        raise JobError('image_generation_retries must be 1, 2 or 3 additional image submissions')
     if execution_policy not in {'strict', 'progressive'}:
         raise JobError('execution_policy must be strict or progressive')
     if max_family_members is not None and (type(max_family_members) is not int or max_family_members < 1):
@@ -92,6 +98,8 @@ def prepare_job(
         "listing_intent": listing_intent,
         **({'max_family_members': max_family_members} if max_family_members is not None else {}),
         'execution_policy': execution_policy,
+        'retry_initial_planning': retry_initial_planning,
+        'image_generation_retries': image_generation_retries,
         "manufacturer": manufacturer,
         "sku_prefix": sku_prefix,
         "marketplace": marketplace,
@@ -110,6 +118,14 @@ def prepare_job(
         "upload_encoding": "jpeg-q95-444-v1",
         "plugin_root": str(plugin.root),
     }
+    # Freeze operator evidence with the order. Later edits never change existing orders.
+    evidence = Path(plugin.root) / 'confirmed_product_facts.json'
+    if evidence.is_file():
+        declarations = read_json(evidence).get(marketplace, {})
+        if seed_asin in declarations:
+            job['confirmed_materials'] = {asin:{'parts':r['parts'],'source':r['source']}
+                                          for asin,r in declarations.items() if r.get('parts')}
+            job['image_size_decisions'] = {asin:r['image_size'] for asin,r in declarations.items() if r.get('image_size')}
     if business:
         for key, value in business['values'].items():
             if job.get(key) is None or job.get(key) == '':

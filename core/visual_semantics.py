@@ -144,6 +144,19 @@ def same_fact_meaning(left: dict[str, str], right: dict[str, str]) -> bool:
     """Compare evidence meaning without changing any persisted fact/cache identity."""
     def meaning(records):
         result = fact_identity(records)
+        from .text_evidence import dimension_axes
+        # Compare explicit labelled axes only. Do not change stored facts,
+        # infer axis order or collapse an unresolved decision.
+        for path,item in result.items():
+            if not path.endswith(('.dimensions','.physical_dimensions','.product_dimensions')):continue
+            if isinstance(item,dict) and item.get('status')!='confirmed':continue
+            raw=item.get('value') if isinstance(item,dict) else item
+            try:axes=dimension_axes(raw)
+            except ValueError:continue
+            if axes:
+                normalized=json.dumps(axes,sort_keys=True)
+                if isinstance(item,dict):item['value']=normalized
+                else:result[path]=normalized
         for path, decision in list(result.items()):
             if not path.startswith('product.fact_resolutions.') or decision.get('status') != 'confirmed':
                 continue

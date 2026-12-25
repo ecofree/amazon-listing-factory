@@ -96,7 +96,7 @@ def verify_current_projection(test,job,plugin,tasks):
     test.assertTrue(hasattr(image_tasks,'reproject_image_contracts'),'Old staging projections need an explicit current-owner rebuild, not a compatibility reader')
     from core.io import write_jsonl,file_sha256,read_jsonl
     stale=deepcopy(tasks)
-    next(t for t in stale if t['role']=='main')['category_image_policy']['replaceable_staging'][0]['object_kinds']=['old_alias']
+    next(t for t in stale if t['role']=='main')['family_art_direction']={'style':'Mismatched style after projection.'}
     artifact=job/'reports/image_tasks_v13.jsonl';write_jsonl(artifact,stale)
     observed=image_tasks.read_image_tasks(job)
     test.assertEqual([('main',next(t['child'] for t in stale if t['role']=='main'))],

@@ -129,23 +129,40 @@ def read_stored_response(client,url,response_id,key):
 def retrieve(journal, identity, trace, original, *, now, settings=None):
     """A lookup miss or error describes the GET only. It can never authorize a POST."""
     method=original.get('result_lookup')
-    if method not in {'stored_chat_completions','stored_responses'} or method=='stored_responses' and not original.get('response_id'):
-        return None
+    location = trace/'result_lookup.json'
+    def unavailable(reason):
+        # Preserve the last GET separately. No timer or remote attempt until this binding changes.
+        state={'local_request_id':identity,'result':reason}
+        if location.is_file():
+            try:prior=read_json(location)
+            except (OSError,ValueError):prior={}
+            if isinstance(prior,dict) and prior.get('local_request_id')==identity:
+                last=prior if 'attempt' in prior else prior.get('last_get')
+                if last:state['last_get']=last
+                if prior==state:return
+        write_json(location,state)
+    if method not in {'stored_chat_completions','stored_responses'}:
+        return unavailable('lookup_unsupported')
+    if method=='stored_responses' and not original.get('response_id'):
+        return unavailable('missing_response_id')
     bound = original_route(original['provider'],settings)
     if not bound:
-        return None
+        return unavailable('original_route_unavailable')
     client, url = bound
     endpoint = urlsplit(url)
     if (lookup_method(client)!=method or endpoint.scheme != 'https' or endpoint.netloc != original.get('endpoint_authority')
             or endpoint.path != original['endpoint_path'] or client['model'] != original['model']
             or account_id(client) != original.get('lookup_account')):
-        return None
-    location = trace/'result_lookup.json'
+        return unavailable('original_binding_mismatch')
     try:last = read_json(location) if location.is_file() else {}
     except (OSError,ValueError):last={}
+    prior=last
+    if isinstance(last,dict) and last.get('local_request_id')==identity:
+        last=last.get('last_get',last)
     if (not isinstance(last,dict) or last.get('local_request_id')!=identity or type(last.get('attempt'))!=int
             or not isinstance(last.get('next_at'),(int,float))):last={}
     if last.get('next_at', 0) > now:
+        if last!=prior:write_json(location,last)
         return last['next_at']
     attempt = last.get('attempt', 0) + 1
     due = now + min(900, 30 * 2**min(attempt-1, 5))

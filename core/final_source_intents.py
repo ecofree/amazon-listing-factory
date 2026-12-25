@@ -1,23 +1,24 @@
 from __future__ import annotations
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from .asset_manager import download_artifacts_current, read_download_manifest
-from .image_pixel_evidence import inspect_image_pixel_evidence, PIXEL_EVIDENCE_VERSION
+from .image_pixel_evidence import inspect_image_pixel_evidence, PIXEL_EVIDENCE_VERSION, has_edge_scale
 from .image_role_ocr import PADDLEOCR_RECEIPTS, diagram_caption_lines, ocr_evidence_for_image
 from .io import read_json, file_sha256, read_jsonl, write_jsonl
 from .plugin import ProductPlugin
 from .paths import resolve_job_owned_path
 from .product_family import read_product_family
-from .run_scope import ensure_run_scope, read_run_scope, requested_image_slots, row_in_scope
+from .run_scope import ensure_run_scope, read_run_scope, row_in_scope
 from .status import input_revision_id, logical_task_id
 from .text_evidence import extract_measurements
 from .visual_semantics import source_fact_records
 FINAL_SOURCE_INTENT_SCHEMA_VERSION = "final-source-intent-v2"
 FINAL_SOURCE_INTENT_ARTIFACT = "final_source_intents_v2.jsonl"
-FINAL_SOURCE_INTENT_POLICY_VERSION = "final-source-intent-policy-v41-visible-extent"
+FINAL_SOURCE_INTENT_POLICY_VERSION = "final-source-intent-policy-v43-source-framing"
 SOURCE_INTENT_REVIEW_SCHEMA_VERSION = "source-intent-review-v2"
 SOURCE_INTENT_REVIEW_ARTIFACT = "source_intent_reviews_v2.jsonl"
 SOURCE_INTENT_REVIEW_ROLES = frozenset({"main", "scene", "func", "size", "reference_only", "excluded_wrong_variant"})
@@ -83,7 +84,7 @@ def build_final_source_intents(*, job_dir: str | Path, plugin: ProductPlugin, wo
     previous=read_jsonl(artifact) if artifact.is_file() else []
     prior_ocr={(r['child'],r['source_index'],r['source_sha256']):r['ocr_evidence'] for r in previous
                if isinstance(r,dict) and r.get('child') in selected and
-               (not allow_ocr_submit or r.get('ocr_evidence',{}).get('job_id') or r.get('ocr_evidence',{}).get('next_read'))}
+               (not allow_ocr_submit or any(r.get('ocr_evidence',{}).get(k) for k in ('job_id','next_read','unknown_receipt')))}
     text_roles=set()
     readable=set()
     if any(r.get('terminal') for r in prior_ocr.values()):
@@ -485,6 +486,27 @@ def _empty_ruler_crop(pixels, read):
                 and all(r.get('regions') for r in read.get('prior_reads',[])))
 
 
+def _instruction_sheet(lines):
+    return (len(lines)>2 and re.search(r'\b(?:use guide|assembly guide|installation guide|instructions?|steps)\s*$',lines[0],re.I)
+            and not any(extract_measurements(line) for line in lines))
+
+
+def _coarse_diagram_regions(read):
+    # A single large paragraph can hide a second copy of the same mark.
+    # Read only its intersecting tiles, once, when multiple sizes have no local position.
+    if read.get('whole_image_job_id') or read.get('prior_reads') or read.get('empty_result'):return []
+    if read.get('regions') and not any(r['box']==[0,0,1000,1000] for r in read['regions']):return []
+    boxes={}
+    for span in read.get('text_positions',[]):
+        values={q['canonical_pair'] for q in extract_measurements(span['text']) if q['kind']=='length_mm'}
+        if values:boxes.setdefault(tuple(span['box']),set()).update(values)
+    if len(boxes)!=1:return []
+    (l,t,r,b),values=next(iter(boxes.items()))
+    if len(values)<3 or (r-l)*(b-t)<500000:return []
+    return [tile for tile in _diagram_tiles() if tile['box'][0]<r and l<tile['box'][2]
+            and tile['box'][1]<b and t<tile['box'][3] and tile not in read.get('regions',[])]
+
+
 def _read_layout_text(source, pixels, receipt_root, deadline, *, original, transcription, replace_failed, settings, allow_submit):
     from .image_role_ocr import normalized_text_regions
     rulers = pixels.get('dimension_regions') or []
@@ -495,14 +517,22 @@ def _read_layout_text(source, pixels, receipt_root, deadline, *, original, trans
     # Preserve the native diagram layout. A small second view can improve faint labels.
     diagram = bool(rulers and (pixels.get('white_background') or pixels.get('capped_rulers'))
                    and not pixels.get('demonstration_regions'))
-    regions = [] if diagram or not captions else normalized_text_regions((context + rulers + captions)[:4])
+    if pixels.get('isolated_unit_labels'):
+        regions=normalized_text_regions(rulers[:4])
+    else:
+        regions=[] if diagram or not captions else normalized_text_regions((context + rulers + captions)[:4])
     options = dict(receipt_root=receipt_root, deadline_monotonic=deadline, settings=settings)
     read = transcription
+    pending = (original or {}).get('next_read') or {}
+    if pending and read is None and (not allow_submit or pending['at']>time.time()):
+        return dict(original)
     if read is None:
-        pending = (original or {}).get('next_read') or {}
-        owner = original if original and original.get('job_id') else None
+        # A completed whole read and its deferred crop are different requests.
+        # Consume only the recorded region, retaining the prior evidence below.
+        owner = original if original and (original.get('job_id') or original.get('unknown_receipt')) else None
+        selected=(original.get('regions') or []) if owner else pending.get('regions',regions)
         read = ocr_evidence_for_image(source, **options, original=owner, replace_failed=replace_failed,
-                                      regions=pending.get('regions',regions))
+                                      regions=selected)
     lineage=('requested_for','requested_regions','whole_image_job_id','prior_reads','dimension_heading')
     read = {**{k:original[k] for k in lineage if original and k in original}, **read}
     if not read.get('available'):
@@ -514,10 +544,15 @@ def _read_layout_text(source, pixels, receipt_root, deadline, *, original, trans
     if read.get('whole_image_job_id'):
         attempted.append([])
     requested = read.get('requested_regions')
-    if requested and requested not in attempted:
+    if (original or {}).get('next_read') and original.get('available') and transcription is None:
+        follow=original['next_read']['regions']
+        if follow in attempted:return read
+    elif requested and requested not in attempted:
         follow = requested
-    elif read.get('requested_for'):
+    elif read.get('requested_for') or not heading and _instruction_sheet(read.get('lines') or []):
         return read
+    elif (rulers or captions or heading) and (tiles:=_coarse_diagram_regions(read)):
+        follow=normalized_text_regions(tiles)
     elif _empty_ruler_crop(pixels,read):
         follow = []
     elif (diagram or heading or read.get('chart_without_text') or
@@ -541,7 +576,7 @@ def _read_layout_text(source, pixels, receipt_root, deadline, *, original, trans
     if not allow_submit:
         return {**read,'next_read':{'at':0,'regions':follow,'after':read['job_id']}}
     extra = ocr_evidence_for_image(source, **options, regions=follow)
-    if not extra.get('job_id'):
+    if not extra.get('job_id') and not extra.get('unknown_receipt'):
         return {**read,**({'next_read':extra['next_read']} if extra.get('next_read') else {}),
                 'region_read_error':extra.get('error') or 'Supplementary OCR acknowledgement unavailable'}
     for key in ('requested_for','requested_regions','whole_image_job_id','prior_reads'):
@@ -573,8 +608,9 @@ def _prepare_source(job: Path, plugin: ProductPlugin, download: dict[str, Any],
     index = _source_index(download)
     is_photo = pixels['photo_detail'] and not pixels['white_background']
     regions = pixels.get('dimension_regions') or []
-    primary_photo = (index == 0 and pixels['has_content'] and not regions and not pixels.get('cropped_detail') and not pixels.get('demonstration_regions')
-                     and len(pixels.get('studio_labels', [])) < 2 and (is_photo or pixels['white_background']))
+    primary_photo = (index == 0 and pixels['has_content'] and (is_photo or pixels['white_background'])
+                     and not (regions or pixels['has_callout_text'] or pixels.get('cropped_detail')
+                              or pixels.get('demonstration_regions') or pixels.get('framing') in {'close','separate'}))
     if review:
         role, reason = review['role'], f"human_source_role_review={review['review_fingerprint']}; {review['reason']}"
     elif primary_photo:
@@ -600,8 +636,12 @@ def _prepare_source(job: Path, plugin: ProductPlugin, download: dict[str, Any],
 
     directed = (transcription or {}).get('requested_for') or (original or {}).get('requested_for')
     requested_graphic = any(r.split('_',1)[0] in {'size','func'} for r in directed or ())
-    needs_text = (requested_graphic and role!='excluded_wrong_variant'
-                  or role in {'func','size'} and bool(pixels['has_callout_text'] or regions or original and original.get('job_id')))
+    # A localized inscription belongs to its original, independently of where
+    # that photograph will later be used. Only the graphic role may print it.
+    located=bool(pixels.get('caption_regions') or regions)
+    pending_read=any((original or {}).get(k) for k in ('job_id','next_read','unknown_receipt'))
+    needs_text = role!='excluded_wrong_variant' and (requested_graphic or located or pending_read or
+                  role in {'func','size'} and pixels['has_callout_text'])
     ocr = (_read_layout_text(source, pixels, receipt_root, deadline_monotonic, original=original,
                              transcription=transcription, replace_failed=replace_failed, settings=settings, allow_submit=allow_submit)
            if needs_text else {'available': False, 'lines': [], 'error': '', 'job_id': ''})
@@ -656,6 +696,16 @@ def _prepare_source(job: Path, plugin: ProductPlugin, download: dict[str, Any],
                                        diagram=role=='size' or bool(regions))
     dimensions = [row for row in measurements if row['measurement_kind'] == 'dimension']
     feature_lines = [line for line in trusted if _source_feature_line(line)]
+    # OCR can join a size caption with promotional prose. Keep the measured
+    # evidence for a feature photo without promoting the rest of the line.
+    nominal_caption=False
+    if is_photo and not regions and not feature_lines and len(dimensions)==1:
+        from .measurement_sources import title_measurements
+        mark=dimensions[0]
+        title=title_measurements([dict(field_path='product.title',text=facts.get('product.title',''))])
+        axis=title.get(('product',mark.get('axis_hint')))
+        nominal_caption=bool(axis and {q['canonical_pair'] for q,_ in axis}=={mark['canonical_pair']}
+                             and mark['source_label'].strip().startswith(mark['raw_text']))
 
     crops=ocr.get('regions') or []
     incidental=False
@@ -704,6 +754,10 @@ def _prepare_source(job: Path, plugin: ProductPlugin, download: dict[str, Any],
             role, reason = 'size', 'source-bound measurement in a dimension diagram or cited size region'
         elif pixels.get('demonstration_regions'):
             role, reason = 'func', 'aligned instructional symbols on distinct product detail views'
+        elif (dimensions and feature_lines and len({m['source_label'] for m in dimensions}) == 1
+              and any(re.search(r'\b(?:height|position|spacing|level)s? (?:options?|settings?|increments?)\b',line,re.I)
+                      for line in feature_lines)):
+            role, reason = 'func', 'adjustment demonstration with a printed interval'
         elif dimensions and (regions or len(pixels.get('studio_labels', [])) >= 2 or len({m['canonical_pair'] for m in dimensions}) >= 2):
             role, reason = 'size', 'source-bound measurement in a dimension diagram or cited size region'
         elif (edge_only and read_complete and ocr.get('available') and not (heading or size_citation or measurements or feature_lines)):
@@ -720,7 +774,7 @@ def _prepare_source(job: Path, plugin: ProductPlugin, download: dict[str, Any],
             role, reason = 'review_required', 'diagram evidence remains without a readable product measurement'
         elif incidental:
             role, reason = 'scene', 'photograph with isolated text unbound to the listed product'
-        elif feature_lines:
+        elif feature_lines or nominal_caption:
             role, reason = 'func', 'local callout layout with readable feature text'
         elif any(_SOURCE_EXCLUSION.search(line) for line in trusted):
             role, reason = 'reference_only', 'same-child usage or package exclusion printed in the original'
@@ -750,7 +804,8 @@ def _prepare_source(job: Path, plugin: ProductPlugin, download: dict[str, Any],
         role, reason = 'excluded_wrong_variant', 'configuration_conflict: ' + conflict
     return dict(plugin=plugin, download=download, path=str(path), sha=sha, index=index, role=role,
                 reason=reason, review=review, facts=facts, trusted=trusted, pixels=pixels, ocr=ocr,
-                measurements=measurements if role in {'func', 'size'} or directed or pixels.get('demonstration_regions') else [], feature_lines=feature_lines)
+                measurements=measurements if role in {'func','size'} or directed or pixels.get('demonstration_regions')
+                    or (located and role in PLANNING_SOURCE_ROLES and not incidental) else [], feature_lines=feature_lines)
 
 
 def _incidental_digits(pixels, read):
@@ -834,11 +889,10 @@ def _unmeasured_dimension_original(pixels,ocr,heading,features,size_citation):
 def _unread_diagram(pixels,ocr,heading):
     rulers=pixels.get('capped_rulers')
     rulers=rulers if isinstance(rulers,list) else []
-    edge_scale=any(((x1<=200 or x0>=800) and y1-y0>=500) or ((y1<=200 or y0>=800) and x1-x0>=500)
-                   for x0,y0,x1,y1 in (r['box'] for r in rulers if isinstance(r,dict) and 'box' in r))
+    edge_scale=has_edge_scale(rulers)
     lines=[line.strip() for line in ocr.get('lines') or ()]
-    if (not heading and len(lines)>2 and re.search(r'\b(?:options?|methods?|instructions?|steps)\s*$',lines[0],re.I)
-            and not any(extract_measurements(line) for line in lines)):
+    if not heading and (_instruction_sheet(lines) or len(lines)>2 and
+            re.search(r'\b(?:options?|methods?)\s*$',lines[0],re.I) and not any(extract_measurements(line) for line in lines)):
         return False
     numbers_in_table=any(_OCR_LAYOUT_TABLE.search(line) and len(re.findall(r'\d+(?:\.\d+)?',line))>=2
                          for line in ocr.get('lines') or ())
@@ -959,6 +1013,11 @@ def _local_measurements(lines: list[str], *, capacity_values=(), positions=(), d
     for span in positions:
         locations.setdefault(_printed_ocr_line(span['text']), []).append(span['box'])
     lines = [_printed_ocr_line(s) for s in lines]
+    # A coarse paragraph must not consume its smaller, disjoint readings.
+    for label,areas in locations.items():
+        if len(areas)>1 and extract_measurements(label):
+            locations[label]=[a for a in areas if not any(b!=a and a[0]<=b[0] and a[1]<=b[1]
+                                                            and a[2]>=b[2] and a[3]>=b[3] for b in areas)]
     boxes = [items.pop(0) if (items := locations.get(s)) else None for s in lines]
     # Whole-image and crop receipts can share one transcription line for separate printed labels.
     used = {}
@@ -1116,9 +1175,23 @@ def _build_final_row(prepared: dict[str, Any]) -> dict[str, Any]:
                   and prepared['ocr'].get('available') and not (prepared['trusted'] or prepared['measurements']
                   or prepared['ocr'].get('chart_without_text') or pixels.get('caption_regions') or pixels.get('studio_labels')))
     visible = usable or pending_photo
-    appearance = (role=='main' or role=='reference_only' and pixels.get('complete_view_candidate') or
-                  role in {'scene','func'} and (role=='scene' or prepared['index']==0) and pixels.get('photo_detail')
-                  and not pixels.get('demonstration_regions') and len(pixels.get('studio_labels', []))<2)
+    # A primary use (e.g. demonstration) cannot erase an intact product photograph.
+    intact = visible and not any(pixels.get(k) for k in ('cropped_detail','clipped_cutout','demonstration_regions'))
+    photo = intact and pixels.get('photo_detail') and not pixels.get('white_background')
+    plain = intact and pixels.get('white_background') and not (
+        prepared['measurements'] or prepared['trusted'] or pixels.get('studio_labels') or
+        pixels.get('caption_regions') or prepared['ocr'].get('chart_without_text'))
+    appearance = role=='main' or intact and (pixels.get('complete_view_candidate') or plain or
+        photo and (role=='scene' or pending_photo or not pixels.get('capped_rulers') and not prepared['measurements']))
+    scene_view = scene_view or photo and appearance and role=='func'
+    framing = pixels.get('framing','') if visible and not prepared['measurements'] else ''
+    extent = 'unassessed'
+    if not visible:
+        extent = 'none'
+    elif pixels.get('clipped_cutout') and role!='main':
+        extent = 'detail'
+    elif appearance and (role=='main' or plain or framing in {'framed','open_structure'}):
+        extent = 'whole_view'
     visual = dict(
         status='success' if visible else 'unresolved',
         evidence_origin='local_gallery', child_facts_revision_id=input_revision_id(facts),
@@ -1126,8 +1199,8 @@ def _build_final_row(prepared: dict[str, Any]) -> dict[str, Any]:
         objects=[dict(object_id='product', kind='catalog product', sale_membership='product',
                       visibility='visible', state='catalog gallery subject',
                       membership_evidence=[dict(fact_id='gallery.child', quote=prepared['download']['child'])])] if visible else [],
-        product_features=[], product_extent=('detail' if pixels.get('clipped_cutout') and role!='main' else 'unassessed') if visible else 'none',
-        reference_purposes=(['appearance'] if (pending_photo and (pixels.get('photo_detail') or pixels.get('isolated_product_view'))) or appearance and usable else []) +
+        product_features=[], product_extent=extent, framing=framing,
+        reference_purposes=(['appearance'] if appearance else []) +
                            (['measurement'] if role=='size' or prepared['measurements'] else []) + (['scene'] if scene_view else []),
     )
     if prepared['pixels'].get('demonstration_regions') and usable:
@@ -1135,11 +1208,13 @@ def _build_final_row(prepared: dict[str, Any]) -> dict[str, Any]:
     claims = [
         {'evidence_id': input_revision_id({'source_sha256': sha, 'text': text})[:20],
          'source_sha256': sha, 'text': text, 'type': 'source_visible', 'confidence': 'source_visible'}
-        for text in dict.fromkeys(prepared['feature_lines'] if role in {'func','size'} or (prepared['ocr'].get('requested_for') and role=='main') else prepared['trusted'] if role == 'reference_only' else [])
+        for text in dict.fromkeys(prepared['trusted'] if role=='reference_only' else prepared['feature_lines'] if usable else [])
     ]
     warnings = ['source_review_required'] if role == 'review_required' else []
     if role=='size' and not prepared['measurements']:warnings.append('diagram_measurements_unread')
-    if role=='scene' and prepared['ocr']['lines']:warnings.append('unbound_source_text')
+    if role=='scene' and prepared['ocr']['lines'] and not claims:warnings.append('unbound_source_text')
+    if prepared['ocr'].get('empty_result'):warnings.append('ocr_region_empty')
+    if prepared['ocr'].get('unknown_receipt'):warnings.append('ocr_submission_unknown')
     if prepared['ocr']['requested'] and not prepared['ocr']['available']:
         warnings.append('supplementary_ocr_incomplete' if prepared['trusted'] else 'source_ocr_unavailable')
     row = {
@@ -1147,7 +1222,7 @@ def _build_final_row(prepared: dict[str, Any]) -> dict[str, Any]:
         "category_id": prepared["plugin"].category_id, "child": prepared["download"]["child"],
         "source_index": prepared["index"], "source_path": prepared["path"], "source_sha256": sha,
         "status": "success", "role": role, "classification_reason": prepared['reason'],
-        "signals": {**prepared['pixels'], 'reference_completeness': 'unassessed'},
+        "signals": prepared["pixels"],
         "evidence_flags": {"readable_text": bool(prepared['trusted']), "ocr_available": prepared['ocr']['available']},
         "ocr_evidence": prepared['ocr'], "visual_evidence": visual, "trusted_text": prepared['trusted'],
         "claims": claims, "measurements": prepared['measurements'],
@@ -1190,6 +1265,10 @@ def read_requested_source_text(job,category,child,role,request,deadline,*,option
         path=resolve_job_owned_path(job,row['source_path'])
         if file_sha256(path)!=row['source_sha256']:return 'Selected source file has changed'
         old=row['ocr_evidence']
+        if old.get('next_read'):
+            return 'Awaiting the recorded source read for its original region'
+        if old.get('unknown_receipt'):
+            return 'Original OCR submission is unresolved. Reconcile its receipt before another read.'
         previous=old.get('regions') or []
         if (role.split('_',1)[0]=='size' and regions[0]['box']==[0,0,1000,1000]
                 and (identified:=row['signals'].get('dimension_regions'))):
@@ -1201,12 +1280,14 @@ def read_requested_source_text(job,category,child,role,request,deadline,*,option
             # One OCR submission includes the cited label and the rest of the same diagram.
             regions=normalized_text_regions(_diagram_tiles()+regions)
         if old.get('regions')==regions and old.get('available'):
-            return '' if old.get('lines') else 'The cited region contains no readable text'
+            return row if old.get('lines') and not old.get('empty_result') else 'The cited region contains no readable text'
         if old.get('regions')==regions and old.get('terminal'):
             return old.get('error') or 'The cited text request failed'
         pending=old.get('job_id') and not (old.get('available') or old.get('terminal'))
         combined=sorted(set(old.get('requested_for',[]))|{role})
         if pending:
+            if old.get('requested_regions') and old['requested_regions']!=regions:
+                return 'Another region of this original is awaiting its receipt'
             old.update(requested_for=combined,requested_regions=regions)
             write_jsonl(artifact,rows,activation=True)
             return 'Awaiting the original source text receipt '+old['job_id']
@@ -1219,7 +1300,7 @@ def read_requested_source_text(job,category,child,role,request,deadline,*,option
                 evidence['prior_reads']=[*old.get('prior_reads',[]),{k:old[k] for k in ('job_id','endpoint','regions')}]
             else:evidence['whole_image_job_id']=old['job_id']
         if not evidence.get('available'):
-            if evidence.get('job_id') or evidence.get('next_read') or evidence.get('terminal'):
+            if any(evidence.get(k) for k in ('job_id','next_read','terminal','unknown_receipt')):
                 from .image_role_ocr import combined_transcription
                 evidence['lines']=combined_transcription(job/PADDLEOCR_RECEIPTS,row['source_sha256'],evidence,[],image=path)
                 row['ocr_evidence']=evidence
@@ -1232,29 +1313,18 @@ def read_requested_source_text(job,category,child,role,request,deadline,*,option
         review=_current_source_intent_reviews(job,[download]).get((child,index,row['source_sha256']))
         updated=_build_final_row(_prepare_source(job,plugin,download,facts,review,job/PADDLEOCR_RECEIPTS,deadline,transcription=evidence))
         _validate_row(updated)
-        updated['ocr_evidence']['pending_roles']=combined
+        empty=evidence.get('empty_result') or not evidence.get('lines')
+        if not empty:updated['ocr_evidence']['pending_roles']=combined
         rows[rows.index(row)]=updated
         write_jsonl(artifact,rows,activation=True)
-    return 'Cited source text saved for the affected role'
+    return 'The cited region contains no readable text' if empty else updated
 
 
-def ocr_output_inventory(job, plugin, scope, kit, sources):
-    """Allocate the current child sources with the same inventory used by planning."""
-    from .image_task_inputs import initial_output_inventory
-    from .measurement_sources import statement_anchors
-    from .required_role_policy import required_role_policy
-    counts=required_role_policy(plugin).counts
-    return initial_output_inventory(sources,previous=kit if kit.get('output_inventory') else None,job=job,
-            statement_sources=statement_anchors(kit.get('product_claims',[])),requested_counts=counts,
-            requested_roles=requested_image_slots(scope,counts))
-
-
-def reconcile_ocr_results(job, plugin, *, queue, settings, active=lambda: True, persist=None, read_sources=None, before_plan=()):
+def reconcile_ocr_results(job, plugin, *, queue, settings, active=lambda: True, persist=None, read_sources=None, before_plan=(),local_sources=None):
     """Apply an original read. Only a claimed source work item may submit a subsequent read."""
     import time
     from .status import job_run_lock
-    from .planning_identity import consumed_source_ids, source_dependency
-    from .visual_design_kit import VISUAL_DESIGN_KIT_ARTIFACT, _source_manifest
+    from .visual_design_kit import VISUAL_DESIGN_KIT_ARTIFACT, _source_manifest, current_output_inventory, _read_previous
     from .release_manifest import RELEASE_ARTIFACT
     artifact=job/'reports'/FINAL_SOURCE_INTENT_ARTIFACT
     if not artifact.is_file():return
@@ -1268,28 +1338,31 @@ def reconcile_ocr_results(job, plugin, *, queue, settings, active=lambda: True, 
     if before_plan:
         from contextlib import nullcontext
         permitted.intersection_update(before_plan)
-        if saved.is_file():
-            permitted.difference_update(k['child'] for k in read_jsonl(saved))
-        if not permitted:return
+    problems=[]
+    previous=_read_previous(job,plugin.category_id,children=permitted,issues=problems)
+    permitted.difference_update(e['child'] for e in problems)
+    if before_plan:
+        permitted.difference_update(previous)
+    if not permitted:return
     lock = nullcontext if before_plan else lambda: job_run_lock(job)
     if saved.is_file() and read_sources is None and queue is not None and not before_plan:
         from .image_role_ocr import source_transcription_matches
         originals=read_jsonl(artifact)
         release=job/'reports'/RELEASE_ARTIFACT
-        closed={(r['child'],r['role']) for r in read_json(release)['rows']
-                if r.get('final_decision')=='approved' or r.get('request_outcome')=='unknown'} if release.is_file() else set()
-        for kit in read_jsonl(saved):
-            child=kit['child']
-            if child not in permitted:continue
-            missing={s['role'] for s in kit.get('output_inventory',[]) if not s['source_id'] and (child,s['role']) not in closed}
-            if not missing:continue
+        closed={(r['child'],r['role']) for r in read_json(release)['rows'] if r.get('candidate_sha256')
+                or r.get('final_decision')=='approved' or r.get('request_outcome')=='unknown'} if release.is_file() else set()
+        for child,kit in previous.items():
+            prior={s['role']:s['source_id'] for s in kit.get('output_inventory',[])}
+            if not prior:continue
             selected=[r for r in originals if r.get('child')==child and r.get('status')=='success']
-            slots=ocr_output_inventory(job,plugin,scope,kit,selected)
+            slots=current_output_inventory(job,plugin,scope,kit,selected)
             for slot in slots:
-                if slot['role'] not in missing or not slot['source_id']:continue
+                if (not slot['source_id'] or prior.get(slot['role'])==slot['source_id']
+                        or (child,slot['role']) in closed):continue
                 row=next(r for r in selected if slot['source_id']==f"source_{r['source_index']:02d}")
                 proof=row['ocr_evidence']
-                if (not proof.get('available') or slot['role'] in proof.get('dispatched_roles',[]) or
+                if (not proof.get('available') or proof.get('empty_result') and slot['role'] in proof.get('requested_for',[])
+                        or slot['role'] in proof.get('dispatched_roles',[]) or
                         not source_transcription_matches(job,row)):continue
                 with job_run_lock(job):
                     if not active():return
@@ -1302,29 +1375,44 @@ def reconcile_ocr_results(job, plugin, *, queue, settings, active=lambda: True, 
     for source in read_jsonl(artifact):
         if source['child'] not in permitted:continue
         proof=source.get('ocr_evidence') or {}
-        if read_sources is not None:
+        if local_sources is not None:
+            if (before_plan and (source['child'],source['source_index'],source['source_sha256']) in local_sources
+                    and not any(proof.get(k) for k in ('available','terminal','unknown_receipt'))
+                    and (proof.get('job_id') or proof.get('next_read'))):
+                pending.append(source)
+        elif read_sources is not None:
             key=(source['child'],source['source_index'],source['source_sha256'])
-            if key in read_sources and (proof.get('next_read')==read_sources[key] or proof.get('pending_roles')):
+            if key in read_sources and (proof.get('pending_roles') or proof.get('next_read')
+                    and proof['next_read']==read_sources[key] and proof['next_read']['at']<=time.time()):
                 pending.append(source)
         elif proof.get('pending_roles') or (proof.get('job_id') and not proof.get('available') and not proof.get('terminal')):
             pending.append(source)
     if not pending:return
     def dispatch(row,rows):
         evidence=row['ocr_evidence']
-        for role in evidence.get('pending_roles',[]):
+        pending=evidence.get('pending_roles',[])
+        if pending and saved.is_file():
+            from .image_task_inputs import unissued_gallery_roles
+            allowed=unissued_gallery_roles(job,row['child'],pending)
+            pending=[role for role in pending if role in allowed]
+        for role in pending:
             queue(row['child'],role,row['source_index'],row['source_sha256'],evidence['job_id'],row['input_revision_id'])
         roles=evidence.pop('pending_roles',None)
         if roles:
-            evidence['dispatched_roles']=sorted(set(evidence.get('dispatched_roles',[]))|set(roles))
-            evidence['roles_dispatched_at']=time.time()
+            if pending:
+                evidence['dispatched_roles']=sorted(set(evidence.get('dispatched_roles',[]))|set(pending))
+                evidence['roles_dispatched_at']=time.time()
             persist(rows)
+    # Use one shared read window before the first plan. The original receipt allows
+    # a single due status GET, never a submission. Local results remain readable after it.
+    planning_deadline=time.monotonic()+12 if before_plan else None
     def apply_one(old):
         child=old['child'];index=old['source_index'];sha=old['source_sha256']
         original=old['ocr_evidence']
         if not active():return
         if child not in permitted:return
-        if original.get('pending_roles') and not before_plan:
-            if queue is None:return
+        if original.get('pending_roles'):
+            if before_plan or queue is None:return
             with lock():
                 rows=read_jsonl(artifact)
                 current=next((r for r in rows if r['child']==child and r['source_index']==index),None)
@@ -1332,11 +1420,18 @@ def reconcile_ocr_results(job, plugin, *, queue, settings, active=lambda: True, 
             return
         path=resolve_job_owned_path(job,old['source_path'])
         if not path.is_file() or file_sha256(path)!=sha:return
-        deadline=time.monotonic()+12
+        deadline=planning_deadline or time.monotonic()+12
         evidence=None
-        if read_sources is None:
+        if local_sources is not None:
+            # This draft may have waited for a planning lease. Reuse only an
+            # already completed read of this exact image and region, never submit.
+            evidence=ocr_evidence_for_image(path,receipt_root=job/PADDLEOCR_RECEIPTS,local_only=True,
+                original=original if original.get('job_id') else None,regions=original.get('next_read',{}).get('regions',[]),
+                settings={'PADDLEOCR_API_URL':original['endpoint']} if original.get('endpoint') else settings)
+            if not evidence.get('available'):return
+        elif read_sources is None:
             evidence=ocr_evidence_for_image(path,receipt_root=job/PADDLEOCR_RECEIPTS,original=original,
-                settings=settings,deadline_monotonic=deadline,**({'local_only':True} if before_plan else {}))
+                settings=settings,deadline_monotonic=deadline)
         # A sealed first pass may retrieve the original receipt, never revise its inventory.
         if queue is None and not before_plan:return
         if evidence is not None and not evidence['available'] and not evidence.get('terminal'):
@@ -1379,9 +1474,7 @@ def reconcile_ocr_results(job, plugin, *, queue, settings, active=lambda: True, 
                 rows[rows.index(current)]=updated
                 persist(rows)
                 return
-            saved=job/'reports'/VISUAL_DESIGN_KIT_ARTIFACT
-            kit=next((k for k in read_jsonl(saved) if k['child']==child),{}) if saved.is_file() else {}
-            briefs={b['role']:b for b in kit.get('image_briefs',[])}
+            kit=_read_previous(job,plugin.category_id,children={child}).get(child,{})
             release=job/'reports'/RELEASE_ARTIFACT
             slots=[s for s in read_json(release)['rows'] if s['child']==child] if release.is_file() else []
             if not slots:
@@ -1390,27 +1483,24 @@ def reconcile_ocr_results(job, plugin, *, queue, settings, active=lambda: True, 
             scope=read_run_scope(job)
             requested=set(old['ocr_evidence'].get('requested_for',[]))
             current_sources=[updated if r is current else r for r in rows if r.get('child')==child and r.get('status')=='success']
-            next_inventory=ocr_output_inventory(job,plugin,scope,kit,current_sources)
-            added=[s for s in next_inventory if s['source_id']==source_id and s['role'] not in {x['role'] for x in slots}]
+            next_inventory=current_output_inventory(job,plugin,scope,kit,current_sources)
+            prior={s['role']:s['source_id'] for s in kit.get('output_inventory',[])}
+            states={s['role']:s for s in slots}
             previous_source=next((s for s in kit.get('source_references',[]) if s['source_id']==source_id),None)
             current_source=_source_manifest([updated],job=job)[0]
             affected=[]
-            anchors = {s['role']: s['source_id'] for s in next_inventory}
-            for slot in [*slots,*added]:
-                role=slot['role'];brief=briefs.get(role,{})
-                if role not in anchors or slot.get('request_outcome') == 'unknown':continue
-                rebound = bool(brief) and anchors[role] != brief.get('source_id')
-                demo_changed = bool(previous_source and source_id == anchors[role] and
-                    ('demonstration' in previous_source['observation']['reference_purposes']) !=
-                    ('demonstration' in current_source['observation']['reference_purposes']))
-                if slot.get('final_decision') == 'approved' or slot.get('candidate_sha256'):continue
-                used=consumed_source_ids(brief,kit.get('source_references',[]))
-                if not rebound and source_id not in used and not (not brief.get('source_id') and role.split('_',1)[0]==updated['role']) and role not in requested:continue
-                if (not rebound and not demo_changed and brief.get('status')=='ready' and previous_source and role not in requested
-                        and previous_source['role']==current_source['role']
-                        and source_dependency(previous_source,brief=brief)==source_dependency(current_source,brief=brief)):
-                    continue
+            for allocation in next_inventory:
+                role=allocation['role'];anchor=allocation['source_id']
+                slot=states.get(role,{})
+                if (slot.get('request_outcome')=='unknown' or slot.get('final_decision')=='approved'
+                        or slot.get('candidate_sha256')):continue
+                rebound = role in prior and prior[role]!=anchor and source_id in (prior[role],anchor)
+                # A late mixed source can own a missing role even when its primary classification differs.
+                if not rebound and anchor!=source_id and role not in requested:continue
+                if not rebound and previous_source==current_source and role not in requested:continue
                 affected.append(role)
+            if updated['ocr_evidence'].get('empty_result'):
+                affected=[r for r in affected if r not in requested]
             if updated['ocr_evidence'].get('available') and affected:
                 updated['ocr_evidence']['pending_roles']=affected
             rows[rows.index(current)]=updated

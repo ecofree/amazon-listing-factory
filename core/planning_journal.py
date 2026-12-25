@@ -1,6 +1,5 @@
 """Durable visual-planning requests, receipts and role decisions."""
 from __future__ import annotations
-from copy import deepcopy
 from contextlib import nullcontext
 import csv
 from decimal import Decimal, InvalidOperation
@@ -14,7 +13,7 @@ from .status import input_revision_id
 from .process_lock import process_file_lock
 
 SCHEMA = 'planning-journal-v1'
-REQUEST_KINDS = ('plan','tool_calls')
+REQUEST_KINDS = ('plan',)
 _HTTP_RECEIPTS = ('/http_response.receipt','/stored_response.receipt')
 _AUTOMATIC_UNKNOWN_REASONS = {
     'Railway timed out; original checked, one official replacement',
@@ -62,116 +61,18 @@ class PlanningJournal:
             raise PlanningJournalError('Planning request journal identity changed')
         if not all(isinstance(value.get(k),dict) for k in ('roles','requests')) or not isinstance(value.get('tool_records'),list):
             raise PlanningJournalError('Invalid planning journal')
-        restorations=value.get('restorations',{})
-        if not isinstance(restorations,dict) or any(not isinstance(r,dict) or r.get('status') not in {'prepared','completed','cancelled'} for r in restorations.values()):
-            raise PlanningJournalError('Invalid local restoration journal')
-        for record in restorations.values():
-            proof=record.get('proof') or {};request=proof.get('request') or {}
-            if (record.get('proposal_sha256')!=input_revision_id(proof) or request.get('child')!=self.child
-                    or request.get('role')!=record.get('role') or record.get('request_fingerprint')!=input_revision_id({
-                        'request':request,'proposal':record.get('proposal_sha256'),'reason':record.get('reason')})):
-                raise PlanningJournalError('Local restoration proof identity changed')
         return value
 
     def read(self):
         return self._validate(read_json(self.path))
 
-    def save_roles(self,roles,records):
-        with process_file_lock(self.path.with_suffix('.lock')):
-            value=self.read();incoming=deepcopy(roles)
-            if value['roles']==incoming and value['tool_records']==records:return
-            for role,prior in value['roles'].items():
-                after=incoming.get(role,{})
-                if (after.get('dispatch_context') and prior.get('dispatch_context')==after['dispatch_context']
-                        and prior.get('dispatch_trace')):
-                    after['dispatch_trace']=prior['dispatch_trace']
-                if (prior.get('phase')=='ready' and prior.get('origin') and
-                        (after.get('phase')!='ready' or after.get('origin')!=prior['origin'] or after.get('draft')!=prior.get('draft'))):
-                    history=value.setdefault('design_history',[])
-                    if not any((h.get('roles',{}).get(role) or {}).get('origin')==prior['origin']
-                               and (h.get('roles',{}).get(role) or {}).get('draft')==prior.get('draft') for h in history):
-                        history.append({'context_id':value.get('design_context_id'),'roles':{role:deepcopy(prior)},'at':utc_now()})
-            value['roles']=incoming;value['tool_records']=deepcopy(records)
-            write_json(self.path,value)
-
-    def authorized_action(self, role, pending):
-        expected = {'id':pending.get('authorization_id'),'role':role,'operation_id':pending['operation_id'],
-                    'before_content':pending['before_content'],
-                    **{k:pending['packet'][k] for k in ('key','response_path','response_sha256')}}
-        return bool(expected['id']) and any(all(event.get(k)==v for k,v in expected.items())
-                                             for event in self.read().get('operation_authorizations', []))
-    def adopt_action(self,role,action,*,authorization_id,reason):
-        """Queue one explicitly selected saved proposal; send no request or tool call."""
-        if not authorization_id or not isinstance(reason,str) or not reason.strip():raise ValueError('Explicit adoption needs ID and reason')
-        event={'id':authorization_id,'role':role,'operation_id':action['operation_id'],
-            'before_content':action['before_content'],'key':action['packet']['key'],'response_path':action['packet']['response_path'],
-            'response_sha256':action['packet']['response_sha256'],'reason':reason}
-        with process_file_lock(self.path.with_suffix('.lock')):
-            value=self.read();events=value.setdefault('operation_authorizations',[])
-            prior=next((r for r in events if r['id']==authorization_id),None)
-            if prior:
-                if any(prior[k]!=v for k,v in event.items()):raise PlanningJournalError('Adoption ID reused for another proposal')
-                return value
-            slot=value['roles'][role]
-            if slot['phase']=='ready':raise PlanningJournalError('Cannot replace an accepted role through adoption')
-            pending=slot.get('pending_action')
-            if pending and pending['operation_id']!=action['operation_id']:raise PlanningJournalError('Another pending operation needs disposition first')
-            slot.update(phase='pending_execution',pending_action={**deepcopy(action),'authorization_id':authorization_id})
-            events.append({**event,'at':utc_now()});write_json(self.path,value);return value
-
-    def bind_design(self,context_id):
-        """A fresh received design can replace role drafts while retaining their history."""
-        with process_file_lock(self.path.with_suffix('.lock')):
-            value=self.read()
-            if value.get('design_context_id')==context_id:return
-            if value['roles']:
-                value.setdefault('design_history',[]).append({'context_id':value.get('design_context_id'),
-                    'roles':deepcopy(value['roles']),'at':utc_now()})
-                value['roles']={role:{'phase':'needs_draft',
-                    'protocol_failures':deepcopy(slot.get('protocol_failures',{}))} for role,slot in value['roles'].items()}
-            value['design_context_id']=context_id
-            write_json(self.path,value)
-
-    @staticmethod
-    def restoration_basis(value):
-        return input_revision_id({k:v for k,v in value.items() if k!='restorations'})
-
-    def prepare_restoration(self,decision_id,event,*,expected_basis):
-        """Record a local intent; no request disposition, counter reset or model approval."""
-        with process_file_lock(self.path.with_suffix('.lock')):
-            value=self.read();records=value.setdefault('restorations',{})
-            if decision_id in records:
-                if records[decision_id]['request_fingerprint']!=event['request_fingerprint']:
-                    raise PlanningJournalError('Restoration decision ID reused for another request')
-                return records[decision_id]
-            if any(r.get('status')=='prepared' for r in records.values()):raise PlanningJournalError('Another local restoration needs reconciliation')
-            if self.restoration_basis(value)!=expected_basis:raise PlanningJournalError('Planning state changed before restoration')
-            records[decision_id]={**deepcopy(event),'status':'prepared','journal_basis':expected_basis,'at':utc_now()}
-            write_json(self.path,value);return records[decision_id]
-
-    def finish_restoration(self,decision_id,slot):
-        with process_file_lock(self.path.with_suffix('.lock')):
-            value=self.read();record=value['restorations'][decision_id]
-            if record['status']=='completed':return record
-            if self.restoration_basis(value)!=record['journal_basis']:raise PlanningJournalError('Planning state changed during restoration')
-            record['prior_slot']=deepcopy(value['roles'].get(record['role'],{}))
-            value['roles'][record['role']]=deepcopy(slot)
-            record.update(status='completed',completed_at=utc_now());write_json(self.path,value);return record
-
-    def cancel_restoration(self,decision_id,*,reason):
-        with process_file_lock(self.path.with_suffix('.lock')):
-            value=self.read();record=value.get('restorations',{}).get(decision_id)
-            if not record or record['status']!='prepared':raise PlanningJournalError('Only a prepared local restoration may be cancelled')
-            record.update(status='cancelled',cancellation_reason=reason,cancelled_at=utc_now());write_json(self.path,value)
-
     def blocking_requests(self,context=None,*,value=None):
-        """Initial/shared plans own the child; tool decisions own only their stated roles."""
+        """The shared design belongs to the whole child."""
         return self.pending_request_ids(self.read() if value is None else value, (context or {}).get('roles') or [])
 
     @staticmethod
     def pending_request_ids(value,roles=(),*,kind=None):
         """The same read-only scope predicate used by admission and diagnostics."""
-        selected = set(roles)
         return [key for key,row in value.get('requests',{}).items()
             if (kind is None or row['kind']==kind)
             and (row.get('recovery_issue') or (row.get('provider_result') or {}).get('outcome')=='completed'
@@ -179,20 +80,14 @@ class PlanningJournal:
                 or row['status'] in {'reserved','submitted','unknown'} or row['status']=='retry_authorized'
                 and not (row.get('resolution') or {}).get('consumed_by')
                 and (row.get('resolution') or {}).get('reason') in _AUTOMATIC_UNKNOWN_REASONS
-                and (row.get('resolution') or {}).get('original_outcome')=='unknown')
-            and (row['kind'] != 'tool_calls' or not selected
-                 or not row.get('context',{}).get('roles')
-                 or selected.intersection(row['context']['roles']))]
+                and (row.get('resolution') or {}).get('original_outcome')=='unknown')]
 
     @staticmethod
     def authorization_issues(value,roles=(),*,kind=None):
-        selected=set(roles)
         return [key for key,row in value.get('requests',{}).items() if (kind is None or row['kind']==kind)
             and (row['status']=='closed' or
             row['status']=='retry_authorized' and not row.get('resolution',{}).get('consumed_by')
-            and not PlanningJournal._authorization_current(value,key))
-            and (row['kind']!='tool_calls' or not selected or not row.get('context',{}).get('roles')
-                 or selected.intersection(row['context']['roles']))]
+            and not PlanningJournal._authorization_current(value,key))]
 
     @staticmethod
     def _authorization_current(value,key):
@@ -205,16 +100,13 @@ class PlanningJournal:
 
     @staticmethod
     def replacement_roles(row):
-        corrected=(row.get('resolution') or {}).get('corrected_output')
-        return [corrected['role']] if corrected else (row.get('context') or {}).get('roles') or []
+        return (row.get('context') or {}).get('roles') or []
 
     @staticmethod
     def _remaining_scope(value,row,selected):
-        original=set(PlanningJournal.replacement_roles(row))
-        return original==selected or bool(selected and selected<original and
-            all(value['roles'].get(role,{}).get('phase')=='ready' for role in original-selected))
+        return set(PlanningJournal.replacement_roles(row))==selected
 
-    def reserve(self,kind,*,request_id=None,context=None,roles=None,records=None,expected_grant=None):
+    def reserve(self,kind,*,request_id=None,context=None,expected_grant=None):
         if kind not in REQUEST_KINDS:raise ValueError('Unknown planning request kind')
         identity=request_id or uuid.uuid4().hex
         with process_file_lock(self.path.with_suffix('.lock')):
@@ -226,23 +118,24 @@ class PlanningJournal:
             pending=self.pending_request_ids(value,selected,kind=scope)
             if pending:raise PlanningResponsePending(f'Original planning request is pending/unknown: {pending[0]}')
             if self.authorization_issues(value,selected,kind=scope):raise PlanningRecoveryExhausted('Planning recovery is closed for this scope; inspect its original disposition')
-            for row in value['requests'].values():
-                correction=(row.get('resolution') or {}).get('corrected_output')
-                if (correction and correction['source_sha256']==(context or {}).get('edit_source_sha256') and
-                        selected.intersection(row['context'].get('roles') or []) and correction['role'] not in selected):
-                    raise PlanningRecoveryExhausted('This photograph was reassigned to its corrected planning role')
             grants=[key for key,row in value['requests'].items() if row['kind']==kind and self._authorization_current(value,key)
                 and (kind=='plan' or not selected or selected.intersection(self.replacement_roles(row)))]
             if expected_grant and grants!=[expected_grant]:
                 raise PlanningResponsePending('The original planning disposition changed before dispatch')
-            for key in grants:
-                bound=value['requests'][key]['resolution'].get('corrected_output')
-                if bound and (bound['role'] not in selected or (context or {}).get('edit_source_sha256')!=bound['source_sha256']):
-                    raise PlanningResponsePending('Corrected planning output requires its original photograph')
             if len(grants)>1 or any(not self._remaining_scope(value,value['requests'][key],selected) for key in grants):
                 raise PlanningJournalError('Replacement must match one exact authorized request scope')
-            if roles is not None:value['roles'].update(deepcopy(roles))
-            if records is not None:value['tool_records']=deepcopy(records)
+            # Recheck under the reservation lock, including entries settled while we waited.
+            incoming=context or {}
+            for key in grants:
+                bound=value['requests'][key]['resolution'].get('initial_key')
+                if bound and bound!=incoming.get('initial_key'):
+                    raise PlanningResponsePending('Replacement belongs to different design inputs')
+            for key,row in value['requests'].items():
+                if row['kind']!=kind or row['status']!='received' or not row.get('protocol_error') or key in grants:continue
+                prior=row['context']
+                same=incoming.get('initial_key') and incoming['initial_key']==prior.get('initial_key')
+                if same:
+                    raise PlanningJournalError(f'Original planning body received but unreadable ({key}); recover the saved protocol response before resubmission')
             value['requests'][identity]=dict(kind=kind,status='reserved',count=1,physical_count=None,
                 created_at=utc_now(),context=context or {},replaces=grants)
             write_json(self.path,value)
@@ -265,7 +158,7 @@ class PlanningJournal:
             if count:row['status']='submitted'
             write_json(self.path,value)
 
-    def settle(self,identity,*,known_unsent=False,result_path='',rejected=False,result_sha256='',unsent_trace=None):
+    def settle(self,identity,*,known_unsent=False,result_path='',rejected=False,result_sha256='',unsent_trace=None,protocol_error=None):
         if rejected and (known_unsent or not result_path):raise PlanningJournalError('Rejection needs a received, bound response')
         with process_file_lock(self.path.with_suffix('.lock')):
             value=self.read();row=value['requests'][identity]
@@ -294,12 +187,16 @@ class PlanningJournal:
                     row.setdefault('resolution_history',[]).append(row.pop('resolution'))
                 status='rejected' if rejected else 'received' if result_path else 'unknown'
                 if status=='unknown' and row['status']==status and row.get('awaiting_original'):return
-                if status=='unknown':row['awaiting_original']=True
+                # If the worker exits between a verified refusal and route selection,
+                # the idle dispatcher can still continue the original scope once.
+                if status=='unknown' or status=='rejected' and result_path:row['awaiting_original']=True
                 row['status']=status
                 if result_path:
                     row['result_path']=result_path
                     row.pop('result_sha256',None)
                     if result_sha256:row['result_sha256']=result_sha256
+                    if protocol_error:row['protocol_error']=protocol_error
+                    else:row.pop('protocol_error',None)
                     row.pop('recovery_issue',None)
             write_json(self.path,value)
 
@@ -412,17 +309,23 @@ class PlanningJournal:
                                 row.update(response_error=detail,status='unknown')
                                 write_json(self.path,value)
                     return True
+            protocol_error=None
             if status=='received':
                 events_path=trace/'attempts.json'
                 events=read_json(events_path) if events_path.is_file() else []
-                if not any(event.get('status') in {'success','validation_failure','json_syntax','output_limit'} for event in events):
+                if not any(event.get('status') in {'success','output_limit'} for event in events):
                     from .vision_gemini_client import saved_vision_attempt
                     from .visual_semantics import _attempt_trace
-                    _,record=_attempt_trace(events_path)
-                    record(saved_vision_attempt(body,proof))
+                    # A complete HTTP envelope is not necessarily a decodable model reply.
+                    restored=saved_vision_attempt(body,proof)
+                    if restored['status'] in {'json_syntax','validation_failure'}:
+                        protocol_error=restored['status']
+                    if not events or events[-1].get('status')!=restored['status']:
+                        _,record=_attempt_trace(events_path)
+                        record(restored)
             if status!='unknown':
                 self.settle(identity,result_path=path.relative_to(job).as_posix(),rejected=status=='rejected',
-                            result_sha256=file_sha256(path))
+                            result_sha256=file_sha256(path),protocol_error=protocol_error)
                 return True
         if not saved:
             transport=self._verified_transport(identity,trace,body_required=False)
@@ -483,12 +386,17 @@ class PlanningJournal:
             trace=resolve_job_owned_path(job,row['context']['trace'])
             late=(row['status'] in {'retry_authorized','closed'} and (row.get('resolution') or {}).get('original_outcome')=='unknown'
                   and (trace/'http_response.receipt').is_file())
-            if status in {'closed','retry_authorized'} and not late and not (row.get('resolution') or {}).get('official_model'):continue
+            grant=row.get('resolution') or {}
+            if status=='closed' and not late:continue
+            if status=='retry_authorized' and not (late or PlanningJournal._dispatchable(grant)):continue
             yield key,trace,late
+
+    @staticmethod
+    def _dispatchable(grant):
+        return grant.get('initial_key') or grant.get('official_model') or grant.get('original_outcome')=='rejected'
 
     def recover_idle_requests(self,job,*,queue,now,active=lambda:True,only=None,settings=None,lock=nullcontext):
         """On the idle original order, recover bytes first and wake only their bound scope."""
-        from .planning_lookup import retrieve
         due=[]
         for key,trace,late in self.idle_originals(job,self.read(),only=only):
             if not active():break
@@ -505,22 +413,16 @@ class PlanningJournal:
                 grant=row.get('resolution') or {}
                 waiting_original=(row['status']=='unknown' or row['status']=='retry_authorized'
                                   and grant.get('original_outcome')=='unknown' and not grant.get('consumed_by'))
-                if waiting_original and self._railway_timeout(key,trace,row):
-                    when=self._check_railway_original(key,job,trace,now,settings=settings)
+                if waiting_original and active():
+                    when=self._check_original(key,job,trace,row,now,settings=settings,lock=lock,active=active)
                     if when:due.append(when)
                     row=self.read()['requests'][key]
-                elif row['status']=='unknown' and not (trace/'http_response.receipt').exists():
-                    transport=self._verified_transport(key,trace,body_required=False)
-                    if transport and active():
-                        when=retrieve(self,key,trace,transport[1],now=now,settings=settings)
-                        if when:due.append(when)
-                        if (trace/'http_response.receipt').is_file():
-                            with lock():
+                    if active() and queue and row['status']=='unknown':
+                        with lock():
+                            if active() and self._order_retry(job,key,row['context']):
                                 row=self.read()['requests'][key]
-                                if not active() or (row.get('resolution') or {}).get('consumed_by'):continue
-                                self.settle_attempt(key,job=job,trace=trace)
-                                row=self.read()['requests'][key]
-                replacement=(row['status']=='retry_authorized' and (row.get('resolution') or {}).get('official_model')
+                    grant=row.get('resolution') or {}
+                replacement=(row['status']=='retry_authorized' and self._dispatchable(grant)
                              and self._authorization_current(self.read(),key))
                 if (not replacement and (row['status'] not in {'received','rejected','not_sent'} or row.get('resolution'))
                         or not active() or not queue):continue
@@ -539,16 +441,31 @@ class PlanningJournal:
     def recovery_status(job,identity,row):
         from .paths import resolve_job_owned_path
         proof=row.get('submission') or {}
+        transport={}
         checked=None
         if row['context'].get('trace'):
             path=resolve_job_owned_path(job,Path(row['context']['trace'])/'result_lookup.json')
+            events=path.with_name('attempts.json')
+            wire=path.with_name('http_transport.json')
+            try:
+                routes=[read_json(wire)] if wire.is_file() else []
+                if events.is_file():routes.extend(e.get('transport') or {} for e in read_json(events))
+                for route in routes:
+                    if not proof.get('admission_id') or route.get('admission_id')!=proof['admission_id']:continue
+                    if route.get('stage')=='transport_interrupted':
+                        transport['transport_interrupted_ms']=route.get('elapsed_ms')
+                    transport.update({k:route[k] for k in ('endpoint_host','provider_queue_ms','http_status',
+                        'request_body_sent_ms','response_header_wait_ms','body_received_ms','transport_interrupted_ms',
+                        'error_code','gateway_zone','elapsed_ms') if k in route})
+            except (OSError,ValueError,TypeError,AttributeError):pass
             if path.is_file():
                 try:state=read_json(path)
                 except (OSError,ValueError):state={}
                 if not isinstance(state,dict):state={}
                 if state.get('local_request_id')==identity:
                     checked={k:state[k] for k in ('result','attempt','next_at','http_status') if k in state}
-        return {'lookup':proof.get('result_lookup') or 'supplier_export','last_lookup':checked,
+        return {'lookup':proof.get('result_lookup') or 'supplier_export','last_lookup':checked,'transport':transport,
+                'protocol_error':row.get('protocol_error'),
                 'supplier_outcome':(row.get('provider_result') or {}).get('outcome'),
                 'has_original_body':bool(row.get('result_path')),'arrival_dispatched':bool(row.get('arrival_dispatched'))}
 
@@ -703,31 +620,14 @@ class PlanningJournal:
         proof=row.get('provider_result') or {}
         return proof.get('outcome')=='failed' and proof.get('provider_owned_failure') is True
 
-    def corrected_output(self,job,request,role):
-        from .job import load_job
-        from .paths import resolve_job_owned_path
-        from .plugin import load_plugin
-        from .production_batch import _current_ocr_inventory
-        context=request['context']
-        original_roles=context.get('roles') or []
-        if request['kind']!='tool_calls' or len(original_roles)!=1 or original_roles==[role]:
-            raise ValueError('A corrected output requires one prior role with a changed purpose')
-        packet=read_json(resolve_job_owned_path(job,Path(context['trace'])/'request_context.json'))
-        bound=next((c for c in packet['contexts'] if c['role']==original_roles[0] and c['key'] in context['work_keys']),{})
-        source=next((s for s in packet['basis']['sources'] if s['source_id']==(bound.get('draft') or {}).get('source_id')),None)
-        if source:
-            plugin=load_plugin(load_job(job)['category_id'])
-            allocations=_current_ocr_inventory(job,plugin,self.child)
-            if any(sha==source['source_sha256'] and role in roles and original_roles[0] not in roles
-                   for (_,sha,_),roles in allocations.items()):
-                return {'role':role,'source_sha256':source['source_sha256']}
-        raise ValueError('The requested output must replace the obsolete role on the same child photograph')
-
-    def resolve_request(self,identity,*,reason,replacement=True,preview=False,allow_same_provider=False,corrected_output=None):
+    def resolve_request(self,identity,*,reason,replacement=True,preview=False,allow_same_provider=False,initial_key=None,order_job=None):
         """Close a provider attempt, retaining its outcome, charge and bounded continuation."""
         if not isinstance(reason,str) or not reason.strip():raise ValueError('Planning resolution needs an explicit reason')
         with process_file_lock(self.path.with_suffix('.lock')):
             value=self.read();row=value['requests'][identity]
+            if initial_key and (row['context'].get('initial_key')!=initial_key
+                                or not self.lost_initial_plan(job=order_job,key=identity, snapshot=value)):
+                return None
             if replacement and (row.get('provider_result') or {}).get('outcome')=='completed' and not row.get('result_path'):
                 raise PlanningResponsePending('Supplier completed the original request; recover its body')
             if row['status']=='closed' and not replacement:return row
@@ -737,8 +637,6 @@ class PlanningJournal:
                 if old.get('consumed_by'):raise PlanningJournalError('Authorization already consumed; resolve the replacement request instead')
                 if not old.get('authorization_id'):raise PlanningJournalError('Old authorization consumption is unbound; explicit reconciliation required')
                 if replacement and self._authorization_current(value,identity):
-                    if old.get('corrected_output')!=corrected_output:
-                        raise PlanningJournalError('The existing planning grant already binds its output')
                     return row
                 row.setdefault('resolution_history',[]).append(old)
             elif row['status'] not in {'unknown','received','rejected'}:raise PlanningJournalError('Only a settled provider attempt may be resolved')
@@ -751,18 +649,50 @@ class PlanningJournal:
                 'authorization_id':uuid.uuid4().hex,'request_id':identity,'scope_key':value['scope_key'],
                 'original_outcome':outcome,'duplicate_cost_risk_accepted':outcome=='unknown',
                 'allow_same_provider':allow_same_provider is True}
+            if initial_key:row['resolution']['initial_key']=initial_key
             proof=row.get('submission') or {}
-            if corrected_output:row['resolution']['corrected_output']=deepcopy(corrected_output)
-            if replacement and str(proof.get('endpoint_host') or '').lower().endswith('.up.railway.app') and proof.get('model'):
+            if replacement and self._dedicated_railway(proof) and proof.get('model'):
                 row['resolution']['official_model']=proof['model']
             row['status']='retry_authorized' if replacement else 'closed'
             if not preview:write_json(self.path,value)
             return row
 
+    @staticmethod
+    def _dedicated_railway(proof):
+        # Regional SubRouter aliases do not inherit the dedicated supplier's replacement policy.
+        return not proof.get('regional_pool') and str(proof.get('endpoint_host') or '').lower().endswith('.up.railway.app')
+
+    def _order_retry(self,job,key,context):
+        initial=context.get('initial_key')
+        metadata=Path(job)/'job.json'
+        if not initial or not metadata.is_file() or read_json(metadata).get('retry_initial_planning') is not True:
+            return False
+        return bool(self.resolve_request(key,reason='Order allows one alternate after missing initial design',
+                                         initial_key=initial,order_job=job))
+
+    def lost_initial_plan(self,job,key,*,snapshot=None):
+        """Eligibility for a scoped standing grant. Only the original sent POST can qualify."""
+        from .paths import resolve_job_owned_path
+        journal=self.read() if snapshot is None else snapshot
+        row=journal['requests'][key]
+        if (row['kind']!='plan' or row['status']!='unknown' or journal.get('roles') or row.get('replaces')
+                or (row.get('provider_result') or {}).get('outcome')=='completed'
+                or row.get('physical_count')!=1 or row.get('response_error') or row.get('recovery_issue')
+                or any((r.get('resolution') or {}).get('duplicate_cost_risk_accepted')
+                       for r in journal['requests'].values() if r['kind']=='plan')):return False
+        trace=resolve_job_owned_path(job,row['context']['trace'])
+        saved=self._verified_transport(key,trace,body_required=True) or self._verified_transport(key,trace,body_required=False)
+        proof=saved[1] if saved else {}
+        if (not proof.get('admission_id') or proof['admission_id']!=(row.get('submission') or {}).get('admission_id')
+                or proof.get('request_body_sent_ms') is None):return False
+        return (proof.get('http_status') in (408,500,502,503,504,522,524)
+                or proof.get('stage')=='transport_interrupted' and proof.get('http_status') in (None,0,200)
+                and not proof.get('response_bytes') and proof.get('first_byte_ms') is None and not proof.get('response_id'))
+
     def _railway_timeout(self,key,trace,row):
         if row.get('physical_count')!=1 or row.get('recovery_issue') or row.get('response_error'):return False
         proof=row.get('submission') or {}
-        if not str(proof.get('endpoint_host') or '').lower().endswith('.up.railway.app'):return False
+        if not self._dedicated_railway(proof):return False
         original=self._verified_transport(key,trace,body_required=False)
         if not original:return False
         sealed=self._verified_transport(key,trace,body_required=True)
@@ -772,11 +702,20 @@ class PlanningJournal:
             and (e.get('transport') or {}).get('admission_id')==proof.get('admission_id') and proof.get('admission_id')
             for e in read_json(path))
 
-    def _check_railway_original(self,key,job,trace,now,*,settings=None):
+    def _check_original(self,key,job,trace,row,now,*,settings=None,lock=nullcontext,active=lambda:True):
         from .planning_lookup import retrieve
-        proof=self._verified_transport(key,trace,body_required=False)[1]
+        railway=self._railway_timeout(key,trace,row)
+        # A sealed gateway error is not the original completion. Preserve it and
+        # look up only the bound request if the provider supports retrieval.
+        transport=self._verified_transport(key,trace,body_required=False)
+        if not transport or not active():return
+        proof=transport[1]
         due=retrieve(self,key,trace,proof,now=now,settings=settings)
-        self.settle_attempt(key,job=job,trace=trace)
+        with lock():
+            current=self.read()['requests'][key]
+            if not active() or (current.get('resolution') or {}).get('consumed_by'):return
+            if (trace/'http_response.receipt').is_file():self.settle_attempt(key,job=job,trace=trace)
+        if not railway:return due
         # An older explicit grant may predate route binding. A GET alone grants nothing.
         with process_file_lock(self.path.with_suffix('.lock')):
             value=self.read()
@@ -789,36 +728,46 @@ class PlanningJournal:
         """Consume original receipts before releasing a scoped replacement."""
         self.recover_received_attempts(job,roles=roles)
         from .paths import resolve_job_owned_path
-        value=self.read();selected=set(roles or ())
+        value=self.read()
         for key,row in value['requests'].items():
             grant=row.get('resolution') or {}
             if (row['status']!='unknown' and not (row['status']=='retry_authorized' and grant.get('original_outcome')=='unknown'
-                    and not grant.get('consumed_by')) or not row['context'].get('trace')
-                    or row['kind']=='tool_calls' and selected and not selected.intersection(row['context'].get('roles') or [])):continue
+                    and not grant.get('consumed_by')) or not row['context'].get('trace')):continue
             try:
                 trace=resolve_job_owned_path(job,row['context']['trace'])
-                if self._railway_timeout(key,trace,row):self._check_railway_original(key,job,trace,time.time())
+                self._check_original(key,job,trace,row,time.time())
             except (OSError,ValueError,KeyError) as exc:
                 self.record_recovery_issue(key,str(exc)[:350])
 
-    def _original_reply(self,key,job,trace,kind,roles):
-        if kind=='tool_calls':
-            from .planning_feedback import recover_tool_decision
-            packets={r:recover_tool_decision(job,trace,s['dispatch_context']) for r,s in (roles or {}).items()
-                     if r in self.read()['requests'][key]['context'].get('roles',[])}
-            if packets and all(packets.values()):
-                for role in packets:roles[role]['dispatch_trace']=trace.relative_to(job).as_posix()
-                return key,trace,packets
-        else:
-            from .paths import resolve_job_owned_path
-            for e in reversed(read_json(trace/'attempts.json')):
-                if e.get('status')=='success' and e.get('response_path'):
-                    return key,trace,resolve_job_owned_path(trace,e['response_path']).read_text(encoding='utf-8')
+    def _original_reply(self,key,job,trace):
+        from .vision_gemini_client import saved_vision_attempt
+        from .paths import resolve_job_owned_path
+        row=self.read()['requests'][key]
+        if row.get('result_sha256'):
+            result=resolve_job_owned_path(job,row['result_path'])
+            if file_sha256(result)!=row['result_sha256']:
+                raise PlanningJournalError('The planning receipt changed')
+            if row['result_path'].endswith(_HTTP_RECEIPTS):
+                _,proof,body=self._verified_transport(key,trace,body_required=True)
+                event=saved_vision_attempt(body,proof)
+                if event['status']=='success':return key,trace,event['response_text']
+                raise PlanningResponsePending('The planning receipt has no usable text')
+            if result.name=='provider_response.txt':
+                return key,trace,result.read_text(encoding='utf8')
+
+        for e in reversed(read_json(trace/'attempts.json')):
+            if e.get('status')=='success' and e.get('response_path'):
+                return key,trace,resolve_job_owned_path(trace,e['response_path']).read_text(encoding='utf-8')
         raise PlanningResponsePending(f'Original body recovered; its bound planner must consume it: {key}')
 
-    def execute_request(self,kind,*,job,trace,context,invoke,roles=None,records=None,replacement_for=None):
+    @staticmethod
+    def _order_retry_used(value,row):
+        return any((value['requests'][k].get('resolution') or {}).get('initial_key') for k in row.get('replaces',()))
+
+    def execute_request(self,kind,*,job,trace,context,invoke,replacement_for=None,deadline=None):
         """Each submitted request gets its own receipt. Try each available route once."""
-        from .vision_gemini_client import gemini_clients,ordered_gemini_clients
+        from .vision_gemini_client import gemini_clients,ordered_gemini_clients,acquire_planning_route
+        from contextlib import ExitStack
         from .model_call_health import model_provider_cooldown_active
         from .service_response import request_admission_scope
         from .paths import resolve_job_owned_path
@@ -831,25 +780,28 @@ class PlanningJournal:
         for key in dict.fromkeys([*before,*([replacement_for] if replacement_for else [])]):
             original=value['requests'][key];scope=original['context']
             if original['status']=='received' and original['kind']==kind:
-                if any(scope.get(k)!=context.get(k) for k in ('initial_key','work_keys')):raise PlanningResponsePending('Recovered body belongs to its original planning inputs')
-                return self._original_reply(key,job,resolve_job_owned_path(job,scope['trace']),kind,roles)
+                if any(scope.get(k)!=context.get(k) for k in ('initial_key',)):raise PlanningResponsePending('Recovered body belongs to its original planning inputs')
+                return self._original_reply(key,job,resolve_job_owned_path(job,scope['trace']))
         if replacement_for and not self._authorization_current(value,replacement_for):
             raise PlanningResponsePending('A different worker already owns this planning disposition')
         pending=self.pending_request_ids(value,selected,kind='plan' if kind=='plan' else None)
         if pending:
-            raise PlanningResponsePending(f'Original planning request awaits reconciliation: {pending[0]}',
-                                          value['requests'][pending[0]].get('response_error'))
+            if len(pending)!=1 or not self._order_retry(job,pending[0],context):
+                raise PlanningResponsePending(f'Original planning request awaits reconciliation: {pending[0]}',
+                                              value['requests'][pending[0]].get('response_error'))
+            value=self.read()
         scoped={k:r for k,r in value['requests'].items() if r['kind']==kind and set(r['context'].get('roles') or [])==selected}
-        if context.get('initial_key') or context.get('work_keys'):
+        if context.get('initial_key'):
             for key,r in reversed(scoped.items()):
                 if (r['status']=='received' and not r.get('semantic_error') and not r.get('resolution') and
                         any((value['requests'][p].get('resolution') or {}).get('official_model') for p in r.get('replaces',())) and
-                        all(r['context'].get(k)==context.get(k) for k in ('initial_key','work_keys'))):
-                    return self._original_reply(key,job,resolve_job_owned_path(job,r['context']['trace']),kind,roles)
+                        all(r['context'].get(k)==context.get(k) for k in ('initial_key',))):
+                    return self._original_reply(key,job,resolve_job_owned_path(job,r['context']['trace']))
         if scoped and not any(self._authorization_current(value,k) for k in scoped):
             identity,row=next(reversed(scoped.items()))
             if row['status']=='rejected' and not row.get('resolution') and (self._confirmed_failure(row) or row.get('result_path')):
-                self.resolve_request(identity,reason='Continue after verified terminal supplier failure')
+                self.resolve_request(identity,reason='Continue after verified terminal supplier failure',
+                                     replacement=not self._order_retry_used(value,row))
         value=self.read();previous=[];grant=None
         for key,row in value['requests'].items():
             if (row['kind']!=kind or not self._remaining_scope(value,row,selected)
@@ -869,7 +821,7 @@ class PlanningJournal:
                                     if e.get('status')!='queue_unavailable' and (e.get('transport') or {}).get('request_outcome')!='not_sent'
                                     and (not row['context'].get('dispatch_binding') or e.get('provider')!=row['context'].get('provider')))
         clients=ordered_gemini_clients(gemini_clients(client_scope='visual_planning'),'',[],client_scope='visual_planning')
-        from .planning_lookup import lookup_binding, verified_lookup
+        from .planning_lookup import lookup_binding
         bindings={c.get('name'):lookup_binding(c) for c in clients}
         used={bindings[n] for n in excluded if n in bindings}
         used.update(r['context'].get('dispatch_binding') for r in previous)
@@ -881,8 +833,7 @@ class PlanningJournal:
         alternatives=[]
         from urllib.parse import urlsplit
         official=next((r['resolution']['official_model'] for r in previous if (r.get('resolution') or {}).get('official_model')),None)
-        recoverable={client.get('name') for client in clients if verified_lookup(client)}
-        for client in sorted(clients,key=lambda c:c.get('name') in recoverable,reverse=True):
+        for client in clients:
             if official and (urlsplit(client.get('base_url','')).netloc!='api.openai.com'
                     or urlsplit(client['base_url']).scheme!='https' or client.get('model')!=official):continue
             physical=bindings[client.get('name')]
@@ -895,7 +846,8 @@ class PlanningJournal:
             from .vision_errors import VisionRequestError
             raise VisionRequestError('visual_planning','provider_cooldown','Planning alternatives are cooling down; no request sent',
                 metadata={'physical_request_count':0,'attempts':[]})
-        if official and not candidates:raise PlanningResponsePending('Official planning route unavailable; the original authorization is retained')
+        if not candidates and (official or grant and value['requests'][grant]['resolution'].get('initial_key')):
+            raise PlanningResponsePending('Different planning route unavailable; the original authorization is retained')
         if not clients:candidates=['']  # The existing client reports missing configuration before submission.
         if not candidates:
             for identity,row in self.read()['requests'].items():
@@ -903,24 +855,28 @@ class PlanningJournal:
                     if set(row.get('context',{}).get('roles') or [])==selected:
                         self.resolve_request(identity,reason='No different configured planning route remains',replacement=False)
             raise PlanningRecoveryExhausted('No different configured planning route remains for the original request')
-        for index,provider in enumerate(candidates):
-            dispatch=trace if index==0 else trace.parent/('work-'+uuid.uuid4().hex)
-            dispatch.mkdir(parents=True,exist_ok=True)
-            bound={**context,'trace':dispatch.relative_to(job).as_posix(),'provider':provider,'durable_send':True}
-            if provider in bindings:bound['dispatch_binding']=bindings[provider]
-            if roles:
-                for role in selected:roles[role]['dispatch_trace']=bound['trace']
-            identity=self.reserve(kind,context=bound,roles=roles,records=records,expected_grant=grant)
+        for index in range(len(candidates)):
+            identity=None
             try:
-                def checkpoint(stage,evidence,body):
-                    self.save_transport(identity,dispatch,stage,evidence,body)
-                with request_admission_scope(self.path,identity,transport_observer=checkpoint,another_route=index+1<len(candidates)):
-                    result=invoke(identity,dispatch,provider)
+                with ExitStack() as lease:
+                    provider,reserved=acquire_planning_route(lease,[c for c in alternatives if c['name'] in candidates],deadline)
+                    candidates.remove(provider)
+                    dispatch=trace if index==0 else trace.parent/('work-'+uuid.uuid4().hex)
+                    dispatch.mkdir(parents=True,exist_ok=True)
+                    bound={**context,'trace':dispatch.relative_to(job).as_posix(),'provider':provider,'durable_send':True}
+                    if provider in bindings:bound['dispatch_binding']=bindings[provider]
+                    identity=self.reserve(kind,context=bound,expected_grant=grant)
+                    def checkpoint(stage,evidence,body):
+                        self.save_transport(identity,dispatch,stage,evidence,body)
+                    with request_admission_scope(self.path,identity,transport_observer=checkpoint,
+                                                 planning_lease=(*reserved,kind) if reserved else None):
+                        result=invoke(identity,dispatch,provider)
                 if (dispatch/'http_response.receipt').is_file():
                     self.settle_attempt(identity,job=job,trace=dispatch)
                 return identity,dispatch,result
             except Exception as exc:
                 from .image_provider_common import ProviderQueueUnavailable
+                if identity is None:raise
                 row=self.read()['requests'][identity]
                 try:
                     self.settle_attempt(identity,job=job,trace=dispatch,known_unsent=row.get('physical_count')==0
@@ -929,29 +885,27 @@ class PlanningJournal:
                     self.record_recovery_issue(identity,str(recovery_error))
                     raise PlanningResponsePending(f'Original planning receipt needs recovery: {identity}') from recovery_error
                 row=self.read()['requests'][identity]
-                if row['status']=='not_sent' and index+1<len(candidates):
+                if row['status']=='not_sent' and candidates:
                     from .vision_errors import VisionRequestError
                     if row.get('submission_proof') or isinstance(exc,(VisionRequestError,ProviderQueueUnavailable)):continue
                 if row['status']=='unknown':
-                    if self._railway_timeout(identity,dispatch,row):
-                        self._check_railway_original(identity,job,dispatch,time.time())
-                        row=self.read()['requests'][identity]
-                        if row['status']=='received':return self._original_reply(identity,job,dispatch,kind,roles)
+                    self._check_original(identity,job,dispatch,row,time.time())
+                    row=self.read()['requests'][identity]
+                    if row['status']=='received':return self._original_reply(identity,job,dispatch)
+                    if self._order_retry(job,identity,context):
+                        return self.execute_request(kind,job=job,trace=trace.parent/('work-'+uuid.uuid4().hex),
+                                                    context=context,invoke=invoke,replacement_for=identity,deadline=deadline)
                     raise PlanningResponsePending(f'Original planning request awaits reconciliation: {identity}',row.get('response_error')) from exc
                 if row['status']=='received' and (dispatch/'http_response.receipt').is_file():
                     raise  # Retain the exact reply for parser/owner recovery after interruption.
                 if row['status'] not in {'received','rejected'}:raise
-                more=index+1<len(candidates)
+                more=bool(candidates) and not self._order_retry_used(self.read(),row)
                 disposition=self.resolve_request(identity,reason='Planning attempt failed; continue on a different route',replacement=more)
                 if more and disposition['resolution'].get('official_model'):
                     return self.execute_request(kind,job=job,trace=trace.parent/('work-'+uuid.uuid4().hex),
-                                                context=context,invoke=invoke,roles=roles,records=records,replacement_for=identity)
+                                                context=context,invoke=invoke,replacement_for=identity,deadline=deadline)
                 if more:grant=identity
                 if not more:raise PlanningRecoveryExhausted('Planning routes exhausted; original result closed and retained') from None
-
-    def semantic_error(self,identity,message):
-        with process_file_lock(self.path.with_suffix('.lock')):
-            value=self.read();value['requests'][identity]['semantic_error']=str(message);write_json(self.path,value)
 
 def journal_path(job,child):
     # Historical supplier receipts bind this pathname as their request journal.

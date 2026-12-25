@@ -96,7 +96,7 @@ def run_copy_polish(
     tasks: list[dict[str, str]] = []
     failures: list[dict[str, Any]] = []
     for group_key, members in groups.items():
-        source = _group_source(members)
+        source = _source_copy(members[0])
         group_facts = _family_common_specific(members)
         model_request_fingerprint = _model_request_fingerprint(
             env=env, plugin=plugin, job=job, source=source,
@@ -310,7 +310,7 @@ def copy_request_fingerprint(
 
 def copy_group_requests(env, *, children, plugin, job):
     return {key: _group_request_fingerprint(env=env,plugin=plugin,job=job,group_key=key,
-                source=_group_source(members),facts=_family_common_specific(members),row_type='Child')
+                source=_source_copy(members[0]),facts=_family_common_specific(members),row_type='Child')
             for key,members in _copy_groups([row for row in children if isinstance(row,dict)]).items()}
 
 
@@ -423,7 +423,7 @@ def _copy_groups(children: list[dict[str, Any]]) -> dict[str, list[dict[str, Any
 
 def _copy_group_key(child: dict[str, Any], **_: Any) -> str:
     facts = _copy_facts(child)
-    # Color/style are removed from shared source text; structural and size facts remain identity.
+    # Only identical authorized text can share a rewrite. Never redact words using variant tokens.
     for key in ("color", "color_name", "style", "style_name"):
         facts.pop(key, None)
     return _fingerprint({"policy": COPY_GROUP_POLICY_VERSION, "source": _source_copy(child), "facts": facts})
@@ -440,36 +440,6 @@ def _source_copy(child: dict[str, Any]) -> dict[str, Any]:
         "title": authorized(_normalize_text(child.get("title"))),
         "item_highlights": [text for value in _normalize_item_highlights(item_highlights) if (text := authorized(value))],
         "description": authorized(_normalize_text(child.get("description"))),
-    }
-
-
-def _group_source(members: list[dict[str, Any]]) -> dict[str, Any]:
-    """Build a copy source with variation-specific tokens removed before AI sees it."""
-    if not members:
-        return {"title": "", "item_highlights": [], "description": ""}
-    source = _source_copy(members[0])
-    variation_terms: set[str] = set()
-    for member in members:
-        variation = member.get("variation_values") if isinstance(member.get("variation_values"), dict) else {}
-        normalized = member.get("normalized_facts") if isinstance(member.get("normalized_facts"), dict) else {}
-        nested = normalized.get("variation") if isinstance(normalized.get("variation"), dict) else {}
-        for value in [*variation.values(), *nested.values()]:
-            text = _normalize_text(value)
-            if text and len(text) >= 2:
-                variation_terms.add(text)
-        for key in ("color", "size", "style", "package_quantity", "item_count"):
-            text = _normalize_text(normalized.get(key))
-            if text and len(text) >= 2:
-                variation_terms.add(text)
-    def redact(value: str) -> str:
-        out = str(value or "")
-        for term in sorted(variation_terms, key=len, reverse=True):
-            out = re.sub(rf"\b{re.escape(term)}\b", "", out, flags=re.I)
-        return re.sub(r"\s+", " ", out).strip(" ,;:-")
-    return {
-        "title": redact(source.get("title", "")),
-        "item_highlights": [redact(value) for value in source.get("item_highlights") or [] if redact(value)],
-        "description": redact(source.get("description", "")),
     }
 
 

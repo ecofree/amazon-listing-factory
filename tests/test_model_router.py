@@ -64,13 +64,59 @@ class ModelRouterTests(unittest.TestCase):
         from PIL import Image
         from core.vision_gemini_client import _openai_chat_payload, _openai_responses_payload
         official = next(c for c in clients if c['name'] == 'openai_official_gpt62_sol_planning')
-        self.assertGreater(int(sol['priority']), int(official['priority']))
+        pool = [c for c in clients if c['name'].startswith('subrouter_sol_')]
+        configured = sorted((p for p in planners if p['name'].startswith('subrouter_sol_')
+                             and p.get('enabled', True)), key=lambda p: p['priority'], reverse=True)
+        self.assertEqual(len(configured), len({c['key_env'] for c in pool}))
+        from contextlib import ExitStack
+        from core.provider_policy import planning_nodes
+        from core.model_call_health import planning_node_attempt
+        nodes = planning_nodes(pool[0])
+        self.assertEqual(7,len(nodes))
+        self.assertTrue(all(planning_nodes(c)==nodes for c in pool))
+        self.assertFalse(any(planning_nodes(c) for c in (official,sol,dict(pool[0],name='unrelated'))))
+        with patch('core.model_call_health.model_call_health_ledger_path',return_value=self.receipts/'health.json'):
+            with ExitStack() as stack:
+                audit={}
+                first=stack.enter_context(planning_node_attempt(nodes,whole=True,timeout=60,audit=audit))
+                self.assertEqual('regional',nodes[first])
+                with ExitStack() as peers:
+                    others=[peers.enter_context(planning_node_attempt(nodes,whole=True,timeout=60,audit={}))
+                            for _ in range(6)]
+                    self.assertCountEqual(nodes,[first,*others])
+                    audit['http_status']=524
+                    stack.close()
+                    with planning_node_attempt(nodes,whole=True,timeout=60,audit={}) as following:
+                        self.assertNotEqual(first,following)
+                    with planning_node_attempt(nodes,whole=False,timeout=60,audit={}) as short:
+                        self.assertEqual(first,short)
+        with patch('core.vision_gemini_client.model_health_scores',return_value={}), \
+                patch('core.planning_lookup.verified_lookup',side_effect=lambda c:c==official):
+            ranked = ordered_gemini_clients(clients[::-1],'',[],client_scope='visual_planning')
+            self.assertEqual([c['name'] for c in configured] + [official['name'], sol['name']],
+                             [c['name'] for c in ranked])
+        with patch('core.vision_gemini_client.model_health_scores',return_value={configured[0]['name']:-1}):
+            self.assertEqual(configured[1]['name'], ordered_gemini_clients(clients,'',[],client_scope='visual_planning')[0]['name'])
+        with patch('core.vision_gemini_client.model_health_scores',return_value={official['name']:-1}), \
+                patch('core.planning_lookup.verified_lookup',side_effect=lambda c:c==official):
+            self.assertEqual(sol,ordered_gemini_clients([official,sol],'',[],client_scope='visual_planning')[0])
         self.assertEqual(('https://api.openai.com/v1', 'openai_responses', sol['model']),
                          (official['base_url'], official['protocol'], official['model']))
         refs = [self.receipts / f'{color}.png' for color in ('red', 'blue')]
         for path in refs:
             Image.new('RGB', (1600, 1200), path.stem).save(path)
         payload = _openai_chat_payload(sol['model'], 'Both references are required.', refs, sol)
+        self.assertNotIn('reasoning_effort', payload)
+        for client in pool:
+            if client['protocol']=='openai_responses':
+                req = _openai_responses_payload(client['model'], 'JSON', refs, client)
+                self.assertEqual('xhigh', req['reasoning']['effort'])
+                self.assertFalse(req['store'])
+            else:
+                req = _openai_chat_payload(client['model'], 'JSON', refs, client)
+                self.assertEqual('xhigh', req['reasoning_effort'])
+                self.assertIn('max_completion_tokens', req)
+                self.assertNotIn('temperature', req)
         parts = payload['messages'][-1]['content']
         responses = _openai_responses_payload(official['model'], parts[0]['text'], refs, official)
         official_parts = responses['input'][-1]['content']
@@ -125,10 +171,10 @@ class ModelRouterTests(unittest.TestCase):
                     'allowed_roles': ['main','scene','func','size'], 'prompt_max_chars': 12000,
                     "enabled": True,
                 }
-                for name, key_env in (("first", "FIRST_KEY"), ("second", "SECOND_KEY"))
+                for name, key_env in (("first", "CXK_FIXED_API_KEY"), ("second", "KRIORA_FIXED_API_KEY"), ("other", "OTHER_KEY"))
             ]
         }
-        with patch.dict("os.environ", {"AMAZON_FACTORY_API_REGISTRY": json.dumps(image_registry)}, clear=False):
+        with patch.dict("os.environ", {"AMAZON_FACTORY_API_REGISTRY": json.dumps(image_registry), "CXK_FIXED_API_KEY":"test1", "KRIORA_FIXED_API_KEY":"test2", "OTHER_KEY":"test3"}, clear=False):
             self.assertEqual(["first", "second"], api_registry.image_provider_names())
         from pathlib import Path
         registry = json.loads((Path(__file__).resolve().parents[1] / "configs/api_registry.json").read_text(encoding="utf-8"))
@@ -144,9 +190,9 @@ class ModelRouterTests(unittest.TestCase):
         from PIL import Image
         from unittest.mock import MagicMock
         from core import image_provider_transport as transport
-        spec = transport.ImageProviderSpec(name=sunburst["name"], display="test", url="https://fixture.invalid/v1/images/edits",
+        spec = transport.ImageProviderSpec(name=sunburst["name"], display="test", url="https://subrouter.ai/v1/images/edits",
             api_type="openai_images_edit", key_env="FIXTURE", api_key="test-only", model=sunburst["model"],
-            request_size="1024x1024", output_contract="square", protocol_profile=sunburst["protocol_profile"])
+            request_size=sunburst["protocol_profile"]["request_size"], output_contract="square", protocol_profile=sunburst["protocol_profile"])
         images = []
         for color in ("white", "blue"):
             buffer = io.BytesIO()
@@ -157,7 +203,8 @@ class ModelRouterTests(unittest.TestCase):
             from core.image_response import begin_response,submit_response,response_directory,response_binding
             task={'job_dir':str(self.receipts),'logical_task_id':'wire:'+str(response_model),
                 'task_fingerprint':'fixture','prompt':'Exact fixture task'}
-            audit={'response_binding':response_binding(task),'logical_task_id':task['logical_task_id']}
+            audit={'response_binding':response_binding(task),'logical_task_id':task['logical_task_id'],
+                   'image_node':'https://hk.orbitlink.me/v1/images/edits'}
             receipt=begin_response(response_directory(task),provider=spec.name,audit=audit)
             audit.update(attempt_id=receipt.stem,receipt_path=str(receipt))
             response = MagicMock()
@@ -172,6 +219,8 @@ class ModelRouterTests(unittest.TestCase):
                     prompt="Exact fixture task", request_audit=audit,
                     request_observer=lambda snapshot:submit_response(receipt,snapshot))
             request = send.call_args.args[0]
+            self.assertEqual(audit['image_node'],request.full_url)
+            self.assertEqual('hk.orbitlink.me',audit['endpoint']['host'])
             message = BytesParser(policy=policy.default).parsebytes(
                 ("Content-Type: " + request.get_header("Content-type") + "\r\n\r\n").encode() + request.data)
             parts = list(message.iter_parts())
@@ -179,7 +228,9 @@ class ModelRouterTests(unittest.TestCase):
                       for part in parts if not part.get_filename()}
             self.assertEqual(sunburst["model"].encode(), fields["model"])
             self.assertEqual(b"high", fields["quality"])
-            self.assertEqual(b"1024x1024", fields["size"])
+            self.assertNotIn("size",fields)
+            self.assertNotIn("size",audit["request_fields"])
+            self.assertEqual("1:1",audit["request_size"])
             files = [part.get_payload(decode=True) for part in parts if part.get_filename()]
             self.assertEqual(images, files)
             self.assertEqual(2, len(files))

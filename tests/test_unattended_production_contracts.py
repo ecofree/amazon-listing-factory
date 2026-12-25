@@ -17,7 +17,7 @@ install()
 import psutil
 from PIL import Image
 
-from core.image_provider_routing import generate_with_provider_retries
+from core.image_provider_routing import send_provider_request
 from core.io import file_sha256, read_json, write_json
 from core.price import normalize_price_value
 from core.publish import PublishError, _publish_candidate_row
@@ -439,11 +439,10 @@ class UnattendedProductionContractTests(unittest.TestCase):
             return b'ok'
         with (patch('core.image_provider_routing.provider_concurrency_slot', fake_slot),
               patch('core.image_provider_routing._generate_with_provider_deadline', transport),
-              patch('core.image_provider_routing.provider_attempts', return_value=1),
               patch('core.image_provider_routing.provider_timeout_seconds', return_value=30),
               patch('core.image_provider_routing.provider_run_circuit_open', return_value=False),
               patch('core.image_provider_routing.record_provider_run_result')):
-            result = generate_with_provider_retries(provider_name='test-provider', image_input_paths=[],
+            result = send_provider_request(provider_name='test-provider', image_input_paths=[],
                 prompt='prompt', total_timeout_seconds=30)
         self.assertEqual(b'ok', result)
         self.assertEqual(['enter', 'transport', 'exit'], events)

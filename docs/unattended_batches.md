@@ -38,17 +38,33 @@
 - 注册表全量巡检仍报告坏配置；运行只选合法、启用、具有所需能力的候选，不让坏备用否决好主路由。
 
 ```powershell
-& D:\anaconda\python.exe -B -X utf8 scripts/factory.py batch create --state runtime/production.sqlite --input new-orders.json
-& D:\anaconda\python.exe -B -X utf8 scripts/factory.py batch run --state runtime/production.sqlite
+& .\.venv\Scripts\python.exe -B -X utf8 scripts/factory.py batch create --state runtime/production.sqlite --input new-orders.json
+& .\.venv\Scripts\python.exe -B -X utf8 scripts/factory.py batch run --state runtime/production.sqlite
 # 一次排空可执行工作后退出：追加 --drain；没有 --watch-seconds 参数。
-& D:\anaconda\python.exe -B -X utf8 scripts/factory.py batch serve --state runtime/production.sqlite --port 8766
+& .\.venv\Scripts\python.exe -B -X utf8 scripts/factory.py batch serve --state runtime/production.sqlite --port 8766
 ```
 
 新任务沿用固定工作区、原订单租约和请求回执。账本记录每次准入，实扣以供应商账单为准。
 
 `workspace-init --fresh` 仅用于真正的新安装配置；已有工作区继续使用原配置。`batch create` 可初始化缺失的当前账本并保持暂停，`batch resume` 开启已授权任务派工。已存在的账本不会重新创建，已有请求记录继续保存在同一账本中。
 
+### 暂停期间切换工作区
+
+普通 `batch rebind-source` 仅更新代码绑定。需要把现有订单全部留在历史区时，可在该命令中显式指定 `--isolate-existing`。账本必须处于暂停状态且无运行订单。代码绑定和历史分组一次提交，后续新单自动进入当前范围。同一决策重放不会将新单划入历史。
+
+在 `batch status` 中，`counts` 只统计当前订单，`isolated_count` 统计历史组，逐笔记录保留原始状态及 `isolated` 标志。历史组不参与常规派工、自动接续、回执轮询、发布维护和通知。已交付文件、请求历史、费用及商品归属继续保留。登记相同原单显示 `isolated` 时不会恢复执行。
+
+已明确授权恢复的原单，可在暂停状态下使用 `batch rebind-source --restore-isolated <原单号>`，并照常提供 `--expected-revision`、`--decision-id`、`--reason`。仅从历史组移出指定原单，保留原状态及请求凭证。切换、恢复分组和重新绑定均不启动派工，也不授权重发计费未知的请求。
+
 ## 控制台操作
+
+### 新订单的异常接续
+
+控制台新单默认勾选单图规划换线。批量登记可在单条订单写 `"retry_initial_planning": false` 关闭，单笔命令用 `new-job --no-retry-initial-planning`。按订单写入 `job.json`，历史订单缺字段不获得新额度。暂停、隔离和已有成功结果的处理不变。
+
+- 每个子体仍只提交一张主体原图。原请求确已发出，遇到网关错误或未收到正文就中断时，先查已保存响应和可用的供应商回查。仍未取得结果才允许沿用原输入换不同线路补一次，可能重复计费。只在实际提交时消耗额度。原结果已到则就地恢复。没有备线时保留原请求。
+- 生图沿用 `image_generation_retries`，可设 1 至 3 次，默认 3 次，含首发最多 4 次。已提交且无回图的超时会在原回执记录本次换线资格，重启沿用剩余额度。已保存图片或完整响应先本地恢复，有残包、已返回上游任务号或一般性的结果未知时不套用超时重发。原单的计费未决状态继续保留。
+- 安装、控制台与回归默认使用项目 `.venv`。不再从全局环境或本地配置选择解释器。命令行在项目根目录运行，临时目录使用项目下的 `tmp`。
 
 访问 `http://127.0.0.1:8766`。普通操作由程序携带当前 ID/SHA，不需要手抄：
 
@@ -86,4 +102,4 @@
 
 控制台记录请求准入和可计算的费用估算。实际扣费按供应商账单核对，超时回执继续保留。
 
-默认准入：`D:\anaconda\python.exe -B -X utf8 scripts/run_production_tests.py`，最多 100 例 / 60 秒。配置脱敏，默认阻断外部 DNS/socket；允许 loopback 与 NUL。合成测试不代表四类真图质量、真实整包交付或持续无人值守验收。
+默认准入：`.\.venv\Scripts\python.exe -B -X utf8 scripts/run_production_tests.py`，最多 100 例 / 60 秒。配置脱敏，默认阻断外部 DNS/socket；允许 loopback 与 NUL。合成测试不代表四类真图质量、真实整包交付或持续无人值守验收。

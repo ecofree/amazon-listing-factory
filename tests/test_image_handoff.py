@@ -87,8 +87,7 @@ class ImageHandoffTests(unittest.TestCase):
                 patch.object(executor, 'assert_provider_allowed'),
                 patch.object(executor, 'provider_runtime_circuit_key', side_effect=lambda name: name),
                 patch.object(executor, 'provider_run_circuit_open', side_effect=lambda name: name == 'primary'),
-                patch.object(executor, 'image_provider_fallback_only', side_effect=lambda name: name == 'backup'),
-                patch.object(executor, 'generate_with_provider_retries', side_effect=generate) as remote,
+                patch.object(executor, 'send_provider_request', side_effect=generate) as remote,
             ):
                 result = executor._generate_admitted(task, plugin=_Plugin())
             self.assertEqual('backup', result['provider'])
@@ -172,8 +171,18 @@ class ImageHandoffTests(unittest.TestCase):
             code = Path(tmp) / 'core' / 'worker.py'
             code.parent.mkdir()
             code.write_text('value = 1\n', encoding='utf-8')
+            config = Path(tmp) / 'configs'
+            config.mkdir()
             original = production_batch.production_revision()
+            (config / 'api_registry.example.json').write_text('{}')
+            (config / 'provider_policy.example.json').write_text('{}')
+            cache = config / 'sp_api_schema_cache'
+            cache.mkdir()
+            (cache / 'inactive.json').write_text('{}')
             code.write_text('# description\nvalue = 1  # comment\n', encoding='utf-8')
             self.assertEqual(original, production_batch.production_revision())
+            (config / 'provider_policy.json').write_text('{"providers":[]}')
+            self.assertNotEqual(original,production_batch.production_revision())
+            original = production_batch.production_revision()
             code.write_text('value = 2\n', encoding='utf-8')
             self.assertNotEqual(original, production_batch.production_revision())

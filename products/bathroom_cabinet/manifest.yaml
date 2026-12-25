@@ -126,10 +126,6 @@ category_match:
     - fake plant
     - wisteria
 
-model_preferences:
-  text_copy:
-    model: deepseek-v4-flash
-
 required_role_policy:
   counts:
     main: 1
@@ -145,73 +141,10 @@ image_generation:
       label: Declared cabinet depth
       source_fields: [Item Depth, Product Depth]
       tuple_fields: [Item Dimensions D x W x H, Product Dimensions, Item Dimensions]
-  planning_guidance:
-    - "Distinguish the sold cabinet count from source instances and repeated detail views. A sliding door covers only its observed compartment, not every open storage area."
-    - "Count physical boards separately from spaces and marketing totals. Adjustable-position ghosts are graphics, not simultaneous shelves; preserve source-visible short feet and pads without rebuilding longer legs."
-    - "Keep current mounting contact/separation, panel material and compartment load scope. Match floor, wall or over-toilet use to this child's evidence; towels or baskets named in sales evidence remain owned instances."
   main_image_policy: white_background
-  template_image_role_order: [main, scene, func, size]
   structure_invariants:
     - cabinet carcass and top geometry
     - doors, hinges, and handles
     - drawers and drawer fronts when present
     - shelves and interior compartments
     - legs, base, and mounting form
-  allowed_internal_props:
-    - neatly arranged toiletries inside open shelves or compartments
-    - folded towels inside visible storage
-  replaceable_staging:
-    - target_id: room.wall
-      physical_scope: Non-sold room wall surfaces
-      roles: [scene, func, size]
-      environment_modes: [designed_environment]
-      non_sold_required: true
-    - target_id: room.floor
-      physical_scope: Non-sold room floor or rug surfaces
-      roles: [scene, func, size]
-      environment_modes: [designed_environment]
-      non_sold_required: true
-    - target_id: bath.towels
-      physical_scope: Loose towels not sold with the cabinet
-      roles: [scene, func, size]
-      environment_modes: [designed_environment, graphic_canvas, source_setting]
-      non_sold_required: true
-    - target_id: bath.toiletries
-      physical_scope: Loose toiletries not sold with the cabinet
-      roles: [scene, func, size]
-      environment_modes: [designed_environment, graphic_canvas, source_setting]
-      non_sold_required: true
-    - target_id: decor.loose_props
-      physical_scope: Independent non-sold flowers, baskets and wall or floor decor
-      roles: [scene, func, size]
-      environment_modes: [designed_environment, graphic_canvas, source_setting]
-      non_sold_required: true
-    - target_id: cabinet.contents
-      physical_scope: Non-sold loose contents on visibly occupied cabinet shelves and cabinet top. Choose visibly different items for each occupied surface in this child's palette.
-      roles: [main]
-      environment_modes: [source_setting, graphic_canvas]
-      non_sold_required: true
-  forbidden_additions: []
-  visual_context:
-    primary_setting: modern US bathroom or powder room
-    buyer: homeowners and renters organizing daily storage
-    user: household members using bathroom storage
-    required_cues:
-      - towel and toiletry scale
-      - vanity-adjacent or bathroom architectural relationship
-      - clean surfaces with practical everyday organization
-    allowed_alternates:
-      - compact powder room
-      - transitional bathroom with restrained spa styling
-    avoid:
-      - bedroom or living-room staging
-      - wall-mounted treatment for a freestanding cabinet
-      - empty showroom styling with no believable storage use
-  role_specific_rules:
-    main:
-      - Preserve the assigned cabinet's open or closed storage state on white. Keep originally empty surfaces clear, with no change to sold fittings or accessories.
-    scene:
-      - Compose the bathroom around the storage use before choosing decor. Choose a new relationship between the cabinet, the room opening and the foreground, using only evidenced product faces. A front-only reference can stay frontal in a different room arrangement.
-      - Keep doors, drawers and handles visible. Place separate non-sold fixtures and props where this room needs them; the photographed vanity and its side of the cabinet are optional.
-    size:
-      - Preserve confirmed cabinet dimensions and dimension endpoints

@@ -716,15 +716,13 @@ def _value_allowed(value: Any, allowed: list[str]) -> bool:
 def fit_template_image_slots(others: list[dict[str, str]], *, limit: int = 8) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     if sum(row.get('required_slot') is True for row in others) > limit:
         raise ValueError('Template image capacity is smaller than required role coverage')
-    kept = list(others)
-    omitted: list[dict[str, str]] = []
-    for prefix in ('scene', 'func', 'size', ''):
-        for index in range(len(kept) - 1, -1, -1):
-            if len(kept) <= limit:
-                break
-            role = str(kept[index].get('role') or '').split('_', 1)[0]
-            if (not prefix or role == prefix) and not kept[index].get('required_slot'):
-                omitted.insert(0, kept.pop(index))
+    # Reserve required rows, then follow the planner. Keep display order
+    # stable within a tier and never cap production to template capacity.
+    priority = {'highlight': 0, 'supporting': 2}
+    display = sorted(others, key=lambda row: priority.get(row.get('template_priority'), 1))
+    selected = set(sorted(range(len(display)),key=lambda i: not display[i].get('required_slot'))[:limit])
+    kept = [row for i,row in enumerate(display) if i in selected]
+    omitted = [row for i,row in enumerate(display) if i not in selected]
     return kept, omitted
 
 

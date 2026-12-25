@@ -839,7 +839,8 @@ def current_published_release_rows(job_dir: str | Path, release_rows: list[dict[
                 continue
             if verified and not url_record_current(job_path,row,job.get('publication_policy')):
                 continue
-            current[key] = {**row, "required_slot": release.get("required_slot") is True}
+            current[key] = {**row, "required_slot": release.get("required_slot") is True,
+                            "template_priority": release.get("template_priority", "normal")}
     return sorted(current.values(), key=lambda row: (row["child"], row["role"]))
 
 
@@ -1239,11 +1240,6 @@ def _build_key(prefix: str, parent: str, child: str, image_path: Path, candidate
 
 def _r2_prefix(job: dict[str, Any]) -> str:
     return str(job.get("r2_prefix") or f"amazon-listing/generated/original/{job.get('category_id', 'product')}").strip("/")
-
-
-def _safe_component(value: str, fallback: str = "unknown") -> str:
-    text = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value or "").strip()).strip("._")
-    return text[:80] or fallback
 
 
 def _public_url(base_url: str, object_key: str) -> str:

@@ -22,7 +22,6 @@ from .image_provider_common import (
     ImageOutputRejected,
     ProviderQueueUnavailable,
     ReceiptDispositionRequired,
-    provider_attempts,
     provider_concurrency_limit,
     provider_failure_class,
     provider_timeout_seconds,
@@ -37,7 +36,7 @@ from .image_prompt_compiler import (
 )
 from .image_task_inputs import EXECUTION_PROFILES
 from .image_provider_routing import apply_role_provider_policy, assign_provider_pool, provider_order
-from .api_registry import image_provider_fallback_only
+from .api_registry import image_provider_fallback_only, image_registry_scope
 from .image_provider_transport import eligible_imagegen_providers
 from .image_tasks import IMAGE_TASK_SCHEMA_VERSION, read_image_tasks, revision_edit_task
 from .imagegen_artifacts import IMAGEGEN_OUTPUT_CACHE_VERSION
@@ -45,7 +44,7 @@ from .io import file_sha256, load_env, write_bytes_atomic, write_json
 from .job import load_job
 from .plugin import ProductPlugin
 from .paths import resolve_job_owned_path
-from .provider_policy import load_provider_policy
+from .provider_policy import image_endpoint_pools, load_provider_policy
 from .progress_trace import record_progress
 from .run_scope import scoped_child_set
 from .status import (
@@ -160,6 +159,7 @@ def preflight_generation_tasks(job: Path, plugin: ProductPlugin, selection=None,
     return tasks, selected, prompts
 
 
+@image_registry_scope()
 def run_image_generation(
     *,
     job_dir: str | Path,
@@ -292,7 +292,6 @@ def run_image_generation(
                 "providers": list(providers),
                 "production_imagegen": bool(production),
                 "candidate_revision": candidate_revision,
-                "child_provider_lane_key": f"{plugin.category_id}:{job_path.name}:{task['child']}",
                 "transport_attempt": int(state.get("transport_attempt") or 0) + 1,
                 "provider_attempts": dict(state.get("provider_attempts") or {}),
                 "execution_revision": execution_revision,
@@ -313,9 +312,6 @@ def run_image_generation(
                 continue
             apply_role_provider_policy(runtime_task, plugin)
             runtime_task["providers"]=[p for p in runtime_task.get("providers",[]) if p not in failed_routes]
-            if failed_routes:
-                runtime_task["child_provider_reserve"]=[p for p in runtime_task.get("child_provider_reserve",[]) if p not in failed_routes]
-                if not runtime_task["providers"]:runtime_task["providers"]=runtime_task.pop("child_provider_reserve")
             if not runtime_task.get("providers"):
                 failures.append(_failure(
                     {**task, "execution_revision": execution_revision},
@@ -418,7 +414,7 @@ def run_image_generation(
             'status':'success' if len(outcomes)==len(selected_tasks) and not failures and not blocked_by
                      else 'partial_success' if outcomes else 'failed'},
         "child_provider_usage": {
-            child: {"providers": names, "mixed_provider_warning": len(names) > 1}
+            child: {"providers": names}
             for child, names in provider_usage.items()
         },
         "task_status_recorded": bool(attempt_id),
@@ -439,13 +435,14 @@ def unissued_redraw_evidence(job, task, intent):
     from .image_prompt_compiler import compile_task_prompt
     try:
         plugin=load_plugin(task['category_id'])
-        prompt=compile_task_prompt(task=revision_edit_task(job,plugin,task,display_copy=intent.get('display_copy')),
+        prompt=compile_task_prompt(task=revision_edit_task(job,plugin,task),
             revision_goal='' if intent.get('original_candidate') else intent['reason'])
         return hashlib.sha256(prompt.encode('utf-8')).hexdigest()
     except (OSError,RuntimeError,ValueError,KeyError,IndexError,StopIteration):
         return None
 
 
+@image_registry_scope()
 def run_image_revision(
     *,
     job_dir: str | Path,
@@ -495,12 +492,10 @@ def run_image_revision(
     try:
         from .candidate_state import candidate_by_sha,_adoption_original,revision_original_matches
         original=(authorized_revision or {}).get('original_candidate')
-        planned_parent=(authorized_revision or {}).get('planned_parent')
         if original:
             if revision_mode!='full_redraw':raise CandidateStateError('A changed contract requires explicit current-source redraw authorization')
             current=_adoption_original(job_path,original)
             if not revision_original_matches(current,task,authorized_revision.get('redraw_source_sha256')):raise CandidateStateError('Explicit revision has no binding to this current original and slot')
-        elif planned_parent:current=_adoption_original(job_path,planned_parent,revision_task=task)
         else:current = candidate_by_sha(job_path, task, candidate_sha256) if candidate_sha256 else current_candidate(job_path, task, required=False) or {}
     except CandidateStateError:
         if candidate_sha256 or revision_mode != "full_redraw":
@@ -526,21 +521,21 @@ def run_image_revision(
     )
     mode = revision_mode
     # The decision identifies the issued parent. A new physical edit executes the
-    # current projection of the planner's signed role, never the parent's old wire text.
-    execution_task=revision_edit_task(job_path,plugin,task,display_copy=(authorized_revision or {}).get('display_copy'))
+    # current projection of the bound source, never the parent's old wire text.
+    execution_task=revision_edit_task(job_path,plugin,task)
     references = _runtime_generation_references(job_path, execution_task)
     parent_sha = ""
     if mode == "targeted_edit":
         parent_sha = current["candidate_sha256"]
         source_evidence = {**references[0], "kind": "product_evidence", "purpose": "Original product structure and state evidence"}
         references = [{**{k:v for k,v in source_evidence.items() if k not in {'measurement_panel','detail_panel'}},
-                       **({'parent_manifest':planned_parent} if planned_parent else {}), "kind": "edit_base", "source_id": f"candidate_{current['candidate_revision']}",
+                       "kind": "edit_base", "source_id": f"candidate_{current['candidate_revision']}",
                        "path": str(resolve_job_owned_path(job_path, current["candidate_path"])), "sha256": parent_sha,
                        "purpose": "Edit this selected candidate only within the requested changes", "evidence_ids": []},
                       source_evidence, *references[1:]]
     prompt = compile_task_prompt(task={**execution_task, "generation_references": references},
         targeted_edit=mode == "targeted_edit",
-        revision_goal=reason if mode=="targeted_edit" or not (original or planned_parent) else "")
+        revision_goal=reason if mode=="targeted_edit" or not original else "")
     directory = Path("reports") / "image_prompts" / str(task["child"]) / str(task["role"])
     prefix = f"{task['task_fingerprint']}.candidate{revision}."
     # Reconnect received bytes to the exact submitted prompt if the compiler changed
@@ -568,8 +563,6 @@ def run_image_revision(
     relative_output = _candidate_output_path(task, revision)
     runtime_task = {
         **task,
-        'display_copy_contract':execution_task['display_copy_contract'],
-        'renderable_text_contract':execution_task['renderable_text_contract'],
         "deadline_monotonic": deadline_monotonic,
         "source_path": str(resolve_job_owned_path(job_path, str(task["source_path"]))),
         "generation_references": references,
@@ -585,7 +578,6 @@ def run_image_revision(
         "providers": list(providers),
         "production_imagegen": bool(production),
         "candidate_revision": revision,
-        "child_provider_lane_key": f"{plugin.category_id}:{job_path.name}:{task['child']}",
         "transport_attempt": 1,
         "provider_attempts": {},
         "execution_revision": execution_revision,
@@ -622,17 +614,12 @@ def run_image_revision(
                 "failures": [_route_length_failure(runtime_task,prompt)],
             }
         assigned = assign_provider_pool([runtime_task])
-    previous_provider = str(current.get("provider_name") or "")
-    if previous_provider and assigned:
-        assigned_task = assigned[0]
-        ordered = list(dict.fromkeys([
-            *(str(name) for name in assigned_task.get("providers") or [] if str(name)),
-            *(str(name) for name in assigned_task.get("child_provider_reserve") or [] if str(name)),
-        ]))
-        if mode == "targeted_edit" and previous_provider in ordered and not image_provider_fallback_only(previous_provider) and runtime_task.get('request_outcome') != 'unknown':
-            preferred = [previous_provider, *[name for name in ordered if name != previous_provider]]
-            assigned_task["providers"] = preferred[:2]
-            assigned_task["child_provider_reserve"] = preferred[2:]
+        previous_provider = str(current.get("provider_name") or "")
+        ordered = assigned[0]["providers"]
+        if (mode == "targeted_edit" and previous_provider in ordered and not dispatch['resend']
+                and not image_provider_fallback_only(previous_provider)):
+            ordered.remove(previous_provider)
+            ordered.insert(0,previous_provider)
     completed, failures = _execute(assigned, plugin=plugin, workers=1)
     if failures:
         return {"schema_version": "imagegen-revision-v1", "tasks": [], "failures": failures}
@@ -848,25 +835,19 @@ def _dispatch_generation_batch(
         if identity in identities:
             deferred.append(task)
             continue
-        routes = list(dict.fromkeys([_task_primary_provider(task), *task.get('providers', []), *task.get('child_provider_reserve', [])]))
-        references = task.get('generation_references', [])
-        count = len(references)
-        routes = [name for name in routes if name and
-                  (count <= 1 or image_provider_supports_multiple_references(name, count))]
-        normal = [name for name in routes if not image_provider_fallback_only(name)]
-        routes = ([name for name in routes if image_provider_fallback_only(name)]
-                  if task.get('request_outcome') == 'unknown' else normal or routes)
-        primary = next((name for name in routes if provider_concurrency_limit(name) <= 0 or
-                        used.get(image_provider_resource_group(name), 0) < provider_concurrency_limit(name)), '')
+        if len(selected)>=cap:
+            deferred.append(task)
+            continue
+        count=len(task.get('generation_references', ()))
+        routes=[n for n in task.get('providers',()) if count<=1 or image_provider_supports_multiple_references(n,count)]
+        normal=[n for n in routes if not image_provider_fallback_only(n)]
+        primary=next((n for n in normal or routes if provider_concurrency_limit(n)<=0 or
+                      used.get(image_provider_resource_group(n),0)<provider_concurrency_limit(n)), '')
         if routes and not primary:
             deferred.append(task)
             continue
-        if len(selected) >= cap:
-            deferred.append(task)
-            continue
-        if primary and primary != _task_primary_provider(task):
-            task = {**task, 'providers': [primary, *[name for name in task.get('providers', []) if name != primary]],
-                    'child_provider_primary': primary, 'capacity_reassigned': True}
+        if primary and primary!=_task_primary_provider(task):
+            task={**task,'providers':[primary,*[n for n in routes if n!=primary]],'capacity_reassigned':True}
         selected.append(task)
         identities.add(identity)
         if primary:
@@ -876,11 +857,7 @@ def _dispatch_generation_batch(
 
 
 def _task_primary_provider(task: dict[str, Any]) -> str:
-    return str(
-        task.get("child_provider_primary")
-        or ((task.get("providers") or [""])[0] if isinstance(task.get("providers"), list) else "")
-        or ""
-    ).strip()
+    return next(iter(task.get('providers') or ()), '')
 
 
 def _effective_generation_workers(
@@ -898,8 +875,7 @@ def _generation_worker_limit(tasks: list[dict[str, Any]], requested_workers: int
     provider_cap = 0
     from .api_registry import image_provider_resource_group
     groups = set()
-    for provider in {name for task in tasks for name in
-                     [_task_primary_provider(task), *task.get('providers', []), *task.get('child_provider_reserve', [])]} - {""}:
+    for provider in {name for task in tasks for name in task.get('providers', ()) if name}:
         group = image_provider_resource_group(provider)
         if group in groups:
             continue
@@ -1055,7 +1031,8 @@ def _generation_execution_revision(providers: list[str]) -> str:
         # A task that was blocked under the old single-reference runtime must
         # be eligible for recovery after the current func dual-reference fix.
         "generation_reference_contract": "typed-reference-edit-base-v2",
-        "routing_contract": "role-model-pool-v4-usable-fallback",
+        "routing_contract": "account-model-node-v5",
+        "image_nodes": image_endpoint_pools(load_provider_policy()),
         'admission_contract':'one-receipt-per-submission-v1',
         "execution_profiles": sorted(EXECUTION_PROFILES),
         "url_safety_policy": URL_SAFETY_POLICY_VERSION,
@@ -1070,6 +1047,7 @@ def _generation_execution_revision(providers: list[str]) -> str:
             "credential_revision": hashlib.sha256(str(getattr(entry, "api_key", "")).encode("utf-8")).hexdigest(),
             "prompt_max_chars": int(raw.get("prompt_max_chars") or 0),
             "allowed_roles": raw.get("allowed_roles") or [],
+            "role_priority": raw.get("role_priority") or {},
             "fallback_only": raw.get("fallback_only") is True,
             "resource_group": raw.get("resource_group") or name,
             # The resolved protocol profile is part of currentness: endpoint,
@@ -1077,8 +1055,6 @@ def _generation_execution_revision(providers: list[str]) -> str:
             # affect provider behaviour even when the prompt is unchanged.
             "protocol_profile": raw.get("protocol_profile") or {},
             "timeout_seconds": provider_timeout_seconds(name),
-            "attempts": provider_attempts(name),
-            "retry_delay_seconds": str(os.environ.get("AMAZON_FACTORY_IMAGEGEN_RETRY_DELAY_SECONDS", "10")),
         })
     return input_revision_id(material)
 

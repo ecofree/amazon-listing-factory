@@ -131,10 +131,6 @@ category_match:
     - medicine cabinet
     - mirrored cabinet
 
-model_preferences:
-  text_copy:
-    model: deepseek-v4-flash
-
 required_role_policy:
   counts:
     main: 1
@@ -156,67 +152,9 @@ image_generation:
       label: Declared tree width
       source_fields: [Width, Item Width, Tree Width]
       tuple_fields: [Item Dimensions D x W x H, Item Dimensions L x W x H, Product Dimensions, Item Dimensions]
-  planning_guidance:
-    - Choose seasonal or everyday use from the actual child facts. Christmas trees may use residential holiday settings; generic room examples are not mandatory. Preserve evidenced lit/unlit state and flocking.
-    - Preserve the child-specific lit or unlit state. For an unlit tree, omit applied lights when removing the person or separate string would imply built-in lights. Independent room lighting and evidenced pre-lit variants remain valid.
-    - Distinguish sold tree quantity from branch tips, lights and assembly sections; repeated detail or installation views are not extra sold trees.
-    - Retain visible tree-to-support attachment and accessory proportions; a ground spike is not a floor-standing foot.
-    - Lighting, branch density, flocking and assembly claims require their own evidence. Omit an unverified claim and continue the supported images.
   main_image_policy: white_background
-  template_image_role_order: [main, scene, func, size]
   structure_invariants:
     - trunk and stem count
     - branch and leaf density and placement
     - exact source-visible base, pot, stand, stake, or spike type
     - trunk-to-support connection and source-visible support geometry
-  allowed_internal_props: []
-  replaceable_staging:
-    - target_id: room.wall
-      physical_scope: Non-sold room wall surfaces
-      roles: [scene, func, size]
-      environment_modes: [designed_environment]
-      non_sold_required: true
-    - target_id: room.floor
-      physical_scope: Non-sold room floor or rug surfaces
-      roles: [scene, func, size]
-      environment_modes: [designed_environment]
-      non_sold_required: true
-    - target_id: landscape.ground
-      physical_scope: Non-sold ground or landscape background; excludes the sold support or stake
-      roles: [scene, func, size]
-      environment_modes: [designed_environment]
-      non_sold_required: true
-    - target_id: decor.furniture
-      physical_scope: Independent non-sold furniture
-      roles: [scene, func, size]
-      environment_modes: [designed_environment]
-      non_sold_required: true
-    - target_id: decor.loose_props
-      physical_scope: Independent non-sold decorative props and wall decor
-      roles: [scene, func, size]
-      environment_modes: [designed_environment]
-      non_sold_required: true
-  forbidden_additions:
-    - Do not replace or invent the sold base, stand, stake, spike, or its attachment to the trunk
-  visual_context:
-    primary_setting: real US front entry, porch, garden, or bright sunroom
-    buyer: homeowners and renters styling an everyday residential space
-    user: household member placing and maintaining decorative greenery
-    required_cues:
-      - believable floor, porch, or garden scale
-      - natural light and an installation relationship that matches the source
-      - restrained surrounding decor that keeps the tree as the hero
-    allowed_alternates:
-      - entryway beside a door or console
-      - bright living area only when the source supports indoor placement
-    avoid:
-      - random bedroom decor or a generic studio void
-      - invented sold support hardware or misleading inclusion of a decorative container
-      - clutter that hides the trunk, branches, or base
-  role_specific_rules:
-    main:
-      - Preserve branch density, trunk count, and the exact source-visible support type
-    scene:
-      - Preserve the evidenced sold support and installation; a separate non-sold decorative container may be restyled without implying it is included or concealing a required support demonstration
-    size:
-      - Preserve the measured spans of the pictured product, part and state

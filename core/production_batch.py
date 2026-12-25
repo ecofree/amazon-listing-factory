@@ -120,9 +120,12 @@ def _python_execution_revision(source: bytes) -> str:
 def production_revision():
     scripts = {'factory.py','Start-ProductionConsole.ps1',
                'Install-ProductionConsole.ps1','Observe-ProductionConsole.ps1'}
+    config = FACTORY_ROOT / 'configs'
+    examples = {config / 'api_registry.example.json', config / 'provider_policy.example.json'}
     files = [path for folder in ('core', 'products', 'schemas', 'configs')
              for path in (FACTORY_ROOT / folder).rglob('*')
-             if path.is_file() and path.suffix in {'.py', '.json', '.yaml', '.ps1', '.html', '.js'} and '__pycache__' not in path.parts]
+             if path.suffix in {'.py', '.json', '.yaml', '.ps1', '.html', '.js'} and '__pycache__' not in path.parts
+             and path not in examples and not path.is_relative_to(config / 'sp_api_schema_cache') and path.is_file()]
     files.extend(path for path in (FACTORY_ROOT/'scripts').glob('*') if path.name in scripts and path.is_file())
     return identity({path.relative_to(FACTORY_ROOT).as_posix():
                      _ui_execution_revision(path.read_text(encoding='utf-8-sig')) if path.suffix=='.html' else
@@ -144,7 +147,7 @@ def create_batch(path, manifest, *, fresh_freeze=False):
     if not isinstance(entries,list) or not entries or type(atomic) is not bool:
         raise ValueError('Explicit job list and boolean atomic policy required')
     fields=set(inspect.signature(prepare_job).parameters)-{'plugin'}
-    image_fields={'seed_asin','brand','marketplace','config_path','design_pack_path','brand_brief_path'}
+    image_fields={'seed_asin','brand','marketplace','config_path','design_pack_path','brand_brief_path','image_generation_retries','retry_initial_planning'}
     batch_fields={'category','child_ids','stages','purpose'}
     root=ledger.path.parent/'new_jobs';prepared=[];receipts=[]
     for index,original in enumerate(entries):
@@ -152,7 +155,7 @@ def create_batch(path, manifest, *, fresh_freeze=False):
             if (not isinstance(original,dict) or not isinstance(original.get('purpose'),str)
                     or original['purpose'] not in BATCH_TASKS):
                 raise ValueError('请选择任务类型：image_test、selected_production 或 family_production')
-            spec={k:v for k,v in original.items() if k not in {'max_paid_calls','budget_microunits'}}
+            spec=dict(original)
             kind=spec['purpose']; image_test=kind==IMAGE_TEST
             job_fields=image_fields if image_test else fields
             allowed=job_fields|batch_fields|{'image_roles'}
@@ -213,7 +216,8 @@ def create_batch(path, manifest, *, fresh_freeze=False):
             from .process_lock import process_file_lock
             with process_file_lock(ledger.path.parent/'initializers'/(key+'.lock')):
                 row=next(current for current in ledger.rows() if current['id']==key)
-                if row['state']=='initializing':
+                if row['isolated']:result='isolated'
+                elif row['state']=='initializing':
                     initialization_key=identity(json.loads(row['spec']))
                     if (target/'initialization.json').is_file():
                         resume_job_initialization(target,expected_key=initialization_key)
@@ -261,6 +265,7 @@ def _observed_json(path, stat=None):
 
 
 def _pending_receipts(job,directory=None,*,waiting=(),include_images=True):
+    from .image_response import admission_refused
     # Rebuild the index on cold start. Closed immutable receipts need no sidecar polling.
     for root in ([directory] if directory else (Path(job)/folder for folder in RECEIPT_LOCATIONS if include_images or folder!='reports/image_responses')):
         for path,stat in _receipt_files(root):
@@ -270,7 +275,7 @@ def _pending_receipts(job,directory=None,*,waiting=(),include_images=True):
             except (OSError,ValueError) as exc:
                 yield path,None,exc
                 continue
-            if row.get('status') in {'finalized','known_failure','closed'}:continue
+            if row.get('status') in {'finalized','closed'} or row.get('status')=='known_failure' and not admission_refused(row):continue
             if (row.get('schema')=='service-response-v1' and row.get('status')=='received'
                     and row.get('response_sha256') and not set(row.get('owners') or ()).intersection(waiting)):
                 continue
@@ -305,7 +310,7 @@ def review_revision(job, *, ledger=None, target=None, recording_wait=False, ocr_
     from .production import PRODUCTION_STAGES
     job = Path(job)
     files = [] if target else [job/'job.json',job/'source/product_family_v3.json',job/'reports'/SOURCE_INTENT_REVIEW_ARTIFACT]
-    stage='brief' if target and target.get('authority') in {'planning','planning_receipt'} else 'generate'
+    stage='brief' if target and target.get('authority') =='planning_receipt' else 'generate'
     from .status import logical_task_id
     logical=logical_task_id(stage,child=target['child'],role=target['role'] or ('design_kit' if stage=='brief' else '')) if target else None
     decisions={str(p.relative_to(job)):_observed_digest(p) for p in files if p.is_file()}
@@ -349,7 +354,7 @@ def review_revision(job, *, ledger=None, target=None, recording_wait=False, ocr_
                     elif isinstance(bindings,SourceRoleReviewPending):
                         decisions['pending_child_source_review']=bindings.review_fingerprint
                     else:
-                        current=bindings.get((target['source_index'],target['source_sha256'],target['source_revision']))
+                        current=_ocr_targets(target,bindings)
                         if current:decisions['settled_source_output_roles']=current
                 if artifact==IMAGE_TASK_ARTIFACT and len(owned)==1 and target.get('revision_mode')=='full_redraw':
                     from .image_generation import unissued_redraw_evidence
@@ -492,20 +497,6 @@ def review_revision(job, *, ledger=None, target=None, recording_wait=False, ocr_
                             and (job/r['result_path']).resolve().is_relative_to(job.resolve())
                             and (job/r['result_path']).is_file()},
                 'resolutions':{k:r['resolution'] for k,r in requests.items() if r.get('resolution')}}
-            if target and target.get('authority')=='planning':
-                slot=row.get('roles',{}).get(target['role'],{})
-                origin=slot.get('origin') or {}
-                if (slot.get('issue') or {}).get('code')=='source_missing':
-                    from .planning_feedback import review_source_ids
-                    from .release_manifest import RELEASE_ARTIFACT
-                    release=job/'reports'/RELEASE_ARTIFACT
-                    cited=review_source_ids(target.get('revision_note'))
-                    if cited and release.is_file():
-                        sources=_observed_json(release).get('source_inventory_coverage',{}).get('rows',[])
-                        available={r['source_id']:r['source_sha256'] for r in sources if r.get('child')==target['child'] and r.get('source_id') in cited and r.get('source_sha256')}
-                        if available:decisions['review_attachments']=available
-                if slot.get('phase')=='ready' and origin.get('kind')=='tool' and origin.get('packet',{}).get('response_sha256'):
-                    decisions['reviewed_role_origin']=(origin.get('content_id'),origin['packet']['response_sha256'])
     for path in (() if target else (job/'reports/image_contract_reprojection').glob('*/decision.json')):
         row=read_json(path)
         if row.get('status') in {'completed','cancelled'}:decisions[path.relative_to(job).as_posix()]=file_sha256(path)
@@ -519,33 +510,50 @@ def review_revision(job, *, ledger=None, target=None, recording_wait=False, ocr_
 
 
 def _current_ocr_inventory(job,plugin,child):
-    from .final_source_intents import ocr_output_inventory,read_final_source_intents
+    from .final_source_intents import read_final_source_intents
     from .run_scope import read_run_scope
-    from .visual_design_kit import _read_previous
-    kit=_read_previous(job,plugin.category_id).get(child,{})
+    from .visual_design_kit import _read_previous,current_output_inventory
+    issues=[]
+    kit=_read_previous(job,plugin.category_id,children={child},issues=issues).get(child,{})
+    if any(issue['child']==child for issue in issues):
+        return {}  # No proven OCR targets until this child's plan is readable.
     sources=[s for s in read_final_source_intents(job,plugin=plugin,children={child}) if s.get('status')=='success']
-    allocated=ocr_output_inventory(job,plugin,read_run_scope(job),kit,sources)
-    by_source={}
+    allocated=current_output_inventory(job,plugin,read_run_scope(job),kit,sources)
+    prior={s['role']:s['source_id'] for s in kit.get('output_inventory',())}
+    by_source={f"source_{s['source_index']:02d}":s for s in sources}
+    linked={sid:{} for sid in by_source}
+    direct={sid:{} for sid in by_source}
     for slot in allocated:
-        by_source.setdefault(slot['source_id'],[]).append(slot['role'])
-    return {(s['source_index'],s['source_sha256'],s['input_revision_id']):by_source.get(f"source_{s['source_index']:02d}",[]) for s in sources}
+        role,anchor=slot['role'],slot['source_id']
+        if anchor not in by_source:continue
+        sha=by_source[anchor]['source_sha256']
+        direct[anchor][role]=sha
+        if role not in prior:continue
+        dependencies=set()
+        if prior[role]!=anchor:
+            dependencies.update((prior[role],anchor))
+        else:
+            dependencies.discard(anchor)
+        dependencies.update(sid for sid,row in by_source.items()
+                            if role in row['ocr_evidence'].get('requested_for',()))
+        for sid in dependencies & by_source.keys():
+            linked[sid][role]=sha
+    return {(s['source_index'],s['source_sha256'],s['input_revision_id']):(direct[sid],linked[sid])
+            for sid,s in by_source.items()}
 
 
-def _ocr_output_roles(release,intent,slots,projected=()):
-    child,role=intent['child'],intent['role']
-    sha=intent.get('source_sha256')
-    if (child,role) in slots and (not sha or slots[child,role].get('source_sha256')==sha):
-        return [role]
-    if not sha:return [role]
-    source=next((s for s in release.get('source_inventory_coverage',{}).get('rows',[])
-                 if (s.get('child'),s.get('source_index'),s.get('source_sha256'))==
-                    (child,intent.get('source_index'),sha)),{})
-    # Reclassification can move the original to a different slot. Verify the
-    # replacement's edit base before crediting it with this source's delivery.
-    assigned=projected or source.get('allocated_roles',[])
-    return [r for r in assigned if (child,r) not in slots or slots[child,r].get('source_sha256')==sha
-            or not slots[child,r].get('source_sha256') and not slots[child,r].get('candidate_sha256')
-            and slots[child,r].get('request_outcome')!='unknown']
+def _ocr_targets(intent,bindings):
+    """Follow a moved anchor and actual edit dependencies; prove delivery against the current anchor."""
+    direct,linked=bindings.get((intent['source_index'],intent['source_sha256'],intent['source_revision']),({},{}))
+    role=intent['role']
+    primary={role:direct[role]} if role in direct else {
+        r:sha for r,sha in direct.items() if r.partition('_')[0]==role.partition('_')[0]}
+    return {**primary,**linked}
+
+
+def _ocr_delivery(intent,slots,delivered,roles):
+    return [r for r,sha in roles.items() if (intent['child'],r) in delivered
+            and slots[intent['child'],r].get('source_sha256')==sha]
 
 
 def _queue_settled_source(ledger,key,child,role,index,sha,original,revision,*,worker_lease=None):
@@ -596,37 +604,56 @@ def _execute_ocr_revisions(request,intents,*,queue):
     def slots():
         with frozen_execution_environment(*config):
             current=build_release_manifest(job_dir=job,plugin=request.plugin,work_children=(child,))
-        return current,{(r['child'],r['role']):r for r in current['rows']}
-    release,current=slots();work={};inventory=None
+        return {(r['child'],r['role']):r for r in current['rows']}
+    current=slots();work={}
+    inventory=_current_ocr_inventory(job,request.plugin,child)
     delivered=_delivered_slot_proofs(job,current.values())
     for intent in intents:
         key=intent['decision_id']
         source=sources.get(intent['source_index'],{});proof=source.get('ocr_evidence',{})
-        roles=_ocr_output_roles(release,intent,current)
-        if roles and all((child,r) in delivered for r in roles):outcome[key]=''
-        elif (source.get('source_sha256')!=intent['source_sha256'] or not proof.get('available')
-              or proof.get('job_id')!=intent['ocr_job_id'] or source.get('input_revision_id')!=intent['source_revision']):
+        if (source.get('source_sha256')!=intent['source_sha256'] or not proof.get('available')
+                or proof.get('job_id')!=intent['ocr_job_id'] or source.get('input_revision_id')!=intent['source_revision']):
             outcome[key]='Original OCR result has not settled on the selected child source'
+            continue
+        roles=_ocr_targets(intent,inventory)
+        done=_ocr_delivery(intent,current,delivered,roles)
+        # initial_output_inventory already checks unissued_gallery_roles before
+        # rebinding. A stale manifest hash alone cannot veto that decision.
+        remaining={r:sha for r,sha in roles.items() if r not in done}
+        if not roles:
+            outcome[key]='The current gallery has no output bound to the settled source'
+        elif not remaining:
+            intent['delivered_roles']=done
+            outcome[key]=''
         else:
-            if not roles:
-                # A paid read can create a new gallery slot. The last export
-                # predates that slot. Resolve its owner against current evidence.
-                if inventory is None:
-                    inventory=_current_ocr_inventory(job,request.plugin,child)
-                bound=inventory.get((source['source_index'],source['source_sha256'],source['input_revision_id']),[])
-                roles=_ocr_output_roles(release,intent,current,bound)
-            remaining=[r for r in roles if (child,r) not in delivered]
+            for role in list(remaining):
+                slot=current.get((child,role),{})
+                if slot.get('request_outcome')=='unknown' or slot.get('candidate_sha256'):
+                    remaining.pop(role)
+                    outcome[key]='Prior image request or candidate still owns this output'
             if remaining:work[key]=remaining
-            elif roles:outcome[key]=''
-            else:outcome[key]='The current gallery has no output bound to the settled source'
     if work:
-        scoped=replace(request,scheduled_unit=True,work_children=(child,),work_roles=tuple(sorted({r for roles in work.values() for r in roles})),
+        # With no first task inventory, the first child plan still owns the
+        # whole frozen scope. Only an existing task set can be revised in part.
+        selected=tuple(sorted({r for roles in work.values() for r in roles})) if current else ()
+        scoped=replace(request,scheduled_unit=True,work_children=(child,),work_roles=selected,
                        required_only=False,all_generation_tasks=True)
         result=run_job(scoped,stages=['brief','generate']+(['publish'] if request.production else []))
-        _,current=slots()
-        for key,roles in work.items():
-            pending=next((current.get((child,r),{}) for r in roles if current.get((child,r),{}).get('final_decision')!='approved'),None)
-            outcome[key]='' if pending is None else (pending.get('task_error') or result.get('error') or pending.get('final_decision') or 'Source arrived; its slot has no task yet')
+        current=slots()
+        delivered=_delivered_slot_proofs(job,current.values())
+        for intent in intents:
+            key=intent['decision_id']
+            if key not in work:continue
+            roles=work[key]
+            if not roles:
+                outcome[key]=None
+                continue
+            if key in outcome:continue
+            done=_ocr_delivery(intent,current,delivered,roles)
+            pending=next((current.get((child,r),{}) for r in roles if r not in done),None)
+            if pending is None:intent['delivered_roles']=list(roles)
+            outcome[key]='' if pending is None else (pending.get('task_error') or result.get('error') or
+                'Source arrived; its allocated output has no current delivery')
     return outcome
 
 
@@ -648,8 +675,9 @@ def _execute_revision(ledger,row,request,intent):
             return 'The original planning retry decision changed'
         from .release_manifest import build_release_manifest
         current=build_release_manifest(job_dir=job,plugin=request.plugin,work_children=(child,))
-        requested=intent['roles'] or ([s['role'] for s in current['rows']]
-            if current.get('production_task_completion',{}).get('frozen_inventory_complete') is True else [])
+        # A whole-child receipt resumes the frozen run scope. A release built
+        # before late source reads cannot enumerate that child's current choices.
+        requested=intent['roles']
         scoped_slots={s['role']:s for s in current['rows'] if s['role'] in requested}
         if requested and row.get('package') and all(scoped_slots.get(r,{}).get('final_decision')=='approved' for r in requested):
             from .delivery_package import archive_delivery
@@ -705,38 +733,6 @@ def _execute_revision(ledger,row,request,intent):
         if not row.get('package') and request.production:
             run_job(replace(scoped,all_generation_tasks=False),stages=['copy'])
         return ''
-    if intent.get('authority')=='planning':
-        from .visual_design_kit import _read_previous,_review_seen,planning_revision_inputs_current,preflight_planning_tasks
-        from .production import run_job
-        def reviewed():
-            kit=_read_previous(job,request.plugin.category_id)[child]
-            origin=kit['planner']['role_origins'].get(role)
-            ready=any(brief['role']==role and brief['status']=='ready' for brief in kit['image_briefs'])
-            seen=ready and origin and _review_seen(job,role,origin,{role:intent['revision_note']})
-            if not planning_revision_inputs_current(job,kit,intent['visual_design_kit_id']):
-                if not seen:raise ValueError('Planning review sources or design inputs changed; original decision retained')
-                preflight_planning_tasks(job,request.plugin,[{'child':child,'role':role,'revision_note':intent['revision_note'],
-                                                            'visual_design_kit_id':kit['visual_design_kit_id']}])
-            return seen
-        if not reviewed():
-            selection={k:intent[k] for k in ('child','role','revision_note')}
-            selection['visual_design_kit_id']=_read_previous(job,request.plugin.category_id)[child]['visual_design_kit_id']
-            run_job(replace(request,planning_tasks=(selection,),all_generation_tasks=False,
-                production=False,upload=False,write_excel=False,child_ids=(),limit=0),stages=['brief'])
-            if not reviewed():
-                from .planning_journal import journal_path
-                issue=read_json(journal_path(job,child))['roles'][role].get('issue') or {}
-                return issue.get('message') or 'Planning revision awaits the original role evidence'
-            if not intent.get('planned_parent'):return ''
-        from .image_prompt_compiler import refresh_reviewed_slot,read_image_prompts,prompt_for_task
-        with job_run_lock(job):
-            task=refresh_reviewed_slot(job,request.plugin,child,role)
-            if task['formation_status']!='ready':return task['formation_reason']
-            if not intent.get('planned_parent'):return ''
-            prompt=prompt_for_task(read_image_prompts(job,category_id=request.plugin.category_id,task_keys={(child,role)}),task)
-            if intent['revision_mode']=='full_redraw' and prompt['prompt_sha256']==intent['prompt_sha256']:
-                return 'The scoped planning revision left the actual image instructions unchanged; original image retained'
-            intent={**intent,'task_fingerprint':task['task_fingerprint'],'prompt_sha256':prompt['prompt_sha256']}
     from .image_generation import run_image_revision
     from .job import load_job
     with job_run_lock(job), frozen_execution_environment(FACTORY_ROOT/'config.env',FACTORY_ROOT/'config.local.env',
@@ -812,15 +808,13 @@ def _worker(path, key, lease):
                     error=outcomes[intent['decision_id']]
                     if error:
                         wait={'reason':error[:1000],'evidence':review_revision(request.job_dir,ledger=ledger,target=intent)}
-                        if intent.get('authority')=='planning' and (original:=_waiting_plan_request(wait)):
-                            wait['request_id']=original
                         ledger.revision_execution(key,lease,intent['decision_id'],waiting=wait)
                     else:
                         completed.append(intent['decision_id'])
-                        if intent.get('authority')=='planning_receipt' and error is None:already_archived.add(intent['decision_id'])
+                        if intent.get('authority') in {'planning_receipt','ocr'} and error is None:already_archived.add(intent['decision_id'])
             receipt_slots={i['decision_id']:(i['child'],i['role']) for i in revisions
                            if i.get('authority') in {'receipt','ocr'} and i.get('action')!='read_source'
-                           and request.production and i['decision_id'] in completed}
+                           and request.production and i['decision_id'] in completed and i['decision_id'] not in already_archived}
             planning_arrived=any(i.get('authority')=='planning_receipt' and i['decision_id'] in completed
                                  and i['decision_id'] not in already_archived for i in revisions)
             if receipt_slots or request.production and planning_arrived:
@@ -835,7 +829,7 @@ def _worker(path, key, lease):
                 for decision,(child,role) in receipt_slots.items():
                     intent=next(i for i in revisions if i['decision_id']==decision)
                     if not row.get('package'):continue
-                    if f'images/{child}/{role}.png' not in files:
+                    if any(f'images/{child}/{target}.png' not in files for target in intent.get('delivered_roles',[role])):
                         completed.remove(decision)
                         ledger.revision_execution(key,lease,decision,waiting={'reason':packaged.get('error') or 'Updated workbook/archive pending',
                             'evidence':review_revision(request.job_dir,ledger=ledger,target=intent)})
@@ -844,13 +838,13 @@ def _worker(path, key, lease):
                 return
             from .release_manifest import build_release_manifest
             from .status import job_run_lock
-            from .production import _write_summary
+            from .production import _finish
             with job_run_lock(request.job_dir):
                 release=build_release_manifest(job_dir=request.job_dir,plugin=request.plugin)
                 for decision in completed:ledger.revision_execution(key,lease,decision,completed=True)
                 settle_delivered_waits(ledger,row,release=release)
                 waits=[r['wait']['reason'] for r in ledger.revision_intents(key) if r.get('wait')]
-                _write_summary(request,status='partial_success' if waits else 'success',timings={},started=started,
+                _finish(request,status='partial_success' if waits else 'success',timings={},started=started,
                                release=release,error=' | '.join(waits))
             return
         if row.get('package') and row.get('reason')=='Explicit single revision queued':return
@@ -892,21 +886,27 @@ def settle_delivered_waits(ledger, row, *, release=None):
     try:
         release=release or read_json(path)
         slots={(s['child'],s['role']):s for s in release['rows']}
-        candidates=[]
+        candidates=[];bindings={}
         for intent in waits:
             child=intent['child']
-            roles=intent.get('roles') if intent.get('authority')=='planning_receipt' else [intent['role']]
-            if intent.get('authority')=='ocr':
-                roles=_ocr_output_roles(release,intent,slots)
-                if roles!=[intent['role']] and not all(any(a.get('kind')=='edit_base' and a.get('phase')=='delivered'
-                        and a.get('original_sha256')==intent.get('source_sha256') for a in slots.get((child,r),{}).get('sent_source_attachments',[])) for r in roles):continue
+            if intent['authority']=='ocr':
+                if intent.get('action')=='read_source' or not any(c==child for c,_ in slots):continue
+                if child not in bindings:
+                    from .plugin import load_plugin
+                    from .final_source_intents import SourceRoleReviewPending, SourceIntentPolicyStale
+                    try:bindings[child]=_current_ocr_inventory(job,load_plugin(json.loads(row['spec'])['category']),child)
+                    except (SourceRoleReviewPending,SourceIntentPolicyStale):bindings[child]={}
+                roles=_ocr_targets(intent,bindings[child])
+            else:
+                roles=intent.get('roles') if intent['authority']=='planning_receipt' else [intent['role']]
             if not roles and intent.get('authority')=='planning_receipt' and release.get('production_task_completion',{}).get('frozen_inventory_complete') is True:
                 roles=[role for asin,role in slots if asin==child]
             if roles and all(slots.get((child,role),{}).get('final_decision')=='approved' for role in roles):
                 candidates.append((intent,child,roles))
         delivered=_delivered_slot_proofs(job,(slots[key] for key in {(child,role) for _,child,roles in candidates for role in roles}))
         settled={i['decision_id']:(i,{role:delivered[child,role] for role in roles})
-                 for i,child,roles in candidates if all((child,role) in delivered for role in roles)}
+                 for i,child,roles in candidates if all((child,role) in delivered for role in roles)
+                 and (i['authority']!='ocr' or _ocr_delivery(i,slots,delivered,roles)==list(roles))}
         if settled and row.get('package'):
             from .delivery_package import archive_delivery
             archive=archive_delivery(job)
@@ -956,11 +956,10 @@ def settle_delivered_waits(ledger, row, *, release=None):
 
 def _frozen_image_delivery(ledger, row, spec, state):
     """Verify current full-gallery delivery, independently of an optional revision waiting for its result."""
-    from .release_manifest import build_release_manifest,release_order_complete
+    from .release_manifest import build_release_manifest,release_submit_ready,image_progress
     job=Path(row['path'])
     pending=ledger.revision_intents(row['id'])
-    if any(r.get('authority','generation') not in {'ocr','receipt','planning_receipt'} and
-           not (r.get('authority')=='planning' and r.get('wait')) for r in pending):
+    if any(r.get('authority','generation') not in {'ocr','receipt','planning_receipt'} for r in pending):
         return False,''
     from .plugin import load_plugin
     from .product_family import read_product_family
@@ -974,16 +973,21 @@ def _frozen_image_delivery(ledger, row, spec, state):
                                           metadata.get('config_path',''),spec.get('config_path','')):
             current=build_release_manifest(job_dir=job,plugin=load_plugin(spec['category']),read_only=True)
         completion = current.get('production_task_completion',{})
-        required = completion.get('required',{})
+        progress = image_progress(current,job)
         missing = [slot for slot in current['rows'] if slot['final_decision'] != 'approved']
         unformed = completion.get('unformed_planned_slots',[])
         source_issues = completion.get('source_inventory_issues',[])
         coverage = current.get('source_inventory_coverage') or {}
-        scope_label='指定图位' if coverage.get('requested_roles') else '全图库'
-        completeness='交付齐备' if completion.get('full_image_delivery_complete') else '交付有缺口'
-        freeze_gap = (f"{scope_label}{completeness}。必需 {required.get('approved_count',0)}/{required.get('expected_count',0)}，"
-                      f"图位 {len(current['rows'])-len(missing)}/{len(current['rows'])+len(unformed)}，"
-                      f"原图实发 {coverage.get('covered_count','?')}/{coverage.get('source_count','?')}")
+        scope_label='指定图位' if progress['requested_roles'] else '全图库'
+        completeness='交付齐备' if progress['full_image_delivery_complete'] else '交付有缺口'
+        def count(key):return progress[key] if progress[key] is not None else '?'
+        total=count('source_count')
+        freeze_gap = (f"{scope_label}{completeness}。必需 {count('required_done')}/{count('required_total')}，"
+                      f"图位 {progress['done']}/{progress['planned_total']}，"
+                      f"网关确认 {count('source_submitted')}/{total}，有响应正文 {count('source_responded')}/{total}，"
+                      f"参与交付的原图 {count('source_covered')}/{total}，原图待定 {count('source_unresolved')}，"
+                      f"生图回执待查 {progress['receipt_waiting']}，未形成 {progress['unformed']}，"
+                      f"规划待处理 {progress.get('planning_pending',0)}，整套待规划 {','.join(progress.get('waiting_children',[])) or '无'}")
         if missing or unformed or source_issues:
             waits = [(s['child'],s['source_id'],s['status']) for s in coverage.get('rows',[])
                      if s.get('status') in {'gateway_result_unknown','local_submission_started','response_received','provider_failed'}]
@@ -996,7 +1000,7 @@ def _frozen_image_delivery(ledger, row, spec, state):
                 if not details:
                     details = [f"{s['child']}/{s['source_id']} {s['status']}" for s in source_issues]
             freeze_gap += '。' + ' | '.join(details[:4])
-        if release_order_complete(current):
+        if release_submit_ready(current) and completion.get('frozen_inventory_complete') and not missing:
             folder=export_family_folder(job,read_product_family(job,source_snapshot=True)['family'])
             delivered=all(local_delivery_current(job,folder,s,state['tasks'].get(
                 logical_task_id('generate',child=s['child'],role=s['role']),{})) for s in current['rows'])
@@ -1122,15 +1126,9 @@ def _settle(ledger, row, *, expired=False):
     same_attempt = failure.get('attempt')==row['attempt'] and (not failure.get('lease') or failure['lease']==row.get('lease'))
     pending_failure = same_attempt and failure.get('task_status')
     if revisions and (not expired or row.get('execution_end')) and not same_attempt and all(r['outcome'] in {'completed','waiting'} for r in revisions):
-        from .release_manifest import RELEASE_ARTIFACT
-        release=read_json(job/'reports'/RELEASE_ARTIFACT)
-        updated={(r['child'],r['role']) for r in revisions if r['outcome']=='completed' and r.get('authority')=='planning'}
-        ready=any((s['child'],s['role']) in updated and s.get('final_decision')=='awaiting_generation'
-                  and s.get('request_outcome')!='unknown' and (s.get('recovery') or {}).get('remote_request_allowed') is not False
-                  for s in release.get('rows',[]))
         waits=[f"{r['child']}/{r['role']}: {r['wait']['reason']}" for r in ledger.revision_intents(row['id']) if r.get('wait')]
         reason=f"本轮图位修订完成 {sum(r['outcome']=='completed' for r in revisions)}/{len(revisions)}" + ('；'+' | '.join(waits) if waits else '')
-        if ready or any(r.get('continue_queued_order') for r in revisions):
+        if any(r.get('continue_queued_order') for r in revisions):
             ledger.complete(row,state='retry',reason=reason,count_retry=False)
         else:
             from .template_contract import committed_draft_workbook
@@ -1175,22 +1173,12 @@ def _settle(ledger, row, *, expired=False):
                         alert_subject=subjects or (failure.get('reason_code', reason),))
 
 
-def _waiting_plan_request(wait):
-    if wait.get('request_id'):return wait['request_id']
-    match=re.fullmatch(r'Original planning request awaits reconciliation: ([0-9a-f]{32})',wait.get('reason',''))
-    return match[1] if match else None
-
-
 def queue_planning_receipt(ledger, row, child, request_id):
     from .planning_journal import PlanningJournal, journal_path
     request = read_json(journal_path(Path(row['path']), child))['requests'][request_id]
     if request['status'] not in {'received','rejected','not_sent','retry_authorized'} or (request.get('resolution') or {}).get('consumed_by'):
         return False
     intent = PlanningJournal.work_intent(child, request_id, request)
-    if row['state']=='completed':
-        owner=next((i for i in ledger.revision_intents(row['id']) if i.get('authority')=='planning' and i['child']==child
-                    and _waiting_plan_request(i.get('wait') or {})==request_id and (not intent['roles'] or i['role'] in intent['roles'])),None)
-        if owner:return ledger.resume_receipt_wait(row['id'],decision_id=owner['decision_id'],arrival=intent)
     return bool(ledger.queue_revision(row['id'], 'planning-receipt:'+identity([row['id'],intent]), intent, explicit=True))
 
 
@@ -1257,7 +1245,6 @@ def _poll_source_receipts(ledger, rows, stop, *, wait_for_planning=True, first_p
         if not _idle_receipt_order(row):continue
         job=Path(row['path']);spec=json.loads(row['spec']);key=row['id']
         completed=row['state']=='completed'
-        waiting=[i for i in ledger.revision_intents(key) if i.get('authority')=='planning' and i.get('wait')] if completed else []
         def active():
             return not stop.is_set() and not ledger.settings()['paused']
         metadata=read_json(job/'job.json') if (job/'job.json').is_file() else {}
@@ -1267,7 +1254,7 @@ def _poll_source_receipts(ledger, rows, stop, *, wait_for_planning=True, first_p
         from .planning_identity import journal_scope
         from .status import JobLockError,job_run_lock
         from .run_scope import read_run_scope,RUN_SCOPE_ARTIFACT
-        if not first_pass and (not completed or waiting) and (job/'reports/visual_design_kit_traces').is_dir() and (job/'reports'/RUN_SCOPE_ARTIFACT).is_file():
+        if not first_pass and not completed and (job/'reports/visual_design_kit_traces').is_dir() and (job/'reports'/RUN_SCOPE_ARTIFACT).is_file():
             def planning_idle():
                 if stop.is_set():return False
                 with ledger.transaction() as db:
@@ -1276,32 +1263,22 @@ def _poll_source_receipts(ledger, rows, stop, *, wait_for_planning=True, first_p
             try:
                 arrivals=[]
                 for child in read_run_scope(job)['selected_children']:
-                    owners=[i for i in waiting if i['child']==child]
-                    if completed and not owners:continue
                     path=journal_path(job,child)
                     if not path.is_file() or not active():continue
                     try:
                         snapshot=_observed_json(path)
-                        if completed:
-                            owners_by_request={original:i for i in owners if (original:=_waiting_plan_request(i['wait']))
-                                and (request:=snapshot['requests'].get(original)) and (not request['context'].get('roles')
-                                or i['role'] in request['context']['roles'])}
-                            keys=owners_by_request
-                        else:keys=[None] if next(PlanningJournal.idle_originals(job,snapshot),None) else []
+                        keys=[None] if next(PlanningJournal.idle_originals(job,snapshot),None) else []
                         if not keys:continue
                         book=PlanningJournal(path,child=child,scope_key=journal_scope(job,child),initialize=False)
                         for original in keys:
-                            owner=owners_by_request[original] if completed else None
-                            when=book.recover_idle_requests(job,now=time.time(),only=original,queue=lambda intent:arrivals.append((book,intent,owner)),
+                            when=book.recover_idle_requests(job,now=time.time(),only=original,queue=lambda intent:arrivals.append((book,intent)),
                                                            active=planning_idle,settings=settings,lock=lambda:job_run_lock(job))
                             if when and wait_for_planning:due_times.append(when)
                     except (OSError,ValueError,KeyError) as exc:
                         ledger.record_alert(key,'planning_receipt_read',f'{child}: {str(exc)[:350]}')
-                for book,intent,owner in arrivals:
+                for book,intent in arrivals:
                     if not active():break
-                    if completed:
-                        if not ledger.resume_receipt_wait(key,decision_id=owner['decision_id'],arrival=intent):continue
-                    else:ledger.queue_revision(key,'planning-receipt:'+identity([key,intent]),intent)
+                    ledger.queue_revision(key,'planning-receipt:'+identity([key,intent]),intent)
                     book.dispatched_arrival(intent['request_id'],intent['evidence'])
             except JobLockError:continue
             except (OSError,ValueError,KeyError,RuntimeError) as exc:
@@ -1352,7 +1329,7 @@ def reconcile_operational_state(ledger,*,job_ids=()):
     """Queue safe publication maintenance or alert through the original ledger; no network."""
     from datetime import datetime,timezone
     settings=ledger.settings();policy=settings['policy'];now=time.time();sla=policy.get('unknown_sla_seconds',300)
-    orders=ledger.rows()
+    orders=ledger.rows(active_only=True)
     for row in orders:
         if job_ids and row['id'] not in job_ids:continue
         job=Path(row['path'])
@@ -1360,33 +1337,17 @@ def reconcile_operational_state(ledger,*,job_ids=()):
         spec=json.loads(row['spec']);kind=order_type(spec)
         if kind not in BATCH_TASKS:continue
         try:
-            if kind==IMAGE_TEST and row['state']=='exception' and not row.get('resume_stages') and 'generate' in (order_stages(spec) or []):
-                from .release_manifest import RELEASE_ARTIFACT,release_order_complete
-                path=job/'reports'/RELEASE_ARTIFACT
-                if path.is_file() and release_order_complete(_observed_json(path)) and any(
-                        i.get('authority')=='planning' and i.get('wait') for i in ledger.revision_intents(row['id'])):
-                    verified,detail=_frozen_image_delivery(ledger,row,spec,read_json(job/'job_state.json'))
-                    if verified:
-                        with ledger.transaction() as db:
-                            db.execute("UPDATE jobs SET state='completed',reason=?,due=0 "
-                                       "WHERE id=? AND state='exception' AND lease IS NULL AND attempt=? AND review_revision IS ?",
-                                       (detail,row['id'],row['attempt'],row['review_revision']))
-                        continue
             if row['state'] in {'delivered','completed'}:settle_delivered_waits(ledger,row)
-            if kind==IMAGE_TEST and row['state']=='completed' and not settings['paused']:
-                for intent in ledger.revision_intents(row['id']):
-                    wait=intent.get('wait') or {}
-                    if intent.get('authority')=='planning' and wait and not _waiting_plan_request(wait):
-                        evidence=review_revision(job,ledger=ledger,target=intent)
-                        if evidence!=wait['evidence']:
-                            ledger.resume_receipt_wait(row['id'],decision_id=intent['decision_id'],arrival={'evidence':evidence})
             changed=set()
             for receipt,data,error in _pending_receipts(job):
                 try:
                     if error:raise error
-                    if data.get('schema')=='image-response-v1' and data.get('status') in {'submitted','unknown','received','resend_authorized'} and (
-                            data.get('resolution') or any(receipt.with_suffix(s).is_file() for s in ('.bin','.http','.provider-failure'))):
-                        changed.add((data.get('request_audit') or {}).get('logical_task_id'))
+                    if data.get('schema')=='image-response-v1':
+                        status=data.get('status')
+                        pending=status in {'submitted','unknown','received','resend_authorized'}
+                        if status=='known_failure' or pending and (data.get('resolution') or any(
+                                receipt.with_suffix(s).is_file() for s in ('.bin','.http','.provider-failure'))):
+                            changed.add((data.get('request_audit') or {}).get('logical_task_id'))
                     if data.get('status') not in {'submitted','unknown'}:continue
                     stamp=data.get('submitted_at')
                     if stamp and now-datetime.fromisoformat(stamp).timestamp()>sla:
@@ -1403,7 +1364,7 @@ def reconcile_operational_state(ledger,*,job_ids=()):
                     data=_observed_json(journal) if journal.is_file() else {}
                     for key,request in data.get('requests',{}).items():
                         if request.get('status') in {'reserved','submitted','unknown'} and now-datetime.fromisoformat(request['created_at']).timestamp()>sla:
-                            ledger.record_alert(row['id'],'planning_unknown_over_sla',f"{child['asin']} / {key}: retain original request; no automatic retry")
+                            ledger.record_alert(row['id'],'planning_unknown_over_sla',f"{child['asin']} / {key}: original planning request remains unresolved")
                 except (OSError,ValueError,KeyError,TypeError,AttributeError) as exc:
                     ledger.record_alert(row['id'],'unreadable_receipt',journal.relative_to(job).as_posix()+': '+type(exc).__name__)
             if kind in LISTING_TASKS and row['state']=='queued' and row.get('package') and row.get('reason')=='Explicit single revision queued':
@@ -1478,14 +1439,14 @@ def run_batch(path, *, drain=False, poll_seconds=2, stop_event=None,job_ids=(),f
         ledger.pause(source_revision=settings['source_revision'])
     policy = settings['policy']
     selected=set(job_ids)
-    if selected-set(row['id'] for row in ledger.rows()):raise ValueError('Selected order is not in the original ledger')
+    if selected-set(row['id'] for row in ledger.rows(active_only=True)):raise ValueError('Selected order is not in the active workspace')
     if first_pass:
         if not selected or any(order_type(spec)!='image_test' or not spec.get('freeze_id')
-                for row in ledger.rows() if row['id'] in selected for spec in [json.loads(row['spec'])]):
+                for row in ledger.rows(active_only=True) if row['id'] in selected for spec in [json.loads(row['spec'])]):
             raise ValueError('First pass requires explicit frozen image-test orders')
         drain=True
     def rows_in_scope():
-        return [row for row in ledger.rows() if (not selected or row['id'] in selected)
+        return [row for row in ledger.rows(active_only=True) if (not selected or row['id'] in selected)
                 and order_type(json.loads(row['spec'])) in BATCH_TASKS]
     dispatcher=f'{os.getpid()}:{psutil.Process().create_time()}'
     active = {};next_monitor=0.0;retiring=False;ocr_poll=None

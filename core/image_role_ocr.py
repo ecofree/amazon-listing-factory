@@ -1,4 +1,5 @@
 from __future__ import annotations
+from contextlib import nullcontext
 
 import hashlib
 from html.parser import HTMLParser
@@ -384,18 +385,20 @@ def _original_transcription(root, sha, url, evidence):
     identity, path = _transcription(root, sha, url, regions)
     if path.is_file():
         record = read_json(path)
-        if record.get('job_id') == evidence.get('job_id') and record.get('source_sha256') == sha:
-            return identity, path, record
-    if regions:
-        whole, whole_path = _transcription(root, sha, url)
-        if whole_path.is_file():
-            record = read_json(whole_path)
-            if (record.get('job_id') == evidence.get('job_id') and record.get('source_sha256') == sha
-                    and 'lines' in record and not record.get('regions')):
-                return whole, whole_path, _saved_transcription(whole_path)
-    if path.is_file():
-        raise _OcrError('OCR job ID no longer matches the source receipt')
-    return identity, path, {}
+        if (record.get('job_id')==evidence.get('job_id') and record.get('source_sha256')==sha
+                and record.get('key')==path.stem and (record.get('regions') or [])==normalized_text_regions(regions)):
+            return identity,path,record
+        raise _OcrError('OCR job ID or region no longer matches the source receipt')
+    # Restore a completed whole job by exact ID when the caller attached a
+    # proposed crop to it. The proposal is never evidence of a crop read.
+    if regions and evidence.get('job_id') and not evidence.get('read_method'):
+        whole,original=_transcription(root,sha,url)
+        if original.is_file():
+            record=_saved_transcription(original)
+            if (record['job_id']==evidence['job_id'] and record.get('source_sha256')==sha
+                    and not record.get('regions')):
+                return whole,original,record
+    return identity,path,{}
 
 
 def next_original_ocr_poll(job, row):
@@ -470,7 +473,8 @@ def source_transcription_matches(job, row):
         if not evidence.get('available'):
             return bool(evidence.get('lines')) and combined_transcription(
                 job/PADDLEOCR_RECEIPTS,row['source_sha256'],evidence,[])==evidence['lines']
-        _, path, _ = _original_transcription(job/PADDLEOCR_RECEIPTS, row['source_sha256'], url, evidence)
+        identity,path,_=_original_transcription(job/PADDLEOCR_RECEIPTS,row['source_sha256'],url,evidence)
+        if (identity.get('regions') or [])!=(evidence.get('regions') or []):return False
         saved = _saved_transcription(path)
         return (saved['job_id']==evidence['job_id'] and combined_transcription(job/PADDLEOCR_RECEIPTS,row['source_sha256'],evidence,saved['lines'])==evidence.get('lines')
                 and saved.get('source_sha256',row['source_sha256'])==row['source_sha256'])
@@ -492,6 +496,10 @@ def ocr_evidence_for_image(image: Path, *, receipt_root: Path | None, deadline_m
     if original:
         evidence.update(job_id=original.get('job_id',''),endpoint=url)
         if original.get('model')!=PADDLEOCR_MODEL:return {**evidence,'error':'Unrecognized original OCR model'}
+        if original.get('unknown_receipt') and not evidence['job_id']:
+            evidence['unknown_receipt']=original['unknown_receipt']
+        elif not _JOB_ID.fullmatch(str(evidence['job_id'] or '')):
+            return {**evidence,'error':'Missing original OCR job ID','poll_deferred':True}
     try:
         if receipt_root is None:
             raise _OcrError("PaddleOCR receipt directory is unavailable")
@@ -500,27 +508,34 @@ def ocr_evidence_for_image(image: Path, *, receipt_root: Path | None, deadline_m
             raise _OcrError("PaddleOCR API URL must be HTTPS without credentials or query parameters")
         data = image.read_bytes()
         sha = hashlib.sha256(data).hexdigest()
-        if original:
-            identity, result_path, _ = _original_transcription(receipt_root, sha, url, original)
-            regions = identity.get('regions') or []
-            evidence.pop('regions',None)
-            evidence.pop('read_method',None)
-            if regions:
-                evidence.update(regions=regions,read_method='original-crops-v1')
+        if evidence.get('job_id'):
+            identity,result_path,_=_original_transcription(receipt_root,sha,url,original)
+            if regions and not identity.get('regions'):
+                regions=[]
+                evidence.pop('regions')
+                evidence.pop('read_method')
         else:
-            identity, result_path = _transcription(receipt_root, sha, url, regions)
+            identity,result_path=_transcription(receipt_root,sha,url,regions)
         evidence['endpoint'] = url
-        with process_file_lock(result_path.with_suffix('.lock')):
+        # Atomic transcription files can be read while another worker owns a slow poll.
+        with nullcontext() if local_only else process_file_lock(result_path.with_suffix('.lock')):
             stored={}
-            if result_path.is_file():
-                stored = read_json(result_path)
-                if stored.get('source_sha256',sha)!=sha or original and stored.get('job_id') != original.get('job_id'):
-                    raise _OcrError("OCR job ID no longer matches the source receipt")
+            exists=result_path.is_file()
+            if exists:stored=read_json(result_path)
+            if local_only and 'lines' not in stored:return evidence
+            if exists:
+                if (stored.get('key')!=result_path.stem or stored.get('source_sha256')!=sha
+                        or not _JOB_ID.fullmatch(str(stored.get('job_id') or '')) or (stored.get('regions') or [])!=regions
+                        or evidence.get('job_id') and stored['job_id']!=evidence['job_id']):
+                    raise _OcrError("Stored OCR job ID or region no longer matches the source receipt")
+                evidence.pop('unknown_receipt',None)
                 if 'lines' in stored:
                     saved = _saved_transcription(result_path)
                     return {**evidence, 'available': True, 'job_id': saved['job_id'], 'lines': saved['lines'],
+                            **({'empty_result':True} if not saved['lines'] else {}),
                             **({'received_at':saved['received_at']} if 'received_at' in saved else {}),
                             **transcription_layout(saved.get('structured_result', []), saved['lines'], regions, image)}
+                # Reentry without the caller's original dict is still an accepted job.
                 evidence.update(job_id=stored['job_id'],error=stored.get('error','Original OCR job is pending'))
                 if stored.get('terminal'):
                     if original and replace_failed and url!=configured:
@@ -530,7 +545,6 @@ def ocr_evidence_for_image(image: Path, *, receipt_root: Path | None, deadline_m
                         raise _UseConfiguredRoute
                     return {**evidence,'terminal':True}
                 if time.time() < stored.get('next_poll_at',0):return evidence
-            if local_only:return evidence
             if url!=configured:
                 evidence['poll_deferred']=True
                 raise _OcrError('Original OCR route is unavailable; original job retained')
@@ -544,25 +558,28 @@ def ocr_evidence_for_image(image: Path, *, receipt_root: Path | None, deadline_m
             _remaining(deadline, 25)
             headers = {"Authorization": f"Bearer {token}"}
             attachment=image.with_suffix(".png") if regions else image
-            if regions and not original:data=region_transcription_input(image,regions)
+            accepted=evidence.get('job_id')
+            lookup=bool(accepted or evidence.get('unknown_receipt'))
+            if regions and not lookup:data=region_transcription_input(image,regions)
             route=hashlib.sha256((url+'\n'+token).encode()).hexdigest()
             ack = perform_request(receipt_root, [f"ocr:{sha}"], identity,
-                                  None if original else lambda: _submit(attachment, data, url, headers, deadline, route),
+                                  None if lookup else lambda: _submit(attachment, data, url, headers, deadline, route),
                                   before_reserve=lambda:_queue_delay(route,sha),retryable_refusal=_queue_refusal,
                                   max_bytes=_MAX_ACK_BYTES,
                                   connection_revision=hashlib.sha256(token.encode()).hexdigest())
             job_id = _api_data(ack).get("jobId")
             if not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id):
                 raise _OcrError("PaddleOCR did not return a valid job ID")
-            evidence["job_id"] = job_id
-            if original and original.get('job_id') != job_id:
+            if accepted and accepted != job_id:
                 raise _OcrError("Original OCR acknowledgement does not match this image")
+            evidence.pop('unknown_receipt',None)
+            evidence["job_id"] = job_id
             pending = {'key':result_path.stem,'job_id':job_id,'source_sha256':sha,'next_poll_at':time.time()+interval}
             if regions:pending.update(regions=regions,read_method='original-crops-v1')
             write_json(result_path,pending,activation=original is None)
             if submit_only:return {**evidence,'error':'Original OCR job is pending'}
             try:
-                result = _read_job(f"{url}/{job_id}", headers, deadline, interval, single_poll=bool(original))
+                result = _read_job(f"{url}/{job_id}", headers, deadline, interval, single_poll=lookup)
             except _JobFailed as exc:
                 write_json(result_path,{**pending,'terminal':True,'error':str(exc)},activation=original is None)
                 return {**evidence,'terminal':True,'error':str(exc)}
@@ -580,6 +597,7 @@ def ocr_evidence_for_image(image: Path, *, receipt_root: Path | None, deadline_m
             write_json(result_path, {**pending,
                        'structured_result':records,'structured_sha256':structured_sha,'result_sha256':raw_sha,'lines':lines},activation=original is None)
             evidence.update(available=True,lines=lines,error='',**transcription_layout(records,lines,regions,image))
+            if not lines:evidence['empty_result']=True
     except _UseConfiguredRoute:
         return ocr_evidence_for_image(image,receipt_root=receipt_root,deadline_monotonic=deadline_monotonic,settings=settings,regions=regions,submit_only=submit_only)
     except _OcrError as exc:
@@ -596,7 +614,9 @@ def ocr_evidence_for_image(image: Path, *, receipt_root: Path | None, deadline_m
         evidence["error"] = "PaddleOCR request not sent"
     except LocalResponseUnavailable:
         evidence.update(error='Original OCR acknowledgement or result is unavailable',poll_deferred=True)
-    except (ServiceOutcomeUnknown, requests.RequestException, UnsafeUrlError, OSError, ValueError, TypeError) as exc:
+    except ServiceOutcomeUnknown as exc:
+        evidence.update(error='Original OCR submission is unresolved',unknown_receipt=exc.receipt_id or 'unresolved')
+    except (requests.RequestException, UnsafeUrlError, OSError, ValueError, TypeError) as exc:
         # Transport exceptions can include credentials or signed result URLs.
         evidence["error"] = f"PaddleOCR request unavailable ({type(exc).__name__})"
     return evidence

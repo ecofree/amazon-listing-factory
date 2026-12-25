@@ -24,10 +24,13 @@ def verify_route_recovery(test):
                  api_key='fixture-primary',key_env='PRIMARY_FIXTURE_KEY')
     secondary={**primary,'name':'secondary','model':'gemini-b','base_url':'https://secondary.invalid/v1',
                'api_key':'fixture-secondary','key_env':'SECONDARY_FIXTURE_KEY'}
-    for failure in ('timeout','rejected','both_rejected','unsent_primary','stored_tool_queue','cooled_primary','railway','lookup_miss','terminal_railway',
-                    'official_timeout','official_delayed','original_returned','gateway_original'):
+    for failure in ('malformed','timeout','rejected','both_rejected','unsent_primary','stored_tool_queue','cooled_primary','primary_returns','peer_failed_in_queue','railway','lookup_miss','terminal_railway',
+                    'official_timeout','official_delayed','original_returned','gateway_original','regional_524',
+                    'order_500','order_524','order_off','order_twice','order_partial','order_interrupted','order_idle'):
         with test.subTest(planning_recovery=failure),TemporaryDirectory() as tmp,ExitStack() as stack:
             job=Path(tmp)/'job';job.mkdir()
+            if failure.startswith('order_'):
+                (job/'job.json').write_text(json.dumps({'retry_initial_planning':failure!='order_off'}))
             ledger=BatchLedger(Path(tmp)/'batch.sqlite')
             ledger.create(policy={'workers':1},source_revision='fixture')
             row=ledger.enqueue({'purpose':'provider_diagnostic'},job);ledger.initialized(row['id'])
@@ -37,6 +40,10 @@ def verify_route_recovery(test):
             stack.enter_context(patch('core.batch_ledger.workspace_ledger_path',return_value=ledger.path))
             railway=failure in {'railway','lookup_miss','terminal_railway','official_timeout','official_delayed','original_returned','gateway_original'}
             first={**primary,'base_url':'https://fixture.up.railway.app/v1'} if railway else primary
+            if failure=='regional_524':
+                stack.enter_context(patch('core.model_call_health.model_call_health_ledger_path',return_value=job/'nodes.json'))
+                stack.enter_context(patch('core.provider_policy.planning_nodes',
+                    return_value={'https://regional.up.railway.app/v1':'regional',first['base_url']:'main'}))
             official={**secondary,'model':first['model'],'name':'official','base_url':'https://api.openai.com/v1'}
             recoverable=failure in {'original_returned','gateway_original'}
             if recoverable or failure in {'lookup_miss','stored_tool_queue'}:
@@ -51,13 +58,20 @@ def verify_route_recovery(test):
             stack.enter_context(patch('core.model_call_health.model_provider_cooldown_active',
                 side_effect=lambda **k:failure=='cooled_primary' and k['provider']=='primary'))
             from core.image_provider_common import ProviderQueueUnavailable
+            checked=[]
+            if failure=='peer_failed_in_queue':
+                stack.enter_context(patch.object(vision,'model_health_scores',
+                    side_effect=lambda **k:{'secondary':-1} if len(checked)>=2 else {}))
             @contextmanager
             def slot(provider,**kwargs):
+                checked.append(provider)
+                if failure=='peer_failed_in_queue' and len(checked)==1:raise ProviderQueueUnavailable(provider,'Busy')
+                if failure=='primary_returns' and len(checked)<3:raise ProviderQueueUnavailable(provider,'Busy')
                 if provider=='vision_primary' and failure in {'unsent_primary','stored_tool_queue','original_returned'}:
                     import time
                     left=kwargs['deadline']-time.monotonic() if kwargs['deadline'] is not None else float('inf')
-                    if failure=='unsent_primary':test.assertLessEqual(left,2)
-                    else:test.assertGreater(left,2)
+                    test.assertGreater(left,0)
+                    test.assertLess(left,2)
                     if failure!='original_returned':raise ProviderQueueUnavailable(provider,'Busy before admission')
                 yield
             stack.enter_context(patch.object(vision,'provider_concurrency_slot',side_effect=slot))
@@ -69,7 +83,22 @@ def verify_route_recovery(test):
             def post(url,body,*,headers,audit,**kwargs):
                 kwargs['checkpoint']('submission_started',{'response_complete':False})
                 start_submission();kwargs['on_submit']();sent.append((url,json.loads(body)['model']))
-                if failure=='gateway_original' and url.startswith(first['base_url']):
+                if failure.startswith('order_') and (len(sent)==1 or failure=='order_twice'):
+                    if failure in {'order_partial','order_interrupted'}:
+                        kwargs['checkpoint']('transport_interrupted',dict(request_body_sent_ms=8,http_status=200,
+                            response_complete=False,response_bytes=int(failure=='order_partial')))
+                        raise TimeoutError('Stream interrupted')
+                    status=500 if failure=='order_500' else 524
+                    raw=b'gateway error'
+                    kwargs['checkpoint']('body_received',dict(http_status=status,request_body_sent_ms=8,
+                        response_complete=True,response_bytes=len(raw)),raw)
+                    audit.update(http_status=status,response_complete=True,_response_body=raw.decode())
+                    raise urllib.error.HTTPError(url,status,'gateway',{},io.BytesIO(raw))
+                if failure=='malformed':
+                    kwargs['checkpoint']('body_received',{'http_status':200,'response_complete':True,'response_bytes':1},b'{')
+                    audit.update(http_status=200,response_complete=True,_response_body='{')
+                    return '{'
+                if failure=='regional_524' or failure=='gateway_original' and url.startswith(first['base_url']):
                     raw=b'gateway timed out'
                     kwargs['checkpoint']('body_received',{'http_status':524,'response_complete':True,'response_bytes':len(raw)},raw)
                     audit.update(http_status=524,response_complete=True,_response_body=raw.decode())
@@ -78,7 +107,7 @@ def verify_route_recovery(test):
                     raw=b'{"error":{"type":"authentication_error"}}'
                     audit.update(http_status=401,response_complete=True,_response_body=raw.decode('utf-8'))
                     raise urllib.error.HTTPError(url,401,'Unauthorized',{},io.BytesIO(raw))
-                if url.startswith(first['base_url']) or failure=='official_timeout':
+                if (url.startswith(first['base_url']) and failure not in {'primary_returns','peer_failed_in_queue'}) or failure=='official_timeout':
                     audit.update(http_status=200,response_complete=False)
                     raise TimeoutError('Submitted request lost its reply')
                 audit.update(http_status=200,response_complete=True)
@@ -92,8 +121,56 @@ def verify_route_recovery(test):
                 return vision.gemini_stream_generate('offline planning',[],client_scope='visual_planning',
                     preferred_client_name=provider,attempt_observer=record)
             def execute():
-                return journal.execute_request('plan' if railway else 'tool_calls',job=job,trace=job/'trace',
-                    context={'roles':['size'],**({'initial_key':'bound-fixture-plan'} if railway else {})},invoke=invoke)
+                return journal.execute_request('plan',job=job,trace=job/'trace',
+                    context={'initial_key':'bound-fixture-plan'},invoke=invoke)
+            if failure.startswith('order_'):
+                if failure in {'order_twice','order_off','order_partial'}:
+                    for _ in range(2):
+                        with test.assertRaises(PlanningResponsePending):execute()
+                    test.assertEqual(2 if failure=='order_twice' else 1,len(sent))
+                else:
+                    if failure=='order_idle':
+                        with patch.object(journal,'_order_retry',side_effect=InterruptedError):
+                            with test.assertRaises(InterruptedError):execute()
+                        queued=[]
+                        journal.recover_idle_requests(job,now=1,queue=queued.append)
+                        test.assertEqual(1,len(queued))
+                        test.assertTrue(queued[0]['authorization_id'])
+                        with test.assertRaises(PlanningResponsePending):
+                            journal.execute_request('plan',job=job,trace=job/'other',context={'initial_key':'changed'},invoke=invoke)
+                        test.assertEqual(1,len(sent))
+                    key,_,reply=journal.execute_request('plan',job=job,trace=job/'restart',
+                        context={'initial_key':'bound-fixture-plan'},invoke=invoke) if failure=='order_idle' else execute()
+                    test.assertEqual('planned',reply)
+                    test.assertEqual(['gemini-a','gemini-b'],[model for _,model in sent])
+                    history=journal.read()['requests']
+                    original,=history[key]['replaces']
+                    test.assertEqual(key,history[original]['resolution']['consumed_by'])
+                test.assertEqual(len(sent),ledger.cost()['admitted_requests'])
+                ledger.complete(worker,state='diagnosed')
+                continue
+            if failure=='regional_524':
+                for _ in range(2):
+                    with test.assertRaises(PlanningResponsePending):execute()
+                test.assertEqual([('https://regional.up.railway.app/v1/chat/completions','gemini-a')],sent)
+                key,=journal.read()['requests']
+                original=journal.read()['requests'][key]
+                test.assertEqual(('unknown','primary','regional.up.railway.app',1),
+                    (original['status'],original['submission']['provider'],original['submission']['endpoint_host'],ledger.cost()['admitted_requests']))
+                test.assertNotIn('official_model',journal.resolve_request(key,reason='Preview only',preview=True)['resolution'])
+                ledger.complete(worker,state='diagnosed')
+                continue
+            if failure=='malformed':
+                from core.vision_errors import VisionRequestError
+                def enter(key,folder):
+                    return journal.execute_request('plan',job=job,trace=job/folder,context={'initial_key':key},invoke=invoke)
+                with test.assertRaises(VisionRequestError):enter('same','first')
+                with test.assertRaisesRegex(PlanningJournalError,'body received but unreadable'):enter('same','again')
+                test.assertEqual(len(sent),1)
+                with test.assertRaises(VisionRequestError):enter('changed','different')
+                test.assertEqual(len(sent),2)
+                ledger.complete(worker,state='diagnosed')
+                continue
             if railway:
                 def original(client,url,key):
                     test.assertEqual(1,len(sent));test.assertEqual(first['base_url']+'/chat/completions',url)
@@ -109,6 +186,8 @@ def verify_route_recovery(test):
                         original_key,=journal.read()['requests']
                         if failure in {'railway','lookup_miss'}:
                             test.assertEqual(int(failure=='lookup_miss'),get.call_count)
+                            status=journal.recovery_status(job,original_key,journal.read()['requests'][original_key])
+                            test.assertEqual('no_match' if failure=='lookup_miss' else 'lookup_unsupported',status['last_lookup']['result'])
                             test.assertNotIn('resolution',journal.read()['requests'][original_key])
                             ledger.complete(worker,state='diagnosed')
                             continue
@@ -148,8 +227,6 @@ def verify_route_recovery(test):
                 for _ in range(2):
                     with test.assertRaises(PlanningResponsePending):execute()
                 test.assertEqual('unknown',next(iter(journal.read()['requests'].values()))['status'])
-                other=journal.reserve('tool_calls',context={'roles':['main']})
-                journal.physical(other,0);journal.settle(other,known_unsent=True)
             elif failure=='both_rejected':
                 with test.assertRaises(PlanningRecoveryExhausted):execute()
                 from core.status import exception_recovery
@@ -157,34 +234,30 @@ def verify_route_recovery(test):
                 test.assertEqual('blocked',state);test.assertFalse(recovery['remote_request_allowed'])
                 with test.assertRaises(PlanningRecoveryExhausted):execute()
                 test.assertEqual('closed',list(journal.read()['requests'].values())[-1]['status'])
-                # Another role keeps its own allowance and may proceed locally.
-                other=journal.reserve('tool_calls',context={'roles':['main']})
-                journal.physical(other,0);journal.settle(other,known_unsent=True)
             else:
                 identity,trace,result=execute();test.assertEqual('planned',result)
                 write_json(trace/'result.json',{'result':result});journal.settle(identity,result_path=(trace/'result.json').relative_to(job).as_posix())
-            expected=[] if failure=='timeout' else [('https://secondary.invalid/v1/chat/completions','gemini-b')]
+            expected=[] if failure in {'timeout','primary_returns','peer_failed_in_queue'} else [('https://secondary.invalid/v1/chat/completions','gemini-b')]
             free_primary=failure in {'unsent_primary','stored_tool_queue','cooled_primary'}
             if not free_primary:expected.insert(0,('https://primary.invalid/v1/chat/completions','gemini-a'))
             test.assertEqual(expected,sent)
             test.assertEqual(len(expected),ledger.cost()['admitted_requests'],'Every physical supplier attempt owns a separate admission')
             requests=journal.read()['requests'];old_id=next(iter(requests));old=requests[old_id]
-            if failure in {'unsent_primary','stored_tool_queue'}:
-                attempt,=json.loads((job/'trace/attempts.json').read_text(encoding='utf-8'))
-                test.assertEqual(('not_sent',0),(old['status'],old['physical_count']))
-                test.assertEqual('not_sent',attempt['transport']['request_outcome'])
-                test.assertGreaterEqual(attempt['transport']['provider_queue_ms'],0)
-            if not free_primary and failure!='timeout':
+            if free_primary or failure in {'primary_returns','peer_failed_in_queue'}:
+                test.assertEqual(1,len(requests))
+                if failure in {'primary_returns','peer_failed_in_queue'}:
+                    test.assertEqual(['vision_primary','vision_secondary','vision_primary'],checked)
+            elif failure!='timeout':
                 replacement=requests[old['resolution']['consumed_by']]
                 test.assertEqual([old_id],replacement['replaces'])
                 test.assertEqual('rejected',old['resolution']['original_outcome'])
-            test.assertEqual(len(expected),registered_calls(journal.read(),'tool_calls'),'Only proven unsent work releases its reservation')
+            test.assertEqual(len(expected),registered_calls(journal.read(),'plan'),'Only proven unsent work releases its reservation')
             ledger.complete(worker,state='diagnosed')
 
     with TemporaryDirectory() as tmp:
         job=Path(tmp);journal=PlanningJournal(job/'journal.json',child='B1',scope_key='scope')
         trace=job/'old';trace.mkdir()
-        identity=journal.reserve('tool_calls',context={'roles':['func'],'trace':'old'})
+        identity=journal.reserve('plan',context={'roles':['func'],'trace':'old'})
         journal.physical(identity,1);journal.settle(identity)
         grant=journal.resolve_request(identity,reason='User authorized bounded recovery')
         test.assertNotIn('expires_at',grant['resolution'],'A queued replacement must not expire while budget waits')
@@ -192,17 +265,12 @@ def verify_route_recovery(test):
         with patch.object(vision,'gemini_clients',return_value=[secondary]), \
                 patch('core.model_call_health.model_provider_cooldown_active',return_value=True):
             with test.assertRaises(VisionRequestError) as cooling:
-                journal.execute_request('tool_calls',job=job,trace=job/'next',context={'roles':['func']},
+                journal.execute_request('plan',job=job,trace=job/'next',context={'roles':['func']},
                     invoke=lambda *a: test.fail('Cooling routes must not submit'))
         test.assertEqual('provider_cooldown',cooling.exception.failure_kind)
         test.assertEqual('retry_authorized',journal.read()['requests'][identity]['status'],'Cooldown cannot consume or cancel an unused recovery grant')
         journal.resolve_request(identity,reason='Close without resending',replacement=False)
         closed=journal.read()['requests'][identity]['resolution']
-        sibling=journal.reserve('tool_calls',context={'roles':['main']})
-        journal.settle(sibling,known_unsent=True)
-        initial=journal.reserve('plan',context={'initial_key':'fixture-initial'})
-        journal.physical(initial,1);journal.settle(initial)
-        journal.resolve_request(initial,reason='Retain unknown initial result',replacement=False)
         raw=trace/'response.txt';raw.write_text('late original result',encoding='utf-8')
         write_json(trace/'attempts.json',[{'status':'success','transport':{'http_status':200,'response_complete':True},
             'raw_response_path':raw.name,'response_body_sha256':hashlib.sha256(raw.read_bytes()).hexdigest()}])
@@ -210,25 +278,7 @@ def verify_route_recovery(test):
         final=journal.read()
         test.assertEqual('received',final['requests'][identity]['status'])
         test.assertEqual(closed,final['requests'][identity]['resolution_history'][-1])
-        test.assertEqual([initial],journal.authorization_issues(final,kind='plan'))
-        test.assertEqual([],journal.authorization_issues(final,['func'],kind='tool_calls'))
-        test.assertEqual(1,registered_calls(final,'tool_calls'),'Late original receipt recovery sends no replacement')
-    with TemporaryDirectory() as tmp:
-        journal=PlanningJournal(Path(tmp)/'journal.json',child='B1',scope_key='scope')
-        original=journal.reserve('tool_calls',context={'roles':['func_03'],'provider':'first'})
-        journal.physical(original,1);journal.settle(original)
-        correction={'role':'size','source_sha256':'a'*64}
-        grant=journal.resolve_request(original,reason='Correct this original diagram once',corrected_output=correction)
-        test.assertEqual(['size'],journal.work_intent('B1',original,grant)['roles'])
-        for wrong_role,sha in [('func_03','a'*64),('size','b'*64)]:
-            with test.assertRaises(PlanningJournalError):
-                journal.reserve('tool_calls',expected_grant=original,context={'roles':[wrong_role],'edit_source_sha256':sha})
-        next_id=journal.reserve('tool_calls',expected_grant=original,context={'roles':['size'],'edit_source_sha256':'a'*64})
-        test.assertEqual([original],journal.read()['requests'][next_id]['replaces'])
-        test.assertEqual(['func_03'],journal.read()['requests'][original]['context']['roles'])
-    verify_transport_checkpoint(test)
-
-
+        test.assertEqual(1,registered_calls(final,'plan'),'Late original receipt recovery sends no replacement')
 def verify_transport_checkpoint(test):
     import csv
     import httpx
@@ -249,6 +299,19 @@ def verify_transport_checkpoint(test):
 
     client=dict(name='existing',model='fixture-sol',protocol='openai',base_url='https://fixture.invalid/v1',
                 api_key='fixture',key_env='FIXTURE_API_KEY')
+    route=dict(provider='existing',model='fixture-sol',local_request_id=key,endpoint_path='/v1/chat/completions')
+    def event(packet):
+        return ('data: '+json.dumps(packet)+'\n\n').encode()
+    text='{"copy":"One Touch"}'
+    fragments=(text[:13],text[13:])
+    chat=b''.join(event({'choices':[{'index':0,'delta':{'content':s}}]}) for s in fragments)
+    restored=vision.saved_vision_attempt(chat+b'data: [DONE]\n\n',dict(route,protocol='openai'))
+    test.assertEqual(('success',text),(restored['status'],restored['response_text']))
+    delta=b''.join(event({'type':'response.output_text.delta','delta':s}) for s in fragments)
+    for terminal in ('completed','failed','incomplete'):
+        stream=delta+event({'type':'response.'+terminal,'response':{'status':terminal}})
+        restored=vision.saved_vision_attempt(stream,dict(route,protocol='openai_responses',endpoint_path='/v1/responses'))
+        test.assertEqual(terminal=='completed',restored['status']=='success')
     real_client=httpx.AsyncClient
     for lost in (False,True):
         with TemporaryDirectory() as tmp:
@@ -271,7 +334,7 @@ def verify_transport_checkpoint(test):
                 patch.object(vision.httpx,'AsyncClient',side_effect=lambda **kw:real_client(transport=httpx.MockTransport(remote),**kw)),
             ):
                 with test.assertRaises(PlanningResponsePending if lost else KeyboardInterrupt):
-                    journal.execute_request('tool_calls',job=job,trace=trace,context={'roles':['size']},invoke=invoke)
+                    journal.execute_request('plan',job=job,trace=trace,context={'roles':['size']},invoke=invoke)
             identity,row=next(iter(journal.read()['requests'].items()))
             test.assertEqual('unknown' if lost else 'submitted',row['status'])
             if lost:
@@ -317,7 +380,7 @@ def verify_transport_checkpoint(test):
                 alias={**client,'name':'alias-for-original'}
                 with patch.object(vision,'gemini_clients',return_value=[client,alias,alternate]),patch.object(vision,'ordered_gemini_clients',return_value=[client,alias,alternate]), \
                      patch('core.model_call_health.model_provider_cooldown_active',return_value=False):
-                    retried,_,_=journal.execute_request('tool_calls',job=job,trace=job/'retry',context={'roles':['size']},
+                    retried,_,_=journal.execute_request('plan',job=job,trace=job/'retry',context={'roles':['size']},
                         invoke=lambda k,*_:journal.physical(k,1))
                 test.assertEqual([identity],journal.read()['requests'][retried]['replaces'])
                 test.assertEqual('reserve',journal.read()['requests'][retried]['context']['provider'])
@@ -336,7 +399,7 @@ def verify_transport_checkpoint(test):
                 for _ in range(2):other.import_provider_export(completion,identity,export,response_body=body)
                 recovered=other.read()['requests'][identity]
                 test.assertEqual('received',recovered['status']);test.assertEqual('0.001',recovered['provider_result']['charge'])
-                test.assertEqual(1,registered_calls(other.read(),'tool_calls'))
+                test.assertEqual(1,registered_calls(other.read(),'plan'))
                 # A real supplier echo can recover an old POST with no local transport file.
                 orphan=job/'orphan';(orphan/'work').mkdir(parents=True)
                 shutil.copy2(trace/'request.txt',orphan/'work/request.txt')
@@ -365,9 +428,9 @@ def verify_transport_checkpoint(test):
                     journal.settle_attempt(identity,job=job,trace=trace)
                 journal.reconcile_requests(job,roles=['size'])
                 test.assertEqual([identity],journal.blocking_requests({'roles':['size']}))
-                test.assertEqual([],journal.blocking_requests({'roles':['func']}))
+                test.assertEqual([identity],journal.blocking_requests({'roles':['func']}))
             test.assertEqual(1,len(posts))
-            test.assertEqual(2 if lost else 1,registered_calls(journal.read(),'tool_calls'))
+            test.assertEqual(2 if lost else 1,registered_calls(journal.read(),'plan'))
     from core.service_response import request_admission_scope, RequestNotSent
     with TemporaryDirectory() as tmp:
         job = Path(tmp);journal = PlanningJournal(job/'journal.json',child='B1',scope_key='scope')
@@ -376,7 +439,7 @@ def verify_transport_checkpoint(test):
             raise httpx.ConnectError('offline connector')
         for index in range(4):
             trace = job / str(index);trace.mkdir();(trace/'request.txt').write_text('original',encoding='utf-8')
-            identity = journal.reserve('tool_calls',context={'roles':['size'], 'trace':str(index)})
+            identity = journal.reserve('plan',context={'roles':['size'], 'trace':str(index)})
             journal.physical(identity,1)
             with (patch.object(vision.httpx,'AsyncClient',side_effect=lambda **kw:real_client(transport=httpx.MockTransport(disconnected),**kw)),
                   request_admission_scope(trace/'admission'), test.assertRaises(RequestNotSent)):
@@ -385,10 +448,9 @@ def verify_transport_checkpoint(test):
                         {**evidence,'client_request_id':vision.request_key_for_planning(identity)},body))
             for _ in range(2):journal.settle_attempt(identity,job=job,trace=trace)
             test.assertEqual(0,journal.read()['requests'][identity]['count'])
-        test.assertEqual(0,registered_calls(journal.read(),'tool_calls'))
-        test.assertTrue(journal.reserve('tool_calls',context={'roles':['scene']}))
+        test.assertEqual(0,registered_calls(journal.read(),'plan'))
         trace=job/'funding';trace.mkdir();(trace/'request.txt').write_text('original plan',encoding='utf-8')
-        key=journal.reserve('tool_calls',context={'roles':['size'],'trace':'funding'})
+        key=journal.reserve('plan',context={'roles':['size'],'trace':'funding'})
         journal.physical(key,1)
         wire=b'{"error":{"code":"funding_temporarily_unavailable","message":"request id: external-503"}}'
         journal.save_transport(key,trace,'body_received',{'http_status':503,'response_complete':True,
@@ -398,10 +460,25 @@ def verify_transport_checkpoint(test):
         test.assertEqual(('unknown',1,'external-503','check_funding_after_cooldown'),(row['status'],
             row['physical_count'],row['response_error']['supplier_request_id'],row['response_error']['next_action']))
         test.assertEqual([key],journal.blocking_requests({'roles':['size']}))
+        job=job/'other';job.mkdir()
+        journal=PlanningJournal(job/'other.json',child='B2',scope_key='other')
+        trace=job/'refusal';trace.mkdir();(trace/'request.txt').write_text('original',encoding='utf-8')
+        refused=journal.reserve('plan',context={'roles':['func'],'trace':'refusal'})
+        journal.physical(refused,1)
+        wire=b'{"error":{"code":"model_not_found"}}'
+        journal.save_transport(refused,trace,'body_received',{'http_status':503,'response_complete':True,
+            'response_bytes':len(wire),'client_request_id':vision.request_key_for_planning(refused)},wire)
+        journal.settle_attempt(refused,job=job,trace=trace)
+        arrivals=[]
+        for _ in range(2):
+            journal.recover_idle_requests(job,queue=arrivals.append,now=0)
+            test.assertEqual([refused],[a['request_id'] for a in arrivals])
+            journal.dispatched_arrival(refused,arrivals[0]['evidence'])
     verify_idle_planning_recovery(test,client)
 
 
 def verify_idle_planning_recovery(test,client):
+    from core.io import read_json
     import httpx
     from core import vision_gemini_client as vision
     from core.planning_lookup import lookup_binding
@@ -441,18 +518,20 @@ def verify_idle_planning_recovery(test,client):
                 vision._post_vision_request(client,client['base_url']+'/chat/completions',lambda:{'model':client['model']},headers={},
                     timeout_seconds=2,deadline=None,on_submit=lambda:book.physical(key,1))
             with test.assertRaises(KeyboardInterrupt if before_http else PlanningResponsePending):
-                book.execute_request('tool_calls',job=job,trace=job/'wire',context={'roles':['func_02','func_03']},invoke=invoke)
+                book.execute_request('plan',job=job,trace=job/'wire',context={'initial_key':'child-style'},invoke=invoke)
             key,row=next(iter(book.read()['requests'].items()))
             def restart(now):
                 resumed=PlanningJournal(book.path,child='B1',scope_key='scope',initialize=False)
                 resumed.recover_idle_requests(job,queue=arrivals.append,now=now)
             if not before_http:
-                for now in (0,1,30,31):
+                test.assertEqual((1,1),(len(sent),len(gets)))
+                due=read_json(job/'wire/result_lookup.json')['next_at']
+                for now in (due-1,due,due+1):
                     restart(now);test.assertEqual([],arrivals)
                 test.assertEqual(2,len(gets))
-            restart(100)
-            event,=arrivals;test.assertEqual((key,['func_02','func_03']),(event['request_id'],event['roles']))
-            book.dispatched_arrival(key,event['evidence']);restart(1000)
+            restart(100 if before_http else due+70)
+            event,=arrivals;test.assertEqual((key,[]),(event['request_id'],event['roles']))
+            book.dispatched_arrival(key,event['evidence']);restart(1000 if before_http else due+1000)
             row=book.read()['requests'][key]
             test.assertEqual(('not_sent',0) if before_http else ('received',1),(row['status'],row['physical_count']))
             test.assertEqual((0,0) if before_http else (1,4),(len(sent),len(gets)))

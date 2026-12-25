@@ -9,7 +9,6 @@ from unittest.mock import patch
 from core.text_evidence import extract_measurements, us_measurement_text, measurement_values_match
 from core.template_field_values import template_dimensions_from_facts
 from core.visual_design_kit import compact_product_claims
-from core.visual_design_kit_compiler import _reject_renderable_copy_instruction, VisualDesignKitCompileError
 
 
 class UsMeasurementContractTests(unittest.TestCase):
@@ -26,6 +25,10 @@ class UsMeasurementContractTests(unittest.TestCase):
 
         # fraction and compound length preserve the whole quantity
         self.assertEqual('38.1', extract_measurements('1 1/2 in')[0]['canonical_value'])
+        for reading in ('4-5/8″','4-5/8”','4-5/8 in'):
+            self.assertTrue(measurement_values_match(reading, '4.625 in'),reading)
+        self.assertFalse(measurement_values_match('4-5/8″', '5/8 in'))
+        self.assertEqual(2,len(extract_measurements('1/2-5/8 in')))
         for source, target in [('½ in', '0.5 in'), ('¼ in', '0.25 in'), ('¾ in', '0.75 in'), ('3½ in', '3.5 in'), ('-3½ in', '-3.5 in'), ('½ x 3½ in', '0.5 x 3.5 in')]:
             self.assertTrue(measurement_values_match(source, target), source)
         self.assertTrue(measurement_values_match('5 ft 6 in', '66 in'))
@@ -46,16 +49,10 @@ class UsMeasurementContractTests(unittest.TestCase):
         self.assertTrue(measurement_values_match('100/150/350 LEDs, height 7 ft', '84 in'))
 
         # template accepts inline and separate units
-        from tests.four_stage_fixture import verify_selected_measurements
-        verify_selected_measurements(self)
-        from tests.statement_measurement_fixture import verify_statement_measurements
-        for annotation_mode in ('text_only','declared_diagram'):
-            with self.subTest(annotation_mode=annotation_mode):verify_statement_measurements(self,annotation_mode=annotation_mode)
         from products.generic_extractors import extract_specs_by_fields
         from tests.four_category_fixture import verify_dimension_axes
         verify_dimension_axes(self)
         from core.product_family import _size_decisions
-        from core.image_task_inputs import visual_variation_values
         child = {'title':'Twin Bed Frame, Overall Height: 40 in','variation_values':{'Size':'Twin XL'},
                  'specs':{'size':'Full','length':'79 in','width':'43 in','height':'36 in'}}
         image={'source_index':1,'source_sha256':'fixture','ocr_evidence':{
@@ -79,7 +76,7 @@ class UsMeasurementContractTests(unittest.TestCase):
         child['specs'].pop('size')
         child['normalized_facts']={'resolved_facts':_size_decisions(child,'bed_frame',[])}
         self.assertEqual('unconfirmed',child['normalized_facts']['resolved_facts']['size']['status'])
-        self.assertNotIn('size',visual_variation_values(child))
+        self.assertFalse(child['normalized_facts']['resolved_facts']['size']['value'])
         facts = extract_specs_by_fields({'productDetails': {'Item Dimensions L x W x H': '100 x 50 x 40 cm'}}, {'dimensions': ('Item Dimensions L x W x H',)})
         projected = template_dimensions_from_facts(facts)
         self.assertEqual('39.37', projected['length'])
@@ -124,11 +121,6 @@ class UsMeasurementContractTests(unittest.TestCase):
                 self.assertEqual(['number_of_shelves'], fact_statement_issues(text, counts))
         self.assertEqual(['number_of_shelves'], fact_statement_issues('Ten shelves.', {
             'number_of_shelves': {'status': 'conflicted', 'value': None}}))
-
-    def test_layout_language_does_not_authorize_literal_copy(self):
-        _reject_renderable_copy_instruction('Place the title above the product with generous spacing.', 'direction')
-        with self.assertRaises(VisualDesignKitCompileError):
-            _reject_renderable_copy_instruction('Write the title: Best Product', 'direction')
 
     def test_source_disposition_is_explicit_and_sha_bound(self):
         from core.final_source_intents import record_source_intent_review, _current_source_intent_reviews

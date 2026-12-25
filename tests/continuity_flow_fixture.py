@@ -56,9 +56,7 @@ def gallery_services(job,plugin,family,work_children=(),*,on_initial_send=None):
     from contextlib import ExitStack
     from hashlib import sha256
     from core import final_source_intents as intents,visual_design_kit as kits
-    from tests.test_image_branch_v1 import fixture_pixels,gallery_ocr,_planner_payload
-    from tests.current_image_contract_fixture import planner_wire
-    from tests.test_visual_flow_contract import accept_response
+    from tests.test_image_branch_v1 import fixture_pixels,gallery_ocr
     class Response(BytesIO):
         def __init__(self,data):super().__init__(data);self.headers={'Content-Type':'image/png','Content-Length':str(len(data))}
     image_ids={}
@@ -76,11 +74,7 @@ def gallery_services(job,plugin,family,work_children=(),*,on_initial_send=None):
         request_id=kw['request_id'].removeprefix('visual-plan:')
         child,=(c for c in children if (journal:=journal_path(job,c['asin'])).is_file()
                 and request_id in read_json(journal)['requests'])
-        rows=intents.read_final_source_intents(job,children={child['asin']},require_current=False)
-        from core.image_task_inputs import initial_output_inventory
-        inventory=initial_output_inventory(rows)
-        plan=_planner_payload(rows,inventory=inventory,child=child)
-        text=json.dumps(planner_wire(plan));observer=kw['attempt_observer']
+        text="Warm diffused light with charcoal accents.";observer=kw['attempt_observer']
         observer({'event':'request_count','physical_request_count':1})
         if on_initial_send:on_initial_send(kw['request_id'].removeprefix('visual-plan:'),text)
         observer({'status':'success','provider':'synthetic','model':'synthetic','response_text':text})
@@ -92,7 +86,6 @@ def gallery_services(job,plugin,family,work_children=(),*,on_initial_send=None):
         stack.enter_context(patch('core.asset_manager.urllib.request.build_opener',return_value=SimpleNamespace(open=download)))
         stack.enter_context(patch.object(intents,'ocr_evidence_for_image',side_effect=lambda path,**kw:gallery_ocr(image_ids[file_sha256(path)])))
         stack.enter_context(patch.object(kits,'gemini_stream_generate',side_effect=initial))
-        stack.enter_context(patch('core.planning_feedback.gemini_stream_generate',side_effect=accept_response))
         yield
 
 
@@ -209,121 +202,3 @@ def verify_download_recheck(test):
             test.assertEqual(('ok',other_pin),(recovered['status'],file_sha256(job/recovered['raw_path'])))
             test.assertEqual(a['source_sha256'],file_sha256(job/a['raw_path']))
             test.assertEqual([0,0,0],calls)
-
-
-def verify_sibling_currentness(test):
-    from core.image_generation import preflight_generation_tasks
-    from core.image_prompt_compiler import ImagePromptError
-    from core.image_task_inputs import initial_output_inventory
-    from core.run_scope import image_role_selection
-    view={'source_index':4,'source_sha256':'white-A','role':'reference_only','signals':{'white_background':True,'isolated_product_view':True},
-          'visual_evidence':{'status':'success','product_extent':'whole_view','product_features':[],
-                             'objects':[{'visibility':'visible','sale_membership':'product','membership_evidence':[{'fact_id':'gallery.child'}]}],
-                             'reference_purposes':['appearance']}}
-    main={**view,'role':'main','source_index':0,'source_sha256':'primary'}
-    sources=[main,view,{**view,'source_index':5,'source_sha256':'white-B'},{**view,'source_index':6},
-             {**view,'source_index':7,'source_sha256':'package','claims':[{'text':'Packaging only'}]}]
-    all_slots=initial_output_inventory(sources)
-    views=[s for s in all_slots if s['role'].startswith('main_')]
-    test.assertEqual([{'role':'main_02','source_id':'source_04'},{'role':'main_03','source_id':'source_05'}],views)
-    test.assertEqual(views,initial_output_inventory(sources,requested_roles=image_role_selection(['main_03','main_02'])))
-    old={'output_inventory':[s for s in all_slots if s not in views],
-         'source_references':[{'source_id':f"source_{s['source_index']:02d}",'role':s['role']} for s in sources]}
-    test.assertEqual(old['output_inventory'],initial_output_inventory(sources,previous=old))
-    old['source_references'][1]['role']='review_required'
-    test.assertEqual(old['output_inventory']+[views[0]],initial_output_inventory(sources,previous=old))
-    old['output_inventory'][1]={'role':'scene','source_id':'source_04'}
-    test.assertEqual(old['output_inventory'],initial_output_inventory(sources,previous=old))
-    with fresh_family() as (job,plugin,family):
-        first,second=family['family']['children']
-        tasks,prompts=form_images(job,plugin,family,work_children=(first['asin'],))
-        original={row['role']:row['task_fingerprint'] for row in tasks}
-        from core.release_manifest import build_release_manifest,release_submit_ready
-        unit=build_release_manifest(job_dir=job,plugin=plugin,work_children=(first['asin'],))
-        test.assertTrue(unit['execution_view']);test.assertEqual(2,len(unit['goal_children']))
-        test.assertFalse(release_submit_ready({**unit,'status':'success','production_task_completion':{'status':'success'}}))
-        more,more_prompts=form_images(job,plugin,family,work_children=(second['asin'],))
-        from core.image_tasks import read_image_tasks
-        from core.image_prompt_compiler import read_image_prompts
-        all_rows=read_image_tasks(job)['tasks']
-        test.assertEqual(8,len(all_rows));test.assertEqual(original,{r['role']:r['task_fingerprint'] for r in all_rows if r['child']==first['asin']})
-        all_prompts=read_image_prompts(job)['prompts'];test.assertEqual(8,len(all_prompts))
-        test.assertEqual({r['role']:r['prompt_sha256'] for r in prompts},{r['role']:r['prompt_sha256'] for r in all_prompts if r['child']==first['asin']})
-        task=next(t for t in tasks if t['child']==first['asin'] and t['role']=='main')
-        selection=[{k:task[k] for k in ('child','role','task_fingerprint')}]
-        from core.source_fetch.apify import SourceEvidenceError, family_current, fetch_family
-        from core.source_fetch import apify
-        from core.category_guard import assert_family_matches_plugin
-        from core.image_prompt_compiler import image_branch_currentness
-        identity = dict(family['source']['request_identity'], extractor_sha256='b'*64)
-        with patch.object(apify,'fetch_identity',return_value=identity):
-            test.assertTrue(family_current(job,plugin))
-            snapshot = job/'source/product_family_v3.json'
-            unchanged = snapshot.read_bytes()
-            altered_child = dict(second, title='A different product in the stored projection')
-            try:
-                write_json(snapshot,{**family,'family':{**family['family'],'children':[first,altered_child]}})
-                test.assertFalse(family_current(job,plugin,source_children=[second['asin']]))
-                test.assertTrue(family_current(job,plugin,source_children=[first['asin']]))
-            finally:
-                snapshot.write_bytes(unchanged)
-        raw=job/'source/apify_raw/US'/f"{second['asin']}.json"
-        original=raw.read_bytes()
-        altered=json.loads(original);altered['productDetails']['Color']='Black';write_json(raw,altered)
-        try:
-            test.assertFalse(family_current(job,plugin))
-            test.assertTrue(image_branch_currentness(job,plugin,task_keys={(first['asin'],'main')})[0])
-            test.assertFalse(image_branch_currentness(job,plugin,task_keys={(second['asin'],'main')})[0])
-            with test.assertRaises(SourceEvidenceError):assert_family_matches_plugin(job,plugin,work_children=(second['asin'],))
-            with test.assertRaises(SourceEvidenceError):fetch_family(job_dir=job,plugin=plugin)
-            healthy=fetch_family(job_dir=job,plugin=plugin,work_children=(first['asin'],))
-            test.assertEqual(family['source']['raw_sha256'],healthy['source']['raw_sha256'])
-        finally:
-            raw.write_bytes(original)
-        # A damaged sibling, a repeated slot and an interrupted JSONL write cannot erase a verified task.
-        from core.image_tasks import IMAGE_TASK_ARTIFACT
-        from core.io import write_jsonl
-        path=job/'reports'/IMAGE_TASK_ARTIFACT
-        original_rows=path.read_bytes()
-        other=next(r for r in read_image_tasks(job)['tasks'] if r['child']==second['asin'])
-        damaged=json.dumps({**other,'diagnostic':'broken sibling'}).encode()+b'\n'+b'{"child":"\xff'
-        try:
-            path.write_bytes(original_rows+b'\n'+damaged)
-            selected=read_image_tasks(job,task_keys={(task['child'],task['role'])})
-            test.assertEqual([task['task_fingerprint']],[r['task_fingerprint'] for r in selected['tasks']])
-            test.assertEqual([''],[e['child'] for e in selected['issues']])
-            inventory=read_image_tasks(job)
-            test.assertEqual({second['asin'],''},{r['child'] for r in inventory['issues']})
-            scoped=build_release_manifest(job_dir=job,plugin=plugin,work_children=(first['asin'],),read_only=True)
-            test.assertIn(task['role'],[r['role'] for r in scoped['rows']])
-            write_jsonl(path,[r for r in inventory['tasks'] if r['child']==first['asin']],replace_children={first['asin']})
-            test.assertIn(damaged,path.read_bytes())
-        finally:
-            path.write_bytes(original_rows)
-        sibling=next(r for r in all_prompts if r['child']==first['asin'] and r['role']=='func')
-        trace=job/sibling['prompt_path']
-        original_trace=trace.read_bytes()
-        trace.unlink()
-        try:
-            _,healthy,_=preflight_generation_tasks(job,plugin,selection)
-            test.assertEqual([task['task_fingerprint']],[r['task_fingerprint'] for r in healthy])
-            with test.assertRaises(ImagePromptError):
-                preflight_generation_tasks(job,plugin,[{k:sibling[k] for k in ('child','role','task_fingerprint')}])
-        finally:
-            trace.write_bytes(original_trace)
-        # The measured pixels and unrelated pixels have different owners even within one child.
-        source=job/task['source_path']
-        actual=source.read_bytes()
-        source.write_bytes(b'changed physical source')
-        try:
-            with test.assertRaises(ImagePromptError):preflight_generation_tasks(job,plugin,selection)
-        finally:
-            source.write_bytes(actual)
-        second['description']+=' B-only changed fact.';write_json(job/'source/product_family_v3.json',family)
-        _,selected,_=preflight_generation_tasks(job,plugin,selection)
-        test.assertEqual([task['task_fingerprint']],[t['task_fingerprint'] for t in selected])
-        _,all_tasks,_=preflight_generation_tasks(job,plugin)
-        test.assertTrue(all(t['formation_status']=='ready' for t in all_tasks if t['child']==first['asin']))
-        test.assertTrue(all(t['formation_status']=='blocked' for t in all_tasks if t['child']==second['asin']))
-        first['description']+=' Actual consumed child fact changed.';write_json(job/'source/product_family_v3.json',family)
-        with test.assertRaises(ImagePromptError):preflight_generation_tasks(job,plugin,selection)

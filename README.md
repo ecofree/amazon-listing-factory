@@ -17,30 +17,31 @@ D:\anaconda\python.exe -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Ship the indexed working copies of `core/`, `products/`, `configs/`, `schemas/`, `scripts/`, `templates/`, `tests/` and `requirements.txt` together. The Windows scheduled task uses the interpreter passed to `Install-ProductionConsole.ps1`. Installation synchronizes dependencies and runs workspace validation and isolated regressions before registration. Supply site credentials and mount the existing workspace ledger separately. For an update, keep the service paused, verify the replacement with that interpreter, and bind the verified source revision before resuming.
+Ship the indexed working copies of `core/`, `products/`, `configs/`, `schemas/`, `scripts/`, `templates/`, `tests/` and `requirements.txt` together. The Windows scheduled task and local checks default to this checkout’s `.venv`. Only an explicit `-Python` argument overrides the console interpreter. Installation synchronizes dependencies and runs workspace validation and isolated regressions before registration. Supply site credentials and mount the existing workspace ledger separately. For an update, keep the service paused, verify the replacement with that interpreter, and bind the verified source revision before resuming.
 
 Set the Python executable once before direct `factory.py` commands:
 
 ```powershell
-$env:AMAZON_FACTORY_PYTHON = "D:\Amazon_pics\amazon_listing_factory\.venv\Scripts\python.exe"
+$env:TEMP = $env:TMP = (New-Item -ItemType Directory -Force -Path .\tmp).FullName
+$FactoryPython = "D:\Amazon_pics\amazon_listing_factory\.venv\Scripts\python.exe"
 ```
 
 List plugins:
 
 ```powershell
-& $env:AMAZON_FACTORY_PYTHON D:\Amazon_pics\amazon_listing_factory\scripts\factory.py plugins
+& $FactoryPython D:\Amazon_pics\amazon_listing_factory\scripts\factory.py plugins
 ```
 
 Validate plugins and provider policy:
 
 ```powershell
-& $env:AMAZON_FACTORY_PYTHON D:\Amazon_pics\amazon_listing_factory\scripts\factory.py validate
+& $FactoryPython D:\Amazon_pics\amazon_listing_factory\scripts\factory.py validate
 ```
 
 Create a bed-frame job:
 
 ```powershell
-& $env:AMAZON_FACTORY_PYTHON D:\Amazon_pics\amazon_listing_factory\scripts\factory.py new-job `
+& $FactoryPython D:\Amazon_pics\amazon_listing_factory\scripts\factory.py new-job `
   --category bed_frame `
   --asin B0XXXXXXX `
   --brand YourBrand `
@@ -52,7 +53,7 @@ Create a bed-frame job:
 Run image production without public publishing or upload templates:
 
 ```powershell
-& $env:AMAZON_FACTORY_PYTHON D:\Amazon_pics\amazon_listing_factory\scripts\factory.py run `
+& $FactoryPython D:\Amazon_pics\amazon_listing_factory\scripts\factory.py run `
   --job D:\Amazon_pics\amazon_listing_factory\jobs\B0XXXXXXX_YYYYMMDDTHHMMSS `
   --stages fetch,copy,download,classify,brief,generate `
   --workers 2
@@ -65,7 +66,7 @@ If `--config` is omitted, the runner looks for `config.local.env` in this projec
 Preview the resolved plan without network calls or subprocesses:
 
 ```powershell
-& $env:AMAZON_FACTORY_PYTHON D:\Amazon_pics\amazon_listing_factory\scripts\factory.py run `
+& $FactoryPython D:\Amazon_pics\amazon_listing_factory\scripts\factory.py run `
   --job D:\Amazon_pics\amazon_listing_factory\jobs\B0XXXXXXX_YYYYMMDDTHHMMSS `
   --dry-run
 ```
@@ -75,14 +76,14 @@ Register work in the [batch console or manifest](docs/unattended_batches.md) as 
 For local maintenance, create a job directory and preview its image stages:
 
 ```powershell
-& $env:AMAZON_FACTORY_PYTHON D:\Amazon_pics\amazon_listing_factory\scripts\factory.py new-job `
+& $FactoryPython D:\Amazon_pics\amazon_listing_factory\scripts\factory.py new-job `
   --category artificial_tree `
   --asin B0C23PZ1KL `
   --brand YourBrand `
   --sku-prefix TREE `
   --config D:\Amazon_pics\amazon_listing_factory\config.local.env
 
-& $env:AMAZON_FACTORY_PYTHON D:\Amazon_pics\amazon_listing_factory\scripts\factory.py run `
+& $FactoryPython D:\Amazon_pics\amazon_listing_factory\scripts\factory.py run `
   --job D:\Amazon_pics\amazon_listing_factory\jobs\B0XXXXXXX_YYYYMMDDTHHMMSS `
   --stages fetch,download,classify,brief,generate --dry-run
 ```
@@ -118,15 +119,7 @@ The report separates factual accuracy, intended use, design execution and rework
 
 See `docs/operator_runbook.md` for production upload, image production dry runs, template enrichment, and image policy details.
 
-Visual planning uses Zivv `gemini-3.8-flash-tiered` with `ZIVV_API_KEY`.
-It is the only planning route in the production registry. Source images are classified by local rules.
-
-Run and record a live smoke test for an enabled visual-planning route when provider connectivity needs verification:
-
-```powershell
-& $env:AMAZON_FACTORY_PYTHON D:\Amazon_pics\amazon_listing_factory\scripts\factory.py provider-smoke `
-  --provider zivv_gemini_38_flash_tiered_visual_planning --scope visual_planning --write-result
-```
+Use the configured visual_planning routes for a single subject photograph per child. The program assigns the gallery and the image provider designs each edit. A live provider test can incur charges.
 
 ## Core Responsibilities
 
@@ -134,7 +127,7 @@ Run and record a live smoke test for an enabled visual-planning route when provi
 - Validate the strict `ProductFamilyV3` input and produce exact-grouped `CopyV1` AI copy.
 - Download each source URL once, validate its bytes/SHA, and reuse successful downloads on resume.
 - Form one immutable `FinalSourceIntentV2` per downloaded source with deterministic rules and visual recovery only for genuinely ambiguous evidence; child-level arbitration selects at most one size source without mutating completed rows.
-- Create one model-authored `VisualDesignKitV21` per selected child: one shared family art direction plus source-bound creative briefs. It cannot define product facts or structure.
+- Use VisualDesignKitV22 to obtain a shared visual direction from one verified subject photograph per child. Local image purposes and product evidence remain separate.
 - Build independent `ImageTaskV13` reference-edit contracts and precompile immutable `ImagePromptV2` rows during brief formation. Generation reads those prompts and never replans or repairs them at runtime.
 - Run image generation providers.
 - Deliver the candidate immediately. Public storage requires the current source and provider bindings.
@@ -159,9 +152,9 @@ Each product plugin owns category-specific rules:
 
 ## Product Plugins
 
-`bed_frame`, `artificial_tree`, `bathroom_cabinet`, and `medicine_cabinet` use the same production controller and each declares one required-role policy and main-image strategy. Bed frames use a product-first lifestyle main image; the other enabled categories require a white external canvas. Cabinet contents on intended storage surfaces may remain when they do not hide product structure. `FinalSourceIntentV2` selects main from the reliable observed appearance reference rather than fixing source_00, assigns one final role to every usable source, uses rich multi-measurement evidence for the single size authority, and recovers every other decodable product image as scene or func; only an unusable source remains `review_required`. `VisualDesignKitV21` gives the child planner one visual-plan authority, including evidence-scoped copy and original photo selection, without allowing it to redefine catalog facts. Every executable `ImageTaskV13` has one primary editable view; same-child auxiliary evidence and explicitly approved design references have separate declared purposes. Product facts come from `ProductFamilyV3`, and auxiliary images do not authorize new geometry. Scene, function, and size never fall back to main; without an actual size authority the size task remains pending evidence instead of inventing a spec-only render. Generation validates image integrity and source binding and delivers each candidate locally. The release manifest verifies the current candidate and same-child evidence for public publishing. `office_chair` is unsupported and is rejected by validation, job creation, and production entry points.
+`bed_frame`, `artificial_tree`, `bathroom_cabinet`, and `medicine_cabinet` use the same production controller and each declares one required-role policy and main-image strategy. Bed frames use a product-first lifestyle main image; the other enabled categories require a white external canvas. Cabinet contents on intended storage surfaces may remain when they do not hide product structure. `FinalSourceIntentV2` selects main from the reliable observed appearance reference rather than fixing source_00, assigns one final role to every usable source, uses rich multi-measurement evidence for the single size authority, and recovers every other decodable product image as scene or func; only an unusable source remains `review_required`. Each executable ImageTaskV13 binds one primary photograph to its local purpose. An explicit targeted repair uses the candidate and original evidence. The release manifest checks the current candidate and evidence for publishing. The office_chair plugin remains unsupported.
 
-`RunScopeV5` fixes the complete child/source inventory when a job is first scoped. Every successfully classified main, scene, function, and size source forms its own image task. Ambiguous sources remain explicit as `review_required` and can receive a SHA-bound role decision with `factory.py review-source-role`; template slot limits are applied later with an audit instead of silently shrinking the generation inventory.
+`RunScopeV5` records the selected child and gallery scope. Count delivered slots separately from originals actually attached. A submitted request with no result remains visible. The category workbook has its own image capacity. See [current architecture](docs/architecture.md) and [frozen test records](docs/生产流程回归记录.md).
 
 ## Provider Policy
 
@@ -175,49 +168,34 @@ Copy `configs/api_registry.example.json` to `configs/api_registry.json`, or set
 
 Registry entries are routed automatically:
 
-- Gemini handles visual planning before generation. Local rules classify source images, with OCR supplying text when needed.
-- `gpt-image-2*` models join the image-generation provider pool.
+- The visual planner sets the shared style. Local classification and OCR supply the purpose and evidence of each image.
+- Image generation uses only the CXK, QC/YC and Kriora accounts. Supply their keys
+  through `CXK_FIXED_API_KEY`, `QC_YC_FIXED_API_KEY` and `KRIORA_FIXED_API_KEY`
+  in `config.local.env`. Image entries use `key_env`. Inline credentials are excluded.
 
-Image generation `api_type` values:
-
-- `openai_images_edit` sends multipart requests to OpenAI-compatible `/images/edits` gateways.
-
-For an OpenAI-compatible image edit gateway, set `base_url` to the provider's `/v1`
-base URL. The registry will call `base_url + "/images/edits"` automatically:
-
-```json
-{
-  "name": "example_gpt_image_2",
-  "family": "image_generation",
-  "scope": "image_generation",
-  "api_type": "openai_images_edit",
-  "base_url": "https://images.example.com/v1",
-  "key_env": "IMAGE_PROVIDER_API_KEY",
-  "model": "gpt-image-2",
-  "enabled": true
-}
-```
-
-Use `key_env` for shared configs, then put the actual token in `config.local.env`.
-For a private local-only `AMAZON_FACTORY_API_REGISTRY` payload, `api_key` is also supported.
-Do not put secrets in `configs/api_registry.json` if the file will be shared.
+The image registry defines eligible models, roles and resource groups. Standard and
+4k models share ordinary first attempts. Each account's plain `gpt-image-2` route
+remains available for failover. `configs/provider_policy.json` lists the seven
+[SubRouter nodes](https://subrouter-ai.gitbook.io/docs/api-reference/base-urls-and-nodes).
+These hosts share accounts and do not add concurrency or retry capacity.
+The dispatcher balances accounts and model load separately from node health and
+records the selected endpoint for each synchronous `POST /v1/images/edits`.
+For the `1:1` profile the prompt requests a square result and multipart omits
+the pixel size. Actual dimensions come from the returned image.
 
 ## Reference-image editing
 
-The child visual planner selects original photographs and observed product instances by ID.
-The generator receives the editable photograph, selected same-child product or measurement
-evidence and any explicitly approved design references. A complete, source-bound plan can
-go straight to image generation. Existing request receipts retain the actual attachments sent.
+VisualDesignKitV22 stores the shared direction and the original response. Each initial image edit uses the current slot's same-child original. The image model chooses the composition and any function or dimension copy from applicable evidence. White main images, bed frame lifestyle main images and photographic scenes keep their separate policies. The receipt records the actual attachment, prompt digest, provider and response. Existing paid outputs are never silently adopted into a different contract.
 
-VisualDesignKitV21 binds each role to its source evidence and visual plan. The original receipt records the actual inputs for each historical delivery. Public publishing uses the current candidate and its verified source and provider bindings.
-
-Native images are checked before sizing: non-solid, square, 1024..4096 pixels;
-output bytes <=32 MiB, response envelope <=48 MiB, pixels <=16,777,216.
-Required white mains need source-bound factual confirmation of the full external background; white edge pixels do not prove it. Uncertain background evidence requires human resolution.
-Rejected output retains its paid receipt; resume does not pay for another result.
-There is no global automatic unknown-result replacement path. A current, unconsumed operator authorization
-permits one bound replacement for its original receipt. Different
-accounts/model aliases at one gateway share transport cooldown and one half-open probe.
+Native images must be non-solid squares up to 4096 pixels per side. Output bytes are limited to 32 MiB and the response envelope to 48 MiB.
+White-background requirements belong to the main image policy. Deliver structurally valid images locally without post-generation model or human review.
+Rejected output retains its paid receipt. Resume does not pay for another result.
+New orders carry a per-image timeout retry budget, by default one initial submission
+and up to three further submissions. A timeout can incur duplicate charges. Check
+for a saved result before each retry and count prior submissions across restarts.
+Explicit account throttling does not open a node circuit. Two consecutive transport
+failures trigger a shared cooldown and a single recovery probe for that node.
+Other unknown outcomes retain the existing receipt-specific authorization process.
 An operator may explicitly authorize one replacement using `factory.py resolve-image-response --job <job-dir>`
 with `--action approve_one_resend --receipt <job-relative-receipt> --reason <evidence>`.
 Do not use `confirmed_not_generated` for a rejected paid output: rejection does not
@@ -250,7 +228,7 @@ A full source gallery is still planned before selecting generated test outputs.
 Run the curated suite, targeted unattended process/provider contracts and synthetic 100-order ledger drill together with:
 
 ```powershell
-& $env:AMAZON_FACTORY_PYTHON -B D:\Amazon_pics\amazon_listing_factory\scripts\run_readiness_checks.py --report test_runs\production_readiness_offline_report.json
+& $FactoryPython -B D:\Amazon_pics\amazon_listing_factory\scripts\run_readiness_checks.py --report test_runs\production_readiness_offline_report.json
 ```
 
 This runner never performs live provider calls or uploads. Its report explicitly marks real image quality, four-category live delivery and long-running soak as untested.

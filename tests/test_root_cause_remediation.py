@@ -15,6 +15,15 @@ from core.url_safety import UrlResolutionError, UnsafeUrlError, assert_public_ht
 
 class RootCauseRemediationTests(unittest.TestCase):
     def test_apify_normalized_facts_match_product_family_schema(self) -> None:
+        from core.product_family import _size_decisions
+        from core.template_engine import _family_specific
+        from core.plugin import load_plugin
+        image=dict(source_index=1,source_sha256='e'*64,ocr_evidence={'lines':['Height 41 inches']})
+        for category in ('artificial_tree','bathroom_cabinet','medicine_cabinet','bed_frame'):
+            for title,height in [('Product height 42 inches','42'),('Product with shelf height 12 inches','41')]:
+                child=dict(title=title,variation_values={'size':'99 in'},specs={'height':'40 in'})
+                child['normalized_facts']={'resolved_facts':_size_decisions(child,category,[image])}
+                self.assertEqual(height,_family_specific(child,load_plugin(category))['height'])
         from tests.continuity_flow_fixture import verify_partial_scope
         from tests.audit_remediation_fixture import verify_order_scope_and_standalone_workbook
         verify_partial_scope(self); verify_order_scope_and_standalone_workbook(self)
@@ -53,7 +62,6 @@ class RootCauseRemediationTests(unittest.TestCase):
         from core.template_engine import _family_specific
         from core.plugin import load_plugin
         from core.visual_design_kit import compact_product_claims
-        from core.visual_design_kit_compiler import _available_claims
         for count, title, expected in ((1, 'Set of 2 Cabinets', [1, 2]), (2, 'Set of 2 Cabinets', []), (1, 'Storage Cabinet', [])):
             result = apify._source_sold_unit_count({'title': title, 'productDetails': {'Number of Items': str(count)}}, {}, {})
             self.assertEqual(expected, result[2])
@@ -111,9 +119,6 @@ class RootCauseRemediationTests(unittest.TestCase):
         self.assertEqual(original, subject)
         claims = compact_product_claims(subject)
         # Fact-resolution metadata remains a constraint, never selectable claim evidence.
-        # Image-copy semantics now belong to the planner (test_visual_flow_contract).
-        available = {'ocr': '3 Doors', **_available_claims([], claims)}
-        self.assertFalse(any(row['evidence_id'] in available for row in claims if row['type'] == 'fact_resolution'))
         from core.product_family import fact_statement_issues
         resolved = {'number_of_doors': {'status': 'confirmed', 'value': 3}}
         for statement in ('2-Door Lower Cabinet', 'Lower compartment: two doors', '2 upper doors',
@@ -327,6 +332,11 @@ class RootCauseRemediationTests(unittest.TestCase):
                 )
             self.assertEqual(safe_base.with_suffix(".jpg"), output)
             self.assertTrue(output.is_file())
+            before=output.read_bytes()
+            with patch('core.asset_manager._read_reference_bytes',return_value=(b'new','image/png')), \
+                 patch('core.asset_manager.write_bytes_atomic',side_effect=OSError('disk full')),self.assertRaises(OSError):
+                _download_once("https://example.com/image.png",safe_base)
+            self.assertEqual(before,output.read_bytes())
 
     def test_original_initial_plan_arriving_before_first_archive_finishes_order(self) -> None:
         from tests.unit_work_fixture import verify_formal_family

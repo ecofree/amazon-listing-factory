@@ -5,7 +5,7 @@ import time
 import urllib.error
 import os
 import calendar
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from urllib.parse import urlsplit
 from uuid import uuid4
 from hashlib import sha256
@@ -186,6 +186,8 @@ def model_provider_cooldown_active(*, scope: str, provider: str, model: str, now
     status = str(entry.get("last_status") or "")
     if status == "success":
         return False
+    if status == "request_failure" and scope == "visual_planning":
+        return False  # Invalid input belongs to this request, including existing ledger entries.
     if status in {"auth_failure", "configuration_failure", "model_not_found", "request_failure"}:
         default, env_key = 3600.0, "AMAZON_FACTORY_PROVIDER_CONFIG_COOLDOWN_SECONDS"
     elif status in {"timeout_failure", "transport_failure", "rate_limit_failure", "payment_failure"}:
@@ -241,19 +243,76 @@ def current_image_gateway_waits(keys):
     return {key: _image_gateway_wait_until(entries.get(key, {})) for key in keys}
 
 
-@contextmanager
-def image_gateway_attempt(endpoint: str):
-    """One persisted transport-domain circuit, independent of aliases and receipt authority."""
-    from .image_provider_common import ProviderQueueUnavailable, ProviderTransportError
+def _gateway_key(endpoint, scope, operation):
     parsed = urlsplit(endpoint)
     if parsed.scheme not in {'https','http'} or not parsed.hostname:
-        yield  # Unresolved routes are rejected by provider configuration, not a fictitious domain.
-        return
+        return ''
     origin = f'{parsed.scheme}://{parsed.hostname.lower()}:{parsed.port or (443 if parsed.scheme=="https" else 80)}'
     proxy = os.environ.get(parsed.scheme.upper()+'_PROXY') or os.environ.get(parsed.scheme+'_proxy', '')
     bypass = os.environ.get('NO_PROXY') or os.environ.get('no_proxy', '')
     egress = sha256((proxy+'|'+bypass).encode('utf-8')).hexdigest()[:20]
-    key = 'image_gateway|' + origin + '|images_edit|' + egress
+    return '|'.join((scope,origin,operation,egress))
+
+
+def image_gateway_key(endpoint: str):
+    return _gateway_key(endpoint,'image_gateway','images_edit')
+
+
+@contextmanager
+def planning_node_attempt(nodes, *, whole, timeout, audit):
+    """Share live load across orders. A node penalty affects order only, never admission."""
+    path=model_call_health_ledger_path()
+    keys={n:_gateway_key(n,'planning_gateway','visual_planning') for n in nodes}
+    token=uuid4().hex
+    # No optional scheduling write may hide a successful provider receipt.
+    node=min(nodes,key=lambda n:whole and nodes[n]!='regional')
+    with suppress(OSError,ValueError), _LOCK, process_file_lock(path.with_suffix('.lock')):
+        data=read_json(path) if path.is_file() else {'schema_version':MODEL_CALL_HEALTH_SCHEMA_VERSION}
+        entries=data.setdefault('entries',{})
+        now=time.time()
+        def rank(node):
+            row=entries.get(keys[node],{})
+            busy=sum(until>now for until in row.get('active_until',{}).values())
+            affected=row.get('retry_at',0)>now or whole and row.get('long_retry_at',0)>now
+            return (affected,busy,whole and nodes[node]!='regional',row.get('last_used',0))
+        node=min(nodes,key=rank)
+        row=entries.setdefault(keys[node],{})
+        active={k:v for k,v in row.get('active_until',{}).items() if v>now}
+        active[token]=now+timeout
+        row.update(scope='planning_gateway',last_used=now,active_until=active)
+        write_json(path,data)
+    try:
+        yield node
+    except (TimeoutError, ConnectionError, urllib.error.URLError) as exc:
+        if not isinstance(exc,urllib.error.HTTPError) and not audit.get('http_status'):
+            audit['node_failure']=True
+        raise
+    finally:
+        # An HTTP refusal, account balance error or model response is not a bad node.
+        code=audit.get('http_status')
+        gateway=code in (502,503,504) and (audit.get('gateway_error') or not audit.get('error_code'))
+        if code==524 or audit.get('connection_failure') or gateway:
+            audit['node_failure']=True
+        audit['planning_node']=node
+        with suppress(OSError,ValueError,KeyError), _LOCK, process_file_lock(path.with_suffix('.lock')):
+            data=read_json(path)
+            row=data['entries'][keys[node]]
+            row['active_until'].pop(token,None)
+            if audit.get('node_failure'):
+                row['long_retry_at' if code==524 and whole else 'retry_at']=time.time()+180
+            row.update(http_status=code,elapsed_ms=audit.get('elapsed_ms'),connected_ms=audit.get('connected_ms'))
+            write_json(path,data)
+
+
+@contextmanager
+def image_gateway_attempt(endpoint: str, *, request_audit=None):
+    """One persisted transport-domain circuit, independent of aliases and receipt authority."""
+    from .image_provider_common import ProviderQueueUnavailable, ProviderTransportError
+    key = image_gateway_key(endpoint)
+    if not key:
+        yield
+        return
+    origin = key.split('|')[1]
     path = model_call_health_ledger_path()
     token = uuid4().hex
     def ledger():
@@ -274,8 +333,12 @@ def image_gateway_attempt(endpoint: str):
     try:
         yield key
         outcome='success'
-    except ProviderTransportError:
-        outcome='transport_failure'
+    except ProviderTransportError as exc:
+        # An explicit pre-generation refusal (e.g. account throttling) reached the node.
+        if not exc.ambiguous and (request_audit or {}).get('provider_error'):
+            outcome='provider_rejection'
+        else:
+            outcome='transport_failure'
         raise
     finally:
         with _LOCK, process_file_lock(path.with_suffix('.lock')):

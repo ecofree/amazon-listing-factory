@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import signal
@@ -44,32 +45,26 @@ GROUP_COUNT = min(8, os.cpu_count() or 1)
 # Measured contract costs only balance execution; every discovered case still runs.
 CASE_WEIGHTS = {
     'test_pipeline_stops_only_when_a_stage_has_no_usable_output': 46,
-    'test_terminal_run_state_is_not_rewritten_by_unrelated_active_error': 36,
-    'test_original_initial_plan_arriving_before_first_archive_finishes_order': 34,
-    'test_plan_revision_does_not_rejudge_ready_siblings': 23,
-    'test_one_planner_owns_evidence_without_a_second_claim_judge': 19,
+    'test_terminal_run_state_is_not_rewritten_by_unrelated_active_error': 30,
+    'test_original_initial_plan_arriving_before_first_archive_finishes_order': 42,
     'test_manifest_recovery_owns_currentness_and_repairs_receipt': 17,
     'test_apify_normalized_facts_match_product_family_schema': 12,
-    'test_current_artifact_chain_has_one_fact_authority_and_typed_references': 11,
-    'test_function_demonstrations_and_brand_copy_follow_the_assigned_original': 9,
+    'test_saved_images_are_delivered_and_eligible_for_publication': 12,
     'test_paddleocr_structured_text_drives_local_roles_and_isolates_a_failed_source': 8,
     'test_normalize_env_removes_obsolete_provider_route_keys_and_preserves_values': 7,
-    'test_compiled_prompt_preserves_design_facts_units_and_authorized_text': 5,
-    'test_production_gallery_adds_distinct_verified_sources_and_reuses_sealed_roles': 5,
     'test_original_revision_worker_recovers_body_and_consumes_decision_once': 5,
     'test_workspace_console_decisions_are_fenced_and_idempotent': 5,
-    'test_original_references_and_execution_permissions_remain_bound': 5,
     'test_metric_display_and_rounding_are_bound_to_physical_values': 4,
-    'test_saved_images_are_delivered_and_eligible_for_publication': 4,
     'test_dns_resolution_failure_is_retryable': 3,
     'test_auto_generation_admits_three_child_lanes_across_three_providers': 3,
     'test_visual_planning_uses_configured_sol_route': 3,
-    'test_child_galleries_plan_independently_and_keep_their_own_colors': 2,
     'test_model_provider_smoke_passes_text_and_image_steps_with_sse': 2,
     'test_batch_requeues_capacity_without_failing_logical_task': 2,
     'test_paused_resident_waits_and_resume_dispatches': 2,
     'test_switch_storage_preserves_verified_urls_and_recovers_only_missing_upload': 2,
     'test_field_plan_owns_mode_specific_main_image_readiness': 2,
+    'test_style_route_accounting_and_recovery': 8,
+    'test_one_photo_and_one_style_survive_local_changes': 7,
 }
 
 
@@ -206,7 +201,25 @@ def _run_group(index, names):
         if sorted(case_ids(actual)) != sorted(_declared_cases(module)):
             raise ValueError(f'Declared production inventory differs from unittest discovery: {module}')
     print(f'GROUP_READY index={index} load_seconds={time.monotonic()-started:.3f}', flush=True)
-    result = unittest.TextTestRunner(verbosity=2, resultclass=TimedResult).run(suite)
+    runner=unittest.TextTestRunner(verbosity=2, resultclass=TimedResult)
+    if timer:
+        # These disposable jobs exercise application transactions and atomic
+        # replacement, not power loss. Keep real disk barriers in directed runs.
+        import sqlite3
+        from unittest.mock import patch
+        connect=sqlite3.connect
+        scratch=ROOT/'tmp'
+        def fixture_db(database,*args,**kwargs):
+            db=connect(database,*args,**kwargs)
+            if not kwargs.get('uri') and isinstance(database,(str,Path)) and Path(database).is_relative_to(scratch):
+                db.execute('PRAGMA synchronous=OFF')
+            return db
+        print('FIXTURE_STORAGE buffered_worker_tmp_sqlite mock_fsync real_transactions_and_renames',flush=True)
+        with patch.object(sqlite3,'connect',fixture_db),patch.object(os,'fsync',return_value=None) as sync:
+            result=runner.run(suite)
+            print(f'FIXTURE_FSYNC_CALLS {sync.call_count}',flush=True)
+    else:
+        result=runner.run(suite)
     if timer:
         timer.cancel()
     print(f'PRODUCTION_TEST_GROUP index={index} cases={suite.countTestCases()}', flush=True)
@@ -229,19 +242,20 @@ def main():
                'TEMP', 'TMP', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'PYTHONPATH',
                'ALF_TEST_ROOT', 'AUDIT_SANDBOX_ROOT'}
     exit_code = 0
-    with tempfile.TemporaryDirectory(prefix='production-contracts-') as temporary:
+    (ROOT/'tmp').mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='production-contracts-',dir=ROOT/'tmp') as temporary:
         root = Path(temporary)
         processes=[];launched={};finished={}
         try:
             roots=[root/str(index) for index in range(len(groups))]
             files=_test_input_files()
             print(f'TEST_INPUTS files={len(files)} elapsed={time.monotonic()-started:.3f}', flush=True)
-            copied=0.0
-            for index, group in enumerate(groups):
-                work=roots[index]
-                copy_start=time.monotonic()
-                _copy_test_inputs(work,files)
-                copied+=time.monotonic()-copy_start
+            # Prepare independent copies before the busy workers start competing for disk I/O.
+            copy_start=time.monotonic()
+            with ThreadPoolExecutor(max_workers=len(roots)) as pool:
+                list(pool.map(lambda work: _copy_test_inputs(work,files), roots))
+            copied=time.monotonic()-copy_start
+            for index, (group,work) in enumerate(zip(groups,roots)):
                 env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
                 env.update(PYTHONDONTWRITEBYTECODE='1', PYTHONUTF8='1', PYTHONPATH=str(work),
                            ALF_SUITE_DEADLINE=str(started+MAX_SECONDS),

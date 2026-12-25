@@ -125,6 +125,9 @@ class FreezeRecoveryTests(unittest.TestCase):
             self.assertEqual(b'saved remote image', paid.with_suffix('.bin').read_bytes())
             from core.io import file_sha256
             self.assertEqual(read_json(paid)['raw_sha256'], file_sha256(paid.with_suffix('.bin')))
+            task = {**task, 'candidate_revision': 2}
+            directory = response_directory(task)
+            audit = {'response_binding': response_binding(task), 'logical_task_id': task['logical_task_id']}
             rejected = begin_response(directory, provider='cxk_fixed', audit=audit)
             submit_response(rejected, audit)
             rejected_at = read_json(rejected)['submitted_at']
@@ -153,60 +156,57 @@ class FreezeRecoveryTests(unittest.TestCase):
 
     def test_production_registry_enforces_role_models_and_disabled_routes(self):
         configured = json.loads((Path(__file__).resolve().parents[1] / 'configs/api_registry.json').read_text(encoding='utf-8'))
-        for row in configured['providers']:
-            if str(row.get('name', '')).startswith(('bilinkai-fixed', 'bilinkai_fixed')):
-                row['enabled'] = True  # Exercise configured routes with synthetic credentials.
-        peer = next(row for row in configured['providers'] if row['name'] == 'qc_yc_fixed')
-        configured['providers'].append(dict(peer, name='renamed_image_backup', key_env='MODEL_SHARE_FIXED_API_KEY', api_key='retired-fixture'))
-        with (
-            patch.dict("os.environ", {"CXK_FIXED_API_KEY": "fixture",
-                                     "BILINKAI_FIXED_API_KEY": "fixture", "RAILWAY_PLANNING_API_KEY": "fixture",
-                                     "AMAZON_FACTORY_API_REGISTRY": json.dumps(configured),
-                                     "QC_YC_FIXED_API_KEY": "fixture", "AICOST_API_KEY": "fixture"}, clear=True),
-            patch.object(routing, "_global_provider_cooldown_active", return_value=False),
-            patch.object(routing, "_order_by_health", side_effect=lambda _task, providers: providers),
-            patch.object(routing, "_provider_scores", side_effect=lambda _task, providers: dict.fromkeys(providers, 0)),
-        ):
-            plugin = load_plugin("bed_frame")
-            registry = {entry.name: entry for entry in api_registry.image_provider_entries()}
-            self.assertNotIn('renamed_image_backup', registry)
-            bilinkai = {name for name in registry if name.startswith('bilinkai_fixed')}
-            self.assertEqual({'bilinkai_fixed', 'bilinkai_fixed_gpt_image_25',
-                              'bilinkai_fixed_gpt_image_25_flare', 'bilinkai_fixed_gpt_image_25_sunburst'}, bilinkai)
-            self.assertTrue(all(api_registry.image_provider_supports_multiple_references(name) for name in bilinkai))
-            self.assertTrue(api_registry.image_provider_fallback_only('bilinkai_fixed'))
-            self.assertTrue(registry['qc_yc_fixed'].raw['fallback_only'])
-            self.assertEqual({'gpt-image-2','gpt-image-2.5-flare','gpt-image-2.5-sunburst','gpt-image-2.6-flare','gpt-image-2.6-sunburst'},
-                {p.model for name,p in registry.items() if name.startswith('qc_yc')})
-            self.assertNotIn("lz_token_gpt_image_2", registry)
-            self.assertFalse(any(name.startswith('aicost_') for name in registry))
-            roles = ("func_04", "size", "main", "scene_03", "scene_04")
-            tasks = [routing.apply_role_provider_policy({"child": "B1", "role": role}, plugin) for role in roles]
-            for role, task in zip(roles, tasks):
-                models = {registry[name].model for name in task["providers"]}
-                expected = {'bilinkai_fixed', 'bilinkai_fixed_gpt_image_25_sunburst'} if role.startswith(('func', 'size')) else bilinkai
-                self.assertEqual(expected, bilinkai & set(task['providers']))
-                self.assertEqual(
-                    {"gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.6-sunburst"} if role.startswith(('func', 'size'))
-                    else {"gpt-image-2", "gpt-image-2.5", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.6", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst"}, models,
-                )
-            assigned = routing.assign_provider_pool(tasks)
-            for source, result in zip(tasks, assigned):
-                self.assertEqual(set(source["providers"]), set(result["providers"] + result["child_provider_reserve"]))
-            self.assertEqual(len(roles), len({row['child_provider_primary'] for row in assigned}))
-            self.assertTrue(all(registry[row['child_provider_primary']].model.startswith(('gpt-image-2.5','gpt-image-2.6')) for row in assigned))
-            self.assertTrue(all(registry[row['child_provider_primary']].model in {'gpt-image-2.5-sunburst','gpt-image-2.6-sunburst'} for row in assigned[:2]))
-            self.assertTrue(all(registry[row['child_provider_backup']].raw['fallback_only'] for row in assigned))
-            from core.image_generation import _dispatch_generation_batch
-            with patch('core.image_generation._effective_generation_workers', return_value=8):
-                first, waiting = _dispatch_generation_batch(assigned, 8)
-                self.assertEqual(len(roles), len(first))
-                self.assertEqual([], waiting)
-                busy_routes = [row['child_provider_primary'] for row in first] + [assigned[0]['child_provider_backup']]
-                blocked, waiting = _dispatch_generation_batch([{**assigned[0], 'role': 'scene_05',
-                    'providers': busy_routes, 'child_provider_reserve': []}], 8, active=first)
-                self.assertEqual([], blocked)  # An idle GPT-image-2 must not steal normal work.
-                self.assertEqual(1, len(waiting))
+        from collections import Counter
+        from core.image_generation import _dispatch_generation_batch
+        keys={'CXK_FIXED_API_KEY','KRIORA_FIXED_API_KEY','QC_YC_FIXED_API_KEY'}
+        # Even a second registry with active credentials must not add a fourth account.
+        for entry in configured['providers']:
+            if entry.get('family')=='image_generation' and entry.get('key_env') not in keys:
+                entry['enabled']=True
+        settings={e['key_env']:'fixture-'+e['key_env'] for e in configured['providers'] if e.get('key_env')}
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict("os.environ",dict(settings,AMAZON_FACTORY_API_REGISTRY=json.dumps(configured)),clear=True), \
+                api_registry.image_registry_scope(), patch.object(routing, "_global_provider_cooldown_active", return_value=False):
+            registry={e.name:e for e in api_registry.image_provider_entries()}
+            self.assertEqual(keys,{e.key_env for e in registry.values()})
+            self.assertNotIn('kriora_gpt_image_26',registry)
+            self.assertEqual(25,len(registry))
+            self.assertTrue(all(e.protocol_profile['request_size']=='1:1' for e in registry.values()))
+            plugin=load_plugin('bed_frame')
+            tasks=[routing.apply_role_provider_policy({'child':'B1','role':role},plugin)
+                   for role in ('func_04','size','main','scene_03','scene_04')]
+            for task in tasks[:2]:
+                self.assertTrue(all('sunburst' in registry[n].model or registry[n].model in ('gpt-image-2','gpt-image-2-4k')
+                                    for n in task['providers']))
+            assigned=routing.assign_provider_pool(tasks)
+            for source,result in zip(tasks,assigned):
+                self.assertCountEqual(source['providers'],result['providers'])
+            with patch('core.image_generation._effective_generation_workers',return_value=8):
+                first,waiting=_dispatch_generation_batch(assigned,8)
+                self.assertEqual([],waiting)
+                busy=[r['providers'][0] for r in first]
+                blocked,waiting=_dispatch_generation_batch([dict(assigned[0],role='scene_05',
+                    providers=[*busy,'qc_yc_fixed'])],8,active=first)
+                self.assertEqual((0,1),(len(blocked),len(waiting)))
+            photos=[dict(tasks[2],task_fingerprint=f'product-{i}') for i in range(48)]
+            planned=routing.assign_provider_pool(photos)
+            picked=[r['providers'][0] for r in planned]
+            self.assertEqual(dict.fromkeys(keys,16),Counter(registry[n].key_env for n in picked))
+            self.assertEqual({n for n,r in registry.items() if not r.raw.get('fallback_only')},set(picked))
+            self.assertEqual([6]+[7]*6,sorted(Counter(row['image_node'] for row in planned).values()))
+            from core import model_call_health as health
+            from core.image_provider_transport import _raise_image_rejection
+            from core.image_provider_common import ProviderTransportError
+            node=planned[0]['image_node']
+            policy=routing.load_provider_policy()
+            with patch.object(health,'model_call_health_ledger_path',return_value=Path(tmp)/'gateway.json'):
+                for status in (429,524):
+                    for _ in range(2):
+                        audit={}
+                        with self.assertRaises(ProviderTransportError), health.image_gateway_attempt(node,request_audit=audit):
+                            _raise_image_rejection(picked[0],'',status,request_audit=audit)
+                    chosen=routing.choose_image_node(node,policy,{},preferred=node)
+                    self.assertEqual(status==429,chosen==node)
 
     def test_provider_growth_does_not_shorten_request_budget(self):
         from core import image_generation_executor as executor
@@ -224,7 +224,7 @@ class FreezeRecoveryTests(unittest.TestCase):
                         providers = [f"provider-{i}" for i in range(count)]
                         task = {"job_dir": tmp, "output_path": str(output), "prompt": "fixture", "child": "B1",
                             "role": "main", "logical_task_id": "generate:B1:main", "task_fingerprint": "fixture", "generation_references": [],
-                            "providers": providers[:2], "child_provider_reserve": providers[2:],
+                            "providers": providers,
                             "execution_profile": "reference_edit_soft_lock", "deadline_monotonic": 100 + remaining}
                         stack.enter_context(patch.dict("os.environ", {"AMAZON_FACTORY_IMAGEGEN_MODE": "", "AMAZON_FACTORY_IMAGEGEN_ROLE_DEADLINE_SECONDS": ""}))
                         stack.enter_context(patch.object(executor.time, "monotonic", return_value=100))
@@ -240,7 +240,7 @@ class FreezeRecoveryTests(unittest.TestCase):
                                      "_record_generation_progress", "_record_provider_event_audit_only"):
                             stack.enter_context(patch.object(executor, name))
                         responses = ([ProviderConfigurationError(providers[0], "unavailable")] if count > 1 else []) + [receipt]
-                        transport = stack.enter_context(patch.object(executor, "generate_with_provider_retries", side_effect=responses))
+                        transport = stack.enter_context(patch.object(executor, "send_provider_request", side_effect=responses))
                         generate_one(task, plugin=load_plugin("bed_frame"))
                         self.assertTrue(all(call.kwargs["total_timeout_seconds"] == min(420, remaining) for call in transport.call_args_list))
                         if count==1 and remaining==1000:
@@ -329,14 +329,15 @@ class FreezeRecoveryTests(unittest.TestCase):
              patch.object(routing, "has_registry_image_provider", return_value=True), \
              patch.object(routing.multiprocessing, "get_context", return_value=context), \
              patch.object(routing.time, "monotonic", side_effect=[0, 0, 2]):
+            directory=Path(tmp)/'reports/image_responses/fixture-binding'
             def submit():
-                receipt = next(Path(tmp).glob('*.json'))
+                receipt = next(directory.glob('*.json'))
                 write_json(receipt, {**read_json(receipt), 'status': 'submitted'})
             context.Process.return_value.start.side_effect = submit
             with self.assertRaises(ProviderTransportError) as raised:
                 routing._generate_with_provider_deadline(provider_name="cxk_fixed", image_input_paths=[],
-                    prompt="fixture", timeout_seconds=1, request_id="local-id", request_audit=audit, response_directory=Path(tmp))
-            self.assertEqual('submitted', read_json(next(Path(tmp).glob('*.json')))['status'])
+                    prompt="fixture", timeout_seconds=1, request_id="local-id", request_audit=audit, response_directory=directory)
+            self.assertEqual('submitted', read_json(next(directory.glob('*.json')))['status'])
         self.assertTrue(raised.exception.ambiguous)
         self.assertEqual("gpt-image-2", audit["model"])
         self.assertEqual(42, audit["inputs"][0]["sent_bytes"])

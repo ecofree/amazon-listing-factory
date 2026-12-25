@@ -5,30 +5,24 @@ from typing import Any
 
 from .final_source_intents import selected_task_source_intents
 from .image_prompt_compiler import PROMPT_CONTRACT_VERSION, compile_task_prompt
-from .image_reference_context import validate_reference_set, resolve_edit_references, reference_semantics
-from .image_task_inputs import (
-    build_display_copy_contract,
-    build_renderable_text_contract,
-    execution_profile,
-    role_art_direction,
-    task_specs,
-    task_facts,
-)
+from .image_reference_context import validate_reference_set, source_reference, reference_semantics, has_visible_product_evidence, guide_references
+from .image_task_inputs import execution_profile, task_specs, task_facts, local_purpose
 from .io import file_sha256,read_json, read_image_inventory, write_jsonl
 from .plugin import ProductPlugin
-from .product_family import read_product_family
-from .required_role_policy import RequiredRolePolicyError, authorized_staging_targets, compiled_image_policy, required_role_policy, scope_image_policy
-from .measurement_sources import measurement_authority, measurement_source
+from .product_family import read_product_family, fact_resolutions
+from .required_role_policy import compiled_image_policy, required_role_policy
+from .measurement_sources import diagram_context, measurement_authority
 from .run_scope import read_run_scope
 from .status import input_revision_id, logical_task_id
-from .visual_design_kit import read_visual_design_kits, current_visual_role_bases, role_revision_note
+from .visual_design_kit import read_visual_design_kits, style_input, _source_manifest, compact_product_claims, VisualDesignKitError
+from .design_reference_library import brand_design_brief
 
 
 IMAGE_TASK_SCHEMA_VERSION = "image-task-v13"
-IMAGE_TASK_POLICY_VERSION = "output-evidence-child-direction-v58-original-photo-selection"
+IMAGE_TASK_POLICY_VERSION = "child-style-source-purpose-v1"
 IMAGE_TASK_ARTIFACT = "image_tasks_v13.jsonl"
 _TASK_BASE_FIELDS = {"schema_version", "policy_version", "category_id", "child", "role", "role_family", "logical_task_id", "output_dir", "prompt_contract_version", "category_image_policy", "formation_status", "formation_reason", "source_path", "source_sha256", "task_fingerprint", "input_revision_id"}
-_TASK_READY_FIELDS = _TASK_BASE_FIELDS | {"family_design_id", "family_art_direction", "source_intent_revision_id", "source_index", "generation_references", "edit_base_sha256", "reference_mode", "product_facts", "measurement_authority", "display_copy_contract", "renderable_text_contract", "image_direction", "edit_contract", "execution_profile"}
+_TASK_READY_FIELDS = _TASK_BASE_FIELDS | {"family_design_id", "family_art_direction", "source_intent_revision_id", "source_index", "generation_references", "edit_base_sha256", "reference_mode", "product_facts", "measurement_authority", "image_direction", "execution_profile"}
 _TASK_BLOCKED_FIELDS = _TASK_BASE_FIELDS | {"formation_reason_code", "formation_failure_owner"}
 
 
@@ -108,13 +102,14 @@ def reproject_image_contracts(job_dir,plugin,request,*,apply=False,proposal_sha2
     job=Path(job_dir).resolve();paths={'tasks':job/'reports'/IMAGE_TASK_ARTIFACT,'prompts':job/'reports'/IMAGE_PROMPT_ARTIFACT}
     if not isinstance(request,dict) or set(request)!={'tasks_sha256','prompts_sha256'} or any(not re.fullmatch('[0-9a-f]{64}',str(v)) for v in request.values()):
         raise ValueError('Explicit original task/prompt SHA values required')
+    differences=[] if not apply else None
     def prepare(originals,active=None):
         require_current_plan_contract(job,active_projection=active)
         for kind,data in originals.items():
             if hashlib.sha256(data).hexdigest()!=request[kind+'_sha256']:raise ValueError('Original projection bytes changed')
         old=[json.loads(line) for line in originals['tasks'].decode('utf-8-sig').splitlines() if line.strip()]
         prior={(r['child'],r['role']):r for r in old}
-        tasks=_expected_rows(job,plugin,include_optional=True,prior_rows=prior)
+        tasks=_expected_rows(job,plugin,include_optional=True,prior_rows=prior,issued_comparisons=differences)
         if len(old)!=len(tasks) or {(r['child'],r['role']) for r in old}!={(r['child'],r['role']) for r in tasks}:
             raise ValueError('Reprojection cannot add/drop frozen roles; resolve the current plan inventory first')
         for task in tasks:validate_image_task(task, job=job)
@@ -125,7 +120,7 @@ def reproject_image_contracts(job_dir,plugin,request,*,apply=False,proposal_sha2
         return tasks,prompts,proof,input_revision_id(proof),after
     if not apply:
         rows,_,_,digest,_=prepare({k:p.read_bytes() for k,p in paths.items()})
-        return {'status':'preview','proposal_sha256':digest,'role_count':len(rows),
+        return {'status':'preview','proposal_sha256':digest,'role_count':len(rows),'issued_comparisons':differences,
             'ready_count':sum(t['formation_status']=='ready' for t in rows),'requests_sent':0,'quality_changed':False}
     if (not isinstance(decision_id,str) or not 1<=len(decision_id.strip())<=128
             or not isinstance(reason,str) or not 1<=len(reason.strip())<=2000
@@ -273,8 +268,8 @@ def validate_image_task(row: Any, *, job=None) -> None:
         needed = (
             "family_design_id", "family_art_direction", "source_path", "source_sha256",
             "source_intent_revision_id", "generation_references",
-            "measurement_authority", "display_copy_contract", "renderable_text_contract",
-            "edit_contract", "execution_profile",
+            "measurement_authority",
+            "execution_profile",
         )
         if row.get("role_family") in {"main", "scene"}:
             needed += ("image_direction",)
@@ -286,43 +281,17 @@ def validate_image_task(row: Any, *, job=None) -> None:
             validate_reference_set(references, child=row["child"], edit_base_sha256=row["edit_base_sha256"])
         except ValueError as exc:
             raise ImageTaskError(str(exc)) from exc
-        expected = build_renderable_text_contract(row["role_family"], row["measurement_authority"], display_copy=row['display_copy_contract'])
-        if row["renderable_text_contract"] != expected:
-                raise ImageTaskError("ImageTask renderable text changed after formation")
-        edit = row.get("edit_contract")
-        if not isinstance(edit, dict) or set(edit) != {"create", "reference_authority", "preserve", "replace", "forbid", "reference_completeness", "product_selection", "design_context_id"}:
-            raise ImageTaskError("ImageTask edit contract is not canonical")
-        import re
-        if not re.fullmatch('[0-9a-f]{64}', str(edit['design_context_id'])) or not isinstance(edit['product_selection'], dict):
-            raise ImageTaskError('ImageTask design/selection binding is invalid')
-        selection = edit['product_selection']
-        if selection:
-            if (set(selection) != {'source_id', 'selected', 'excluded'} or selection['source_id'] != references[0]['source_id']
-                    or not isinstance(selection['selected'], list) or not isinstance(selection['excluded'], list)
-                    or any(not isinstance(v, dict) or not v.get('object_id') for v in selection['selected'] + selection['excluded'])):
-                raise ImageTaskError('ImageTask product selection is not bound to its edit base')
-            selected = [v['object_id'] for v in selection['selected']]
-            excluded = [v['object_id'] for v in selection['excluded']]
-            if len(set(selected)) != len(selected) or len(set(excluded)) != len(excluded) or set(selected) & set(excluded):
-                raise ImageTaskError('ImageTask selected/excluded product IDs conflict')
-            sold = row['product_facts'].get('sold_unit_count')
-            if row['role_family'] == 'main' and type(sold) is int and sum(v.get('sale_membership') == 'product' for v in selection['selected']) != sold:
-                raise ImageTaskError('Main selection differs from confirmed sold quantity')
-    from .image_reference_context import AttachmentRegionMissing
-    try:
-        current=_task_fingerprint(row)
-    except AttachmentRegionMissing:
-        if job and _recorded_task_prompt(job,row,issued=True):return
-        raise
-    if row.get("task_fingerprint") != current and not (
-            job and row.get('formation_status') == 'ready' and _recorded_task_prompt(job, row)):
+
+    if row.get('task_fingerprint') != _task_fingerprint(row):
+        # A settled or in-flight request is bound to the original compiled text.
+        if job and row['formation_status']=='ready' and _recorded_task_prompt(job,row,issued=True):
+            return
         raise ImageTaskError("ImageTask content changed")
 
 
-def revision_edit_task(job, plugin, task, *, display_copy=None):
+def revision_edit_task(job, plugin, task):
     from .candidate_state import CandidateStateError
     if task['role_family'] not in {'func','size'}:
-        if display_copy is not None:raise CandidateStateError('Only function and size roles have authored display copy')
         return task
     child,role=task['child'],task['role']
     projected=task
@@ -333,23 +302,14 @@ def revision_edit_task(job, plugin, task, *, display_copy=None):
         raise CandidateStateError(projected.get('formation_reason') or 'Current revision contract is unavailable')
     if projected['source_sha256']!=task['source_sha256']:
         raise CandidateStateError('The revision contract selects a different original photograph')
-    if display_copy is None:return projected
-    from .visual_design_kit_compiler import brief_draft,project_edit_brief,_compile_display_copy
-    kit=read_visual_design_kits(job,plugin=plugin)['children'][child]
-    draft=brief_draft(next(b for b in kit['image_briefs'] if b['role']==role))
-    ids={r['source_id'] for r in projected['generation_references']}
-    sources=[s for s in kit['source_references'] if s['source_id'] in ids]
-    corrected=project_edit_brief({**draft,'display_copy':display_copy},sources,kit['product_claims'],
-                                authority=projected['measurement_authority'],category_id=plugin.category_id)
-    copy=_compile_display_copy(sources,corrected['display_copy'],product_claims=kit['product_claims'])
-    return {**projected,'display_copy_contract':copy,'renderable_text_contract':build_renderable_text_contract(
-        projected['role_family'],projected['measurement_authority'],display_copy=copy)}
+
+    return projected
 
 
 def _expected_rows(job: Path, plugin: ProductPlugin, *, include_optional: bool = False, selected_children: set[str] | None = None,
-                   task_keys=None, source_keys=None, prior_rows=None) -> list[dict[str, Any]]:
+                   task_keys=None, source_keys=None, prior_rows=None, issued_comparisons=None) -> list[dict[str, Any]]:
     family = read_product_family(job, fact_children=selected_children)
-    product_type = str(family["family"].get("product_type") or plugin.product_type)
+    product_type = plugin.category_id
     children = {str(row["asin"]): row for row in family["family"]["children"]}
     scope=read_run_scope(job, family=family)
     include_optional=include_optional or bool(scope.get('image_roles'))
@@ -358,7 +318,7 @@ def _expected_rows(job: Path, plugin: ProductPlugin, *, include_optional: bool =
     sources_by_child: dict[str, list[dict[str, Any]]] = {}
     for row in selected_task_source_intents(job, plugin=plugin, children=selected_children,source_keys=source_keys,include_excluded=True):
         sources_by_child.setdefault(str(row["child"]), []).append(row)
-    all_kits = read_visual_design_kits(job, plugin=plugin).get("children") or {}
+    all_kits = read_visual_design_kits(job, plugin=plugin,children=selected).get("children") or {}
     image_policy = compiled_image_policy(plugin)
     kits = {asin:row for asin,row in all_kits.items() if asin in children}
     if prior_rows is None:
@@ -372,54 +332,85 @@ def _expected_rows(job: Path, plugin: ProductPlugin, *, include_optional: bool =
             # failure.  Do not fan one upstream failure out into a blocked
             # ImageTask for every expected role.
             continue
+        inventory=design_kit['output_inventory']
+        local_sources=sources_by_child.get(asin, [])
+        if local_sources:
+            try:
+                current_style=style_input(_source_manifest(local_sources),inventory,brand_design_brief(job),
+                                          child=children[asin],product_type=product_type)
+            except VisualDesignKitError:
+                continue  # Child-level failure is reported once by brief.
+            if current_style!=design_kit['style_input']:
+                continue  # A failed redesign cannot lend its stale style to this child.
+            # A revoked declaration is no longer evidence, including on a scoped resume.
+            if any(c.get('measurement_statements') for c in design_kit['product_claims']):
+                claims=compact_product_claims(children[asin],job=job,category_id=product_type,
+                                              sources=_source_manifest(local_sources,job=job))
+                design_kit={**design_kit,'product_claims':claims}
         specs = task_specs(
-            children[asin], sources_by_child.get(asin, []), inventory=design_kit['output_inventory'], include_optional=include_optional,
+            children[asin], sources_by_child.get(asin, []), inventory=inventory, subject_id=design_kit['style_input']['source_id'],
+            include_optional=include_optional,
+            required_counts=required_role_policy(plugin).counts if not include_optional else None,
         )
         if task_keys is not None:
             specs = [spec for spec in specs if (asin, spec['role']) in task_keys]
         if not specs:
             continue
-        current=current_visual_role_bases(job,plugin,asin,design_kit,child_row=children[asin],sources=sources_by_child.get(asin,[]),
-                                          policy=image_policy,roles={spec['role'] for spec in specs})
-        originals = {f"source_{int(s['source_index']):02d}":s for s in sources_by_child.get(asin,[])}
+
         for spec in specs:
-            executable=design_kit
-            brief=next(b for b in design_kit['image_briefs'] if b['role']==spec['role'])
-            if brief['status']=='ready' and brief['role'] not in current:
-                # Preserve the historical acceptance; only this current execution
-                # projection is pending. Never revoke an unchanged sibling.
-                pending={**brief,'status':'pending','source_sha256':(spec['source'] or {}).get('source_sha256',''),
-                    'error':'Current role content dependencies changed; planner confirmation required','failure_owner':'brief'}
-                executable={**design_kit,'image_briefs':[pending if b['role']==brief['role'] else b for b in design_kit['image_briefs']]}
-            recovered=current.get(brief['role'])
-            task_spec=spec
-            if recovered:
-                historical_specs={r['role']:r for r in task_specs(children[asin],recovered['sources'],
-                    inventory=design_kit['output_inventory'],include_optional=include_optional)}
-                task_spec=historical_specs.get(spec['role'])
-                if task_spec is None or task_spec.get('source') is None:
-                    raise ImageTaskError('Recovered role no longer has its sealed source allocation')
-                brief = recovered.get('execution_brief',brief)
-                executable={**design_kit,'family_art_direction':recovered['art'],'source_references':recovered['sources'],
-                    'product_claims':recovered['claims'],'approved_design_references':recovered['design_references'],
-                    'main_image_policy':recovered['main_policy'],'family_design_id':design_kit['family_design_id'],
-                    'image_briefs':[brief]}
-            rows.append(_form_task(
-                job=job, plugin=plugin, child=children[asin], spec=task_spec,
-                design_kit=executable, image_policy=image_policy,
-                product_type=product_type, prior_rows=prior_rows, originals=originals,
-            ))
+            inputs=dict(job=job,plugin=plugin,child=children[asin],spec=spec,design_kit=design_kit,
+                        image_policy=image_policy,product_type=product_type)
+            task=_form_task(**inputs,prior_rows=prior_rows)
+            rows.append(task)
+            if issued_comparisons is not None and task is prior_rows.get((asin,spec['role'])):
+                issued_comparisons.append(_compare_issued(task,inputs))
     return sorted(rows, key=lambda row: (row["child"], _role_sort_key(row["role"])))
+
+
+def _compare_issued(issued,inputs):
+    """Compare the retained receipt with today's authorized inputs without replacing either."""
+    import hashlib
+    from .image_provider_transport import _panel_bytes
+    from .paths import resolve_job_owned_path
+    job=inputs['job']
+    result={'child':issued['child'],'role':issued['role'],'adopted':False,'status':'unavailable'}
+    def describe(task,prompt):
+        refs=[]
+        for ref in task['generation_references']:
+            view={k:ref[k] for k in ('source_id','sha256','measurement_panel','detail_panel') if k in ref}
+            box=ref.get('measurement_panel') or ref.get('detail_panel')
+            if box:
+                raw=resolve_job_owned_path(job,ref['path']).read_bytes()
+                if hashlib.sha256(raw).hexdigest()!=ref['sha256']:raise ImageTaskError('Crop source bytes changed')
+                view['panel_sha256']=hashlib.sha256(_panel_bytes(raw,box)).hexdigest()
+            refs.append(view)
+        return {'source_sha256':task['source_sha256'],'edit_base_sha256':task['edit_base_sha256'],
+
+                'references':refs,'purpose':task['image_direction'],
+                'measurements':input_revision_id(task['measurement_authority']),
+                'direction':input_revision_id([task['family_art_direction'],task['image_direction']]),
+                'prompt_sha256':hashlib.sha256(prompt.encode()).hexdigest()}
+    try:
+        original=_recorded_task_prompt(job,issued,issued=True)
+        if not original:return {**result,'reason':'Issued prompt unavailable'}
+        proposed=_form_task(**inputs,prior_rows={})
+        if proposed['formation_status']!='ready':return {**result,'reason':proposed['formation_reason']}
+        before=describe(issued,original)
+        after=describe(proposed,compile_task_prompt(task=proposed))
+    except (OSError,ValueError,KeyError,TypeError,ImageTaskError) as exc:
+        return {**result,'reason':type(exc).__name__}
+    changes={k:{'issued':v,'proposed':after[k]} for k,v in before.items() if v!=after[k]}
+    return {**result,'status':'issued_retained' if changes else 'identical','changes':changes}
 
 
 def _form_task(
     *, job: Path, plugin: ProductPlugin, child: dict[str, Any], spec: dict[str, Any],
     design_kit: dict[str, Any], image_policy: dict[str, Any],
-    product_type: str, prior_rows=None, originals=None,
+    product_type: str, prior_rows=None,
 ) -> dict[str, Any]:
     role = str(spec["role"])
     family = role_prefix(role)
-    image_policy=scope_image_policy(image_policy,[family])
+    image_policy={'main_image_policy':image_policy['main_image_policy']} if family=='main' else {}
     source = spec.get("source")
     source_path = str((source or {}).get("source_path") or "")
     source_sha256 = str((source or {}).get("source_sha256") or "")
@@ -441,67 +432,40 @@ def _form_task(
         prior_rows = {(t['child'], t['role']): t for t in read_image_tasks(
             job, task_keys={(base['child'], role)}, missing_ok=True)['tasks']}
     prior = prior_rows.get((base['child'], role))
-    if prior:
-        try:
-            if scope_image_policy(prior['category_image_policy'], [family]) != image_policy:
-                prior = None
-        except RequiredRolePolicyError:
-            prior = None  # An obsolete projection has no authority over a fresh task.
-    reviewed_delivery = False
-    if (prior and prior.get('formation_status') == 'ready' and prior.get('source_sha256') == source_sha256
-            and prior['product_facts'] == task_facts(child,product_type=product_type)
-            and role_art_direction(prior['family_art_direction'], prior['image_direction'], role, main_policy=image_policy['main_image_policy'])
-            == role_art_direction(design_kit['family_art_direction'], prior['image_direction'], role, main_policy=image_policy['main_image_policy'])
-            and _recorded_task_prompt(job, prior, issued=True)):
-        origin=(design_kit.get('planner') or {}).get('role_origins',{}).get(role)
-        reviewed_delivery=bool(role_revision_note(job,role,origin) and _recorded_task_prompt(job,prior,issued='finalized'))
-        if not reviewed_delivery:return prior
-    art_direction = design_kit.get("family_art_direction")
-    if not isinstance(art_direction, dict):
-        return _blocked(base, "visual design kit has no family_art_direction")
-    if not source:
-        return _blocked(
-            base,
-            str(spec.get("reason") or "role evidence is missing"),
-            # A missing role source is deterministic for the current source
-            # inventory.  Mark only this role blocked; it must not be retried
-            # indefinitely or invalidate ready roles in the same child/family.
-            reason_code="source_evidence_missing" if spec.get("evidence_pending") else "",
-        )
-    image_brief = _image_brief(design_kit, source, role)
-    if image_brief.get("status") != "ready":
-        return _blocked(base, str(image_brief.get("error") or "source brief is pending"),
-                        reason_code='source_evidence_missing' if image_brief.get('failure_owner') == 'observation' else '',
-                        failure_owner=image_brief.get('failure_owner', 'brief'))
+    if prior and family=='main' and prior['category_image_policy'].get('main_image_policy') != image_policy['main_image_policy']:
+        prior = None
+
+    if source is None:
+        return _blocked(base,spec.get('reason') or 'Missing source',reason_code='source_evidence_missing',failure_owner='observation')
     try:
-        # Planning (including receipt recovery) owns the printable bindings.
-        from .image_reference_context import edit_regions
-        regions=edit_regions(image_brief)
-        image_direction = image_brief["image_direction"]
-        edit_id = measurement_source(image_direction,design_kit['source_references'])
-        measurement = measurement_authority(role, image_direction, design_kit['source_references'],design_kit['product_claims'],
-                                            original_diagram=(originals or {}).get(edit_id),assessment=image_brief.get('evidence_assessment'))
-        story = (
-            build_display_copy_contract(
-                design_kit['source_references'],
-                image_brief or {},
-                product_claims=design_kit['product_claims'],
-            )
-            if family in {"func", "size"} else {
-                "mode": "none", "title": "", "labels": [], "bindings": [],
-            }
-        )
-        renderable = build_renderable_text_contract(family, measurement, display_copy=story)
-        edit_contract = _edit_contract(role, measurement, image_policy, environment_mode=image_direction["environment_mode"],
-            components=image_direction["presentation"]["components"],
-            reference_completeness=str((source.get('signals') or {}).get('reference_completeness') or ''))
-        from .planning_identity import scoped_design_context
-        edit_contract['design_context_id'] = input_revision_id(scoped_design_context(design_kit.get('design_context', {}),[family],as_recorded=True))
-        references = resolve_edit_references(
-            image_brief, design_kit['source_references'], job=job, child=str(child["asin"]),
-            design_references=design_kit['approved_design_references'], edit_contract=edit_contract,measurements=measurement,reference_regions=regions,
-        )
-        reference = references[0]
+        sid=f"source_{int(source['source_index']):02d}"
+        if source.get('child')!=child['asin'] or design_kit['child']!=child['asin'] or source['role']=='excluded_wrong_variant':
+            raise ImageTaskError('Source does not belong to the current variant')
+        source=dict(source,source_id=sid,observation=source['visual_evidence'])
+        if not has_visible_product_evidence(source['observation']):
+            return _blocked(base,'Current product evidence is unresolved',reason_code='source_evidence_missing',failure_owner='observation')
+        reference=source_reference(source,job=job,child=child['asin'],kind='edit_base')
+        image_direction=local_purpose(source,family)
+        metadata=read_json(job/'job.json') if (job/'job.json').is_file() else {}
+        references=[reference]
+        repeated_captions=set()
+        if family=='func' and image_direction.get('setup'):
+            count=fact_resolutions(child).get('sold_unit_count',{}).get('value')
+            references,repeated_captions=guide_references(reference,source,spec.get('subject_source'),job=job,count=count)
+            if len(references)>1:
+                image_direction['split_subject']=True
+        facts=task_facts(child,product_type=product_type,family=family,purpose=image_direction,metadata=metadata)
+        if repeated_captions:
+            image_direction['cues']=[cue for cue in image_direction['cues'] if cue not in repeated_captions]
+        art_direction=design_kit['family_art_direction']
+        measurement=measurement_authority(role,source,design_kit['product_claims'])
+        if family=='size' and measurement['mode']=='source_image' and not facts.get('measurement scope'):
+            image_direction.update(diagram_context(child,source,measurement))
+        if (prior and prior['formation_status']=='ready' and prior['source_sha256']==source_sha256
+                and prior['product_facts']==facts and prior['family_art_direction']==art_direction
+                and prior['measurement_authority']==measurement
+                and _recorded_task_prompt(job,prior,issued=True)):
+            return prior
         fields = {
             **base,
             "family_design_id": str(design_kit.get("family_design_id") or design_kit.get("input_revision_id") or ""),
@@ -511,120 +475,22 @@ def _form_task(
             "source_path": source["source_path"],
             "source_sha256": source["source_sha256"],
             "generation_references": references,
-            "edit_base_sha256": reference["sha256"],
+            "edit_base_sha256": references[0]["sha256"],
             "reference_mode": f"{family}_source_edit",
-            "product_facts": task_facts(child, product_type=product_type),
+            "product_facts": facts,
             "measurement_authority": measurement,
-            "display_copy_contract": story,
-            "renderable_text_contract": renderable,
+
             "image_direction": image_direction,
-            "edit_contract": edit_contract,
             "execution_profile": execution_profile(family, measurement),
             "formation_status": "ready",
             "formation_reason": "",
         }
         fields["task_fingerprint"] = _task_fingerprint(fields)
-        if reviewed_delivery and fields["task_fingerprint"]==_task_fingerprint(prior):
-            return prior
+
         fields["input_revision_id"] = fields["task_fingerprint"]
     except Exception as exc:
         return _blocked(base, f"{type(exc).__name__}: {exc}")
     return fields
-
-
-def _image_brief(
-    design_kit: dict[str, Any], source: dict[str, Any], role: str,
-) -> dict[str, Any]:
-    sha = str(source.get("source_sha256") or "")
-    matches = [
-        row for row in design_kit.get("image_briefs") or []
-        if isinstance(row, dict)
-        and str(row.get("role") or "") == role
-        and str(row.get("source_sha256") or "") == sha
-    ]
-    if len(matches) == 1:
-        return matches[0]
-    raise ImageTaskError("source brief is missing or duplicated")
-
-
-def _edit_contract(
-    role: str, measurement: dict[str, Any], policy: dict[str, Any],
-    *, environment_mode: str = "", reference_completeness: str = "", components=(),
-) -> dict[str, Any]:
-    family = role.split("_", 1)[0]
-    supplementary = family == "main" and role != family
-    studio = supplementary and environment_mode == "graphic_canvas"
-    label = {"main": "main", "scene": "lifestyle", "func": "function", "size": "size"}[family]
-    create = f"Edit attachment 1 directly into one square Amazon US {label} image."
-    if supplementary:
-        create = "Edit attachment 1 into a supplementary product view at the planned scale and position."
-    if family == 'func':
-        create = "Edit the supplied product photographs into one square Amazon US function image."
-        reference = "ROLE sets the focal view, scale and placement. Each product photograph establishes the physical subject it shows."
-    else:
-        reference = "The first attachment establishes visible product faces and physical contacts. Recompose the shot around that evidence. Use auxiliaries to verify the same child's product."
-    preserve = [
-        "Each sold unit's geometry, spacing between its parts, joins, proportions, operating state, visible finish and optical properties",
-        "Use the evidenced product faces. Do not invent surfaces hidden by graphics, props or the image boundary. "
-        "Keep unevidenced areas outside the depicted product view or covered by redesigned non-product layout or staging, "
-        "without concealing required target-visible product parts, connections or measurement endpoints. "
-        "Normal non-sold staging may cover product parts when the target state allows it, without changing their structure or hiding the demonstrated feature",
-    ]
-    replace: list[str] = []
-    if family == "func":
-        preserve.append(
-            "The demonstrated action, moving part, joint and point of contact"
-        )
-    if family in {'func', 'size'}:
-        preserve.append("Evidenced mounting faces and connections")
-    targets = authorized_staging_targets(policy, role=role, environment_mode=environment_mode)
-    staging = "; ".join(slot['physical_scope'] for key,slot in targets.items()
-                        if family in {'main','scene'} or family=='func' and key in components)
-    from .design_reference_library import PEOPLE_DIRECTION
-    white_main = family == 'main' and policy.get("main_image_policy") == "white_background"
-    if white_main:
-        replace.append("Replace external environment and source graphics with a uniform pure-white canvas; keep the complete sold product unmistakable")
-    elif studio:
-        replace.append("Place the intact product on the planned graphic canvas with the indicated open space. Keep its visible faces and contacts.")
-    elif family == 'scene' and environment_mode == 'designed_environment':
-        replace.append("Build the planned new room around the sold product. Carry over only contacts and fixtures needed to demonstrate its use.")
-    elif family in {'main', 'scene'}:
-        replace.append("Apply the planned setting and arrangement.")
-    elif family == 'size':
-        replace.append('Design declared specification labels and schematic dimension arrows on visible product extents; not calibrated measurements, no rulers, hidden endpoints or pixel-derived values'
-            if measurement.get('annotation_mode')=='declared_diagram' else
-            'Design standalone declared specification text around the unchanged product photo; no dimension arrows, calibrated endpoints, rulers or inferred pixel measurements'
-            if measurement.get('mode')=='product_statement' else
-            'Edit the original product detail. Place any retained annotation at its measured object and span.'
-            if measurement.get('optional_source_marks') else
-            'Redesign dimension labels, lines and typography around the photographed product; retain the measured objects, quantities and physical endpoint associations')
-    if family in {'func','size'}:
-        replace.extend((policy.get('role_visual_direction') or {}).get(family, []))
-    replace.append("remove people and reflected people" if white_main else PEOPLE_DIRECTION)
-    if staging:
-        instruction=("Restyle these visible non-sold areas in the planned palette, changing the objects and arrangement "
-                     "around the unchanged demonstration: " if family=='func' else "Use the planned changes within these editable areas: ")
-        replace.append(instruction + staging)
-    role_rules = [
-        str(value) for value in (policy.get("role_specific_rules") or {}).get(role if studio else family) or []
-        if str(value).strip()
-    ]
-    forbid = [*role_rules, *policy.get('forbidden_additions', [])]
-    return {
-        "create": create,
-        "product_selection": {},
-        "design_context_id": input_revision_id({'policy': policy}),
-        "reference_authority": reference,
-        "preserve": list(dict.fromkeys(str(value).strip() for value in preserve if str(value).strip())),
-        "replace": list(dict.fromkeys(str(value).strip() for value in replace if str(value).strip())),
-        "forbid": list(dict.fromkeys(str(value).strip() for value in forbid if str(value).strip())),
-        "reference_completeness": (
-            "located_measurement_views"
-            if family == 'size' and measurement.get('mode')=='source_image'
-            else 'declared_product_statements' if measurement.get('mode')=='product_statement'
-            else reference_completeness or 'partial_feature_view'
-        ),
-    }
 
 
 def _blocked(base: dict[str, Any], reason: str, *, reason_code: str = "", failure_owner: str = 'brief') -> dict[str, Any]:
@@ -675,8 +541,8 @@ def _task_fingerprint(row: dict[str, Any], *, compiled_prompt=None) -> str:
     if row.get('formation_status') == 'ready':
         projection['compiled_brief'] = compile_task_prompt(task=row) if compiled_prompt is None else compiled_prompt
         projection['product_facts'] = row['product_facts']
-        projection['design_context_id'] = row['edit_contract']['design_context_id']
-        projection['product_selection'] = row['edit_contract']['product_selection']
+        projection['image_policy'] = row['category_image_policy']
+
         projection['generation_references'] = [reference_semantics(ref, execution=True) for ref in row['generation_references']]
         projection['measurements'] = [{key: value for key, value in measurement.items() if key != 'confidence'}
                                       for measurement in row['measurement_authority'].get('measurement_groups', [])]
@@ -686,16 +552,14 @@ def _task_fingerprint(row: dict[str, Any], *, compiled_prompt=None) -> str:
 
 
 def _task_failure(row: dict[str, Any], job: Path) -> dict[str, Any]:
-    from .visual_design_kit import brief_recovery
-    recovery = brief_recovery(job, row['child'], row['role'], row['formation_failure_owner'])
     return {
         "task": {
             "logical_task_id": logical_task_id("brief", child=row["child"], role=row["role"]),
             "input_revision_id": row["input_revision_id"], "child": row["child"], "role": row["role"],
-            **{k:v for k,v in recovery.items() if k != 'task_status'},
+
         },
         "failure_owner": "classify" if row.get('formation_reason_code') == 'source_evidence_missing' else row['formation_failure_owner'],
-        "task_status": recovery['task_status'],
+        "task_status": 'blocked',
         "error": row.get("formation_reason") or "image task blocked",
     }
 

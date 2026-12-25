@@ -82,80 +82,22 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
         ):
             task = routing.apply_role_provider_policy({"role": "scene_01", "role_family": "scene", "job_dir": "job"}, _Plugin())
         self.assertEqual(3, len(task["providers"]))
-        with (
-            patch.object(routing, "_order_by_health", side_effect=lambda _task, providers: providers),
-            patch.object(routing, "_provider_scores", side_effect=lambda _task, providers: {name: 0.0 for name in providers}),
-        ):
-            assigned = routing.assign_provider_pool([task])[0]
-        self.assertLessEqual(len(assigned["providers"]), 2)
-        self.assertEqual(["aicost_gpt_image_2", "apimart"], assigned["child_provider_reserve"])
-        self.assertEqual("fixture_gpt_image_2", assigned["child_provider_primary"])
-        self.assertEqual("", assigned["child_provider_backup"])
-        self.assertNotIn('child_provider_lock', assigned)
-        entries = [SimpleNamespace(name="flare", raw={}), SimpleNamespace(name="sunburst", raw={"role_priority": {"func": 1, "size": 1}})]
-        with patch.object(routing, "image_provider_entries", return_value=entries), patch.object(routing, "_provider_scores", return_value={"flare": 0.0, "sunburst": 0.0}):
-            self.assertEqual(["sunburst", "flare"], routing._order_by_health({"role": "func_02"}, ["flare", "sunburst"]))
-            self.assertEqual(["flare", "sunburst"], routing._order_by_health({"role": "main"}, ["flare", "sunburst"]))
-            self.assertEqual(["flare"], routing._order_by_health({"role": "func"}, ["flare"]))
-        with patch.object(routing, "image_provider_entries", return_value=entries), patch.object(routing, "_provider_scores", return_value={"flare": 0.0, "sunburst": -3.0}):
-            self.assertEqual(["flare", "sunburst"], routing._order_by_health({"role": "size"}, ["flare", "sunburst"]))
-
-        # pool spreads same child roles across free models
-        from core.api_registry import image_provider_resource_group
-        entries = [SimpleNamespace(name=name, raw={"resource_group": "account-a"}) for name in ("model-a", "model-b")]
-        with patch("core.api_registry.image_provider_entries", return_value=entries):
-            self.assertEqual(image_provider_resource_group("model-a"), image_provider_resource_group("model-b"))
-            with patch("core.image_generation.provider_concurrency_limit", return_value=1), patch("core.image_generation._memory_worker_cap", return_value=8), patch("core.image_generation._policy_parallel_cap", return_value=8):
-                self.assertEqual(1, _effective_generation_workers([
-                    {"providers": ["model-a"]}, {"providers": ["model-b"]}], requested_workers=8))
-        tasks = [
-            {"child": "B1", "job_dir": "job", "category_id": "bed_frame", "role": role, "providers": ["a", "b", "c"]}
-            for role in ("main", "scene", "scene_02")
-        ]
-        with (
-            patch.object(routing, "_order_by_health", side_effect=lambda _task, providers: providers),
-            patch.object(routing, "_provider_scores", return_value={"a": 0.0, "b": 0.0, "c": 0.0}),
-            patch.object(routing, "image_provider_physical_identity", return_value={"model": "gpt-image-2"}),
-        ):
-            assigned = routing.assign_provider_pool(tasks)
-        self.assertEqual(["a", "b", "c"], [row["child_provider_primary"] for row in assigned])
-        self.assertTrue(all(len(row["providers"]) <= 2 for row in assigned))
-        with (
-            patch.object(routing, "_order_by_health", side_effect=lambda _task, providers: providers),
-            patch.object(routing, "_provider_scores", return_value={"a": 0.0, "b": 0.0, "c": -2.0}),
-            patch.object(routing, "image_provider_physical_identity", return_value={"model": "gpt-image-2"}),
-        ):
-            assigned = routing.assign_provider_pool(tasks)
-            self.assertEqual(["a", "b", "c"], [row["child_provider_primary"] for row in assigned])
-
-        infographic_tasks = [
-            {
-                "child": "B1", "job_dir": "job", "category_id": "bed_frame", "role": role,
-                "providers": ["aicost_gpt_image_2", "apimart", "dragoncode_gpt_image_2"],
-            }
-            for role in ("func", "func_02", "size")
-        ]
-        with (
-            patch.object(routing, "_order_by_health", side_effect=lambda _task, providers: providers),
-            patch.object(
-                routing, "_provider_scores",
-                side_effect=lambda _task, providers: {name: 0.0 for name in providers},
-            ),
-        ):
-            assigned = routing.assign_provider_pool(infographic_tasks)
-        self.assertEqual(3, len({row["child_provider_primary"] for row in assigned}))
-        self.assertTrue(all('child_provider_lock' not in row for row in assigned))
-        self.assertTrue(all(row["child_provider_role_lane"] == "infographic" for row in assigned))
-        self.assertTrue(all(set(row["providers"] + row["child_provider_reserve"]) == set(infographic_tasks[0]["providers"]) for row in assigned))
-        hosts=[SimpleNamespace(name=n,url='https://'+h+'/v1/images/edits') for n,h in
-               [('primary','one.invalid'),('alias','one.invalid'),('independent','two.invalid')]]
-        with patch.object(routing,'image_provider_entries',return_value=hosts), \
-             patch.object(routing,'_order_by_health',side_effect=lambda task,names:names), \
-             patch.object(routing,'image_provider_fallback_only',side_effect=lambda n:n!='primary'):
-            for role in ('main','scene','func','size'):
-                assignment=routing.assign_provider_pool([{'role':role,'providers':['primary','alias','independent']}])[0]
-                self.assertEqual(['primary','independent'],assignment['providers'])
-
+        entries=[SimpleNamespace(name=n,raw={'role_priority':pref},key_env='account-a',url='https://fixture.invalid')
+                 for n,pref in [('flare',{}),('sunburst',{'func':30,'size':30})]]
+        tasks=[{'role':role,'providers':['flare','sunburst']} for role in ('func_02','main')]
+        with patch.object(routing,'image_provider_entries',return_value=entries), \
+             patch.object(routing,'_provider_scores',return_value={'flare':0,'sunburst':0}) as scores:
+            assigned=routing.assign_provider_pool(tasks)
+            self.assertEqual(['sunburst','flare'],[a['providers'][0] for a in assigned])
+            scores.return_value['sunburst']=-3
+            self.assertEqual(['flare','sunburst'],routing.assign_provider_pool(tasks[:1])[0]['providers'])
+        # Models sharing one lease do not multiply worker capacity.
+        aliases=[SimpleNamespace(name=n,raw={'resource_group':'A'}) for n in ('model-a','model-b')]
+        with patch('core.api_registry.image_provider_entries',return_value=aliases), \
+             patch('core.image_generation.provider_concurrency_limit',return_value=1), \
+             patch('core.image_generation._memory_worker_cap',return_value=8), \
+             patch('core.image_generation._policy_parallel_cap',return_value=8):
+            self.assertEqual(1,_effective_generation_workers([{'providers':[n.name]} for n in aliases],8))
 
     def test_auto_generation_admits_three_child_lanes_across_three_providers(self) -> None:
         from core import image_provider_common as common
@@ -245,8 +187,6 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
         tasks = [
             {
                 "child": f"B{i}",
-                "child_provider_lane": f"lane-{i}",
-                "child_provider_primary": provider,
                 "providers": [provider, "backup"],
                 "role": "main",
             }
@@ -260,7 +200,7 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
         self.assertEqual(3, len(selected))
         self.assertEqual([], deferred)
         self.assertEqual({"B1", "B2", "B3"}, {row["child"] for row in selected})
-        self.assertEqual({"a", "b", "c"}, {row["child_provider_primary"] for row in selected})
+        self.assertEqual({"a", "b", "c"}, {row["providers"][0] for row in selected})
 
         refilled = threading.Event()
         overlap = []
@@ -303,7 +243,7 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
                 self.assertEqual((cap,0),(len(completed),len(failures)))
 
         tasks = [
-            {"child": f"B{i}", "child_provider_primary": provider, "providers": [provider]}
+            {"child": f"B{i}", "providers": [provider]}
             for i, provider in enumerate(("a", "b", "c"), start=1)
         ]
         with (
@@ -315,46 +255,6 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
         ):
             self.assertEqual(3, _effective_generation_workers(tasks, requested_workers=0))
 
-        providers = [
-            "highwayapi_gpt_image_2", "apimart", "qc_yc_fixed", "cxk_fixed",
-            "fixture_gpt_image_2", "aicost_gpt_image_2", "dragoncode",
-        ]
-        with patch.object(
-            routing,
-            "_provider_scores",
-            return_value={name: (10.0 if name == "highwayapi_gpt_image_2" else 0.0) for name in providers},
-        ):
-            ordered = routing._order_by_health({"job_dir": "job"}, providers)
-        self.assertEqual(
-            ["highwayapi_gpt_image_2", "apimart", "qc_yc_fixed", "cxk_fixed", "fixture_gpt_image_2"],
-            ordered[:5],
-        )
-        self.assertEqual(["aicost_gpt_image_2", "dragoncode"], ordered[5:])
-        tasks = [
-            {
-                "child": f"B{i}",
-                "child_provider_lane_key": f"bed_frame:job:B{i}",
-                "job_dir": "job",
-                "category_id": "bed_frame",
-                "role": "scene",
-                "providers": ["aicost_gpt_image_2", "qc_yc_fixed", "cxk_fixed", "lz_token_gpt_image_2"],
-            }
-            for i in range(8)
-        ]
-        with (
-            patch.object(routing, "_order_by_health", side_effect=lambda _task, providers: providers),
-            patch.object(
-                routing,
-                "_provider_scores",
-                side_effect=lambda _task, providers: {
-                    name: float(len(providers) - index) for index, name in enumerate(providers)
-                },
-            ),
-        ):
-            assigned = routing.assign_provider_pool(tasks)
-        self.assertGreater(len({row["child_provider_primary"] for row in assigned}), 1)
-        self.assertTrue(all(row["providers"][:1] for row in assigned))
-
     def test_busy_primary_uses_assigned_backup_before_batch_requeue(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "candidate.png"
@@ -365,7 +265,7 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
             receipt.with_suffix('.bin').write_bytes(native_bytes())
             task = {
                 "job_dir": tmp, "output_path": str(output), "prompt": "prompt",
-                "providers": ["a", "b"], "child_provider_reserve": ["c", "d"],
+                "providers": ["a", "b", "c", "d"],
                 "execution_profile": "reference_edit_soft_lock", "child": "B1", "role": "scene",
                 "logical_task_id": "generate:B1:scene", "provider_attempts": {},
                 "task_fingerprint": "fixture-task", "generation_references": [],
@@ -382,7 +282,7 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
                 patch("core.image_generation_executor.provider_runtime_circuit_key", side_effect=lambda name: f"provider:{name}"),
                 patch("core.image_generation_executor.assert_provider_allowed"),
                  patch(
-                     "core.image_generation_executor.generate_with_provider_retries",
+                     "core.image_generation_executor.send_provider_request",
                      side_effect=[ProviderQueueUnavailable("a", "local lane busy"), receipt],
                  ) as generate,
                  patch("core.image_generation_executor._record_generation_progress"),
@@ -418,7 +318,7 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
             source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
             task = {
                 "job_dir": str(job), "output_path": str(output), "prompt": "prompt",
-                "providers": ["unsupported", "a"], "child_provider_reserve": [],
+                "providers": ["unsupported", "a"],
                 "execution_profile": "reference_edit_soft_lock", "child": "B1", "role": "func",
                 "logical_task_id": "generate:B1:func", "provider_attempts": {}, "edit_base_sha256": source_sha,
                 "task_fingerprint": "fixture-task",
@@ -435,15 +335,11 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
                 patch("core.image_generation_executor.provider_runtime_circuit_key", return_value="provider:a"),
                 patch("core.image_generation_executor.assert_provider_allowed"),
                 patch("core.image_generation_executor.image_provider_supports_multiple_references", side_effect=lambda name, count: name == "a" and count == 2),
-                patch("core.image_generation_executor.generate_with_provider_retries", return_value=receipt) as generate,
+                patch("core.image_generation_executor.send_provider_request", return_value=receipt) as generate,
                 patch("core.image_generation_executor._record_generation_progress"),
                 patch("core.image_generation_executor._record_provider_event_audit_only"),
             ):
                 generate_one(task, plugin=_Plugin())
-            from core.image_reference_context import reference_prompt
-            text = reference_prompt(task['generation_references'], design_transfer=[])
-            self.assertIn('Attachment 2: product_evidence', text)
-            self.assertNotIn('Attachment 3',text)
             from core import image_provider_transport as transport
             audit = {}
             spec = transport.ImageProviderSpec(name="a", display="a", url="https://invalid.example", api_type="openai_images_edit",
@@ -491,16 +387,18 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
     def test_failed_primary_uses_fallback_and_unknown_resends_are_durable(self) -> None:
         from core.image_response import begin_response, submit_response, save_response, response_directory, response_submission_metrics, resolve_response
         from core.io import read_json
-        for unknown, failures in ((False, 1), (True, 1)):
+        for unknown, failures, retries in ((False,1,None),(True,1,None),(True,1,1),(True,3,3),(True,4,3),(False,2,1)):
             with self.subTest(unknown=unknown, failures=failures), tempfile.TemporaryDirectory() as tmp:
                 source = Path(tmp) / "source.png"
                 from tests.image_boundary_fixture import native_bytes
                 source.write_bytes(native_bytes())
                 task = {"job_dir": tmp, "output_path": str(Path(tmp)/'candidate.png'), "prompt": "prompt",
-                    "providers": ["primary", "fallback-a"], "child_provider_reserve": ["other-primary", "fallback-b"],
+                    "providers": ["primary", "other-primary", "fallback-a", "fallback-b"],
                     "execution_profile": "reference_edit_soft_lock", "child": "B1", "role": "func",
                     "logical_task_id": "generate:B1:func", "provider_attempts": {},
                     "task_fingerprint": "fixture-task", "generation_references": []}
+                if retries:
+                    (Path(tmp)/'job.json').write_text(json.dumps({'image_generation_retries':retries}))
                 calls = []
                 def request(**kwargs):
                     name, audit = kwargs['provider_name'], kwargs['request_audit']
@@ -509,14 +407,16 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
                     submit_response(receipt, audit)
                     if len(calls) <= failures:
                         if unknown:
-                            raise ProviderTransportError(name, 'HTTP 524: remote outcome unknown', ambiguous=True)
+                            from core.image_response import record_image_timeout
+                            record_image_timeout(receipt)
+                            raise ProviderTransportError(name,'gateway timeout',ambiguous=True,status='timeout_failure')
                         from core.image_response import finish_response
                         finish_response(receipt, 'known_failure')
                         raise ProviderContentError(name, 'invalid content')
                     save_response(receipt, source.read_bytes(), audit)
                     return receipt
                 with (
-                    patch('core.image_generation_executor.image_provider_fallback_only', side_effect=lambda name: name.startswith('fallback')),
+                    patch('core.image_provider_routing.image_provider_fallback_only', side_effect=lambda name: name.startswith('fallback')),
                     patch('core.api_registry.image_provider_physical_identity', side_effect=lambda name: {
                         'url': ('https://backup.invalid/v1' if name == 'fallback-b' else 'https://primary.invalid/v1'),
                         'key_env': 'ALTERNATE' if name in {'fallback-b', 'other-primary'} else 'PRIMARY',
@@ -529,32 +429,47 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
                     patch('core.image_generation_executor.assert_imagegen_prompt_preflight'),
                     patch('core.image_generation_executor.provider_run_circuit_open', return_value=False),
                     patch('core.image_generation_executor.assert_provider_allowed'),
-                    patch('core.image_generation_executor.generate_with_provider_retries', side_effect=request),
+                    patch('core.image_generation_executor.send_provider_request', side_effect=request),
                     patch('core.image_generation_executor._record_generation_progress'),
                     patch('core.image_generation_executor._record_provider_event_audit_only'),
                 ):
-                    if unknown:
+                    if retries and failures>retries:
+                        from core.image_provider_common import ReceiptDispositionRequired
+                        for _ in range(2):
+                            with self.assertRaises((ProviderTransportError,ReceiptDispositionRequired,ProviderContentError)):
+                                generate_one(dict(task),plugin=_Plugin())
+                        self.assertEqual(1+retries,len(calls))
+                        self.assertEqual(1+retries,response_submission_metrics(Path(tmp))['image_provider_submission_count'])
+                        continue
+                    if unknown and not retries:
                         with self.assertRaises(ProviderTransportError):generate_one(task, plugin=_Plugin())
                         with self.assertRaises(ProviderTransportError):generate_one({**task, 'request_outcome': ''}, plugin=_Plugin())
                         self.assertEqual(1, len(calls))
                         receipt=next(response_directory(task).glob('*.json'))
                         resolve_response(Path(tmp),str(receipt),action='approve_one_resend',reason='One explicit fixture replacement')
                     result = generate_one(task, plugin=_Plugin())
-                    self.assertEqual('fallback-a' if unknown else 'fallback-b', result['provider'])
+                    self.assertEqual('fallback-b',calls[1])
+                    self.assertEqual(failures+1,len(calls))
+                    self.assertEqual(calls[-1],result['provider'])
                     self.assertEqual(task['logical_task_id'], result['logical_task_id'])
                     self.assertNotIn('request_outcome', result)
                     count = len(calls)
                     self.assertEqual(count, response_submission_metrics(Path(tmp))['image_provider_submission_count'])
-                    generate_one(task, plugin=_Plugin())  # Saved paid response: no resend.
+                    if unknown and retries:
+                        prior=next(p for p in response_directory(task).glob('*.json') if read_json(p)['provider']=='primary')
+                        save_response(prior, source.read_bytes(), read_json(prior)['request_audit'])
+                        self.assertTrue(prior.with_suffix('.bin').is_file())
+                    recovered=generate_one(task, plugin=_Plugin())
+                    self.assertEqual(result['raw_response_path'], recovered['raw_response_path'])
                     self.assertEqual(count, len(calls))
                     self.assertEqual(count, response_submission_metrics(Path(tmp))['image_provider_submission_count'])
                 self.assertEqual('primary', calls[0])
-                self.assertTrue(all(name.startswith('fallback') for name in calls[1:]))
+                self.assertEqual(len(calls), len(set(calls)))
                 receipts = [read_json(p) for p in response_directory(task).glob('*.json')]
                 self.assertEqual(len(calls), response_submission_metrics(Path(tmp))['image_provider_submission_count'])
                 self.assertEqual(1, len({r['request_audit']['logical_task_id'] for r in receipts}))
                 self.assertEqual(1, sum(r['status'] == 'received' for r in receipts))
-                self.assertEqual(1 if unknown else 0,
+                self.assertEqual(failures if unknown else 0,
                     sum(r.get('resolution', {}).get('action') == 'approve_one_resend' for r in receipts))
 
     def test_moderation_rejection_does_not_poison_physical_provider_circuit(self) -> None:
@@ -572,8 +487,14 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
         self.assertIsInstance(normalized, ProviderConfigurationError)
         self.assertEqual("configuration", provider_failure_class(normalized))
 
-        from core.image_provider_transport import _raise_image_rejection
-        from core.image_provider_common import ProviderTransportError
+        from core.image_provider_transport import _raise_image_rejection, _canonical_image_edit_request, ImageProviderSpec
+        from core.image_provider_common import ProviderTransportError, ProviderRequestError
+        for model,background in [('gpt-image-2-4k',''),('gpt-image-2','auto')]:
+            spec=ImageProviderSpec('a','a','','','',model=model,output_contract='square',request_size='1:1')
+            self.assertEqual(background,_canonical_image_edit_request(spec=spec,prompt='p').background)
+        with self.assertRaises(ProviderRequestError) as rejected:
+            _raise_image_rejection('a','{"error":{"code":"invalid_request","message":"gpt-image-2-4k does not support background"}}',400)
+        self.assertEqual('request',provider_failure_class(rejected.exception))
         with self.assertRaises(ProviderTransportError) as busy:
             _raise_image_rejection('qc_yc_fixed', '{"error":{"code":"image_account_selection_timeout","type":"invalid_request_error"}}', 400)
         self.assertEqual('transient', provider_failure_class(busy.exception))
@@ -639,7 +560,7 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
         self.assertTrue(str(captured["output_path"]).endswith(".candidate1.png"))
         self.assertTrue(captured["revision_prompt_exists"])
         self.assertIn("human revision", captured["revision_prompt_text"])
-        self.assertIn("Requested change: human revision", captured["revision_prompt_text"])
+        self.assertIn("Requested revision: human revision", captured["revision_prompt_text"])
         self.assertEqual(task["generation_references"],captured["generation_references"])
         self.assertNotIn("SOURCE EDIT REPLACEMENT REQUEST",captured["revision_prompt_text"])
         self.assertEqual(captured["request_prompt_fingerprint"], captured["revision_prompt_sha"])
@@ -654,8 +575,7 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
             def assign_alternate(rows: list[dict]) -> list[dict]:
                 return [{
                     **rows[0],
-                    "providers": ["old-provider", "new-provider"],
-                    "child_provider_reserve": ["reserve-provider"],
+                    "providers": ["new-provider","old-provider","reserve-provider"],
                 }]
 
             def capture_alternate(rows: list[dict], **_kwargs: object) -> tuple[list[dict], list[dict]]:
@@ -686,16 +606,12 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
                     job_dir=tmp, plugin=_Plugin(), child="B1", role="main",
                     reason="declared new edit revision",
                 )
-        self.assertEqual(["old-provider", "new-provider"], alternate["providers"])
-        self.assertEqual(["reserve-provider"], alternate["child_provider_reserve"])
+        self.assertEqual(["old-provider", "new-provider", "reserve-provider"],alternate["providers"])
         self.assertEqual("b" * 64, alternate["edit_base_sha256"])
         self.assertEqual(task["source_sha256"], alternate["source_sha256"])
         self.assertEqual(["edit_base", "product_evidence"], [ref["kind"] for ref in alternate["generation_references"]])
-        self.assertIn("Repair the selected candidate", alternate["prompt"])
-        self.assertNotIn("-> canvas", alternate["prompt"])
-        self.assertNotIn("Canvas positions", alternate["prompt"])
-        self.assertNotIn("no style authority", alternate["prompt"])
-        self.assertIn("Selected candidate: retain its design", alternate["prompt"])
+        self.assertIn("Repair attachment 1",alternate["prompt"])
+        self.assertIn("Attachment 2 is the original",alternate["prompt"])
         from core.image_prompt_compiler import compile_task_prompt
         for role in ("func", "size"):
             target = current_image_task(role)
@@ -703,39 +619,14 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
             prompt = compile_task_prompt(task=target, targeted_edit=True)
             self.assertNotIn("-> canvas", prompt)
             self.assertNotIn("Creative treatment:", prompt)
-            self.assertIn("text_color = #303634", prompt)
-            self.assertIn("Preserve:", prompt)
-            if role == "func":
-                self.assertIn("Adjustable Shelf", prompt)
-        from core.image_task_inputs import role_art_direction
-        photography = {'lighting': 'soft_daylight', 'exposure': 'balanced'}
-        for role, environment, policy, canvas in (
-            ('main', 'designed_environment', 'white_background', True),
-            ('func', 'graphic_canvas', '', True),
-            ('main', 'designed_environment', 'product_first_lifestyle', False),
-            ('scene', 'designed_environment', '', False),
-        ):
-            target = current_image_task(role)
-            target['category_image_policy']['main_image_policy'] = policy
-            target['image_direction']['environment_mode'] = environment
-            target['family_art_direction']['photography_direction'] = photography
-            required = role_art_direction(target['family_art_direction'], target['image_direction'], role,
-                main_policy=policy)['photography_direction']
-            prompt = compile_task_prompt(task=target)
-            self.assertTrue(all(f'{key} = {value}' in prompt for key, value in required.items()))
-            if canvas:
-                self.assertEqual({'lighting': 'source', 'exposure': 'source'}, required)
-                self.assertIn("edit-base light direction, exposure, clarity", prompt)
-                self.assertIn('source-visible material detail', prompt)
-            else:
-                self.assertEqual(photography, required)
-                self.assertIn('lighting = soft_daylight', prompt)
+            self.assertIn("Preserve existing text",prompt)
+            self.assertNotIn("US English",prompt.split("[TEXT]")[1])
 
     def test_configuration_failure_opens_run_circuit(self) -> None:
         error = ProviderConfigurationError("bad", "401")
         with patch.object(routing, "_generate_with_provider_deadline", side_effect=error):
             with self.assertRaises(ProviderConfigurationError):
-                routing.generate_with_provider_retries(provider_name="bad", image_input_paths=[], prompt="x")
+                routing.send_provider_request(provider_name="bad", image_input_paths=[], prompt="x")
         self.assertTrue(provider_run_circuit_open(routing.provider_runtime_circuit_key("bad")))
         self.assertEqual("retryable", _generation_failure_status(error))
         reset_provider_run_circuits()
@@ -753,7 +644,7 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
             patch.object(routing, "_generate_with_provider_deadline") as request,
         ):
             with self.assertRaisesRegex(ProviderConfigurationError, "waited for a concurrency slot"):
-                routing.generate_with_provider_retries(provider_name="bad", image_input_paths=[], prompt="x")
+                routing.send_provider_request(provider_name="bad", image_input_paths=[], prompt="x")
         request.assert_not_called()
 
         # configuration cooldown expires when credential revision changes
@@ -814,11 +705,16 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
             }})
             with patch("core.model_call_health.model_call_health_ledger_path", return_value=path):
                 self.assertFalse(model_provider_cooldown_active(scope="image_generation", provider="p", model="image"))
+                for status in ('request_failure', 'auth_failure', 'model_not_found'):
+                    write_json(path, {'entries': {'visual_planning|p|plan': {
+                        'last_status':status, 'last_updated':updated}}})
+                    self.assertEqual(status!='request_failure',
+                        model_provider_cooldown_active(scope='visual_planning',provider='p',model='plan'))
 
-    def test_timeout_ends_provider_attempts_and_opens_run_circuit(self) -> None:
+    def test_each_call_sends_once_and_two_failures_open_run_circuit(self) -> None:
         with patch.object(routing, "_generate_with_provider_deadline") as transport:
             with self.assertRaisesRegex(ImageGenerationError, "deadline expired"):
-                routing.generate_with_provider_retries(provider_name="budget-test", image_input_paths=[], prompt="x", total_timeout_seconds=0)
+                routing.send_provider_request(provider_name="budget-test", image_input_paths=[], prompt="x", total_timeout_seconds=0)
             transport.assert_not_called()
             self.assertFalse(provider_run_circuit_open(routing.provider_runtime_circuit_key("budget-test")))
         with (
@@ -826,7 +722,7 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
             patch.object(routing, "provider_concurrency_slot") as slot,
             patch.object(routing, "_generate_with_provider_deadline", return_value=b"image") as transport,
         ):
-            routing.generate_with_provider_retries(provider_name="budget-test", image_input_paths=[], prompt="x", total_timeout_seconds=60)
+            routing.send_provider_request(provider_name="budget-test", image_input_paths=[], prompt="x", total_timeout_seconds=60)
             self.assertLessEqual(transport.call_args.kwargs["timeout_seconds"], 60)
             self.assertLessEqual(slot.call_args.kwargs["deadline"], 105)
         with tempfile.TemporaryDirectory() as tmp:
@@ -848,18 +744,18 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
                 )
 
             with (
-                patch.object(routing, "provider_attempts", return_value=2),
-                patch.object(routing, "provider_retry_delay_seconds", return_value=0),
                 patch.object(routing, "provider_timeout_seconds", return_value=30),
                 patch.object(routing, "provider_concurrency_slot") as slot,
                 patch.object(routing, "_generate_with_provider_deadline", side_effect=ProviderTransportError("p", "timeout", status="timeout_failure")) as call,
             ):
                 slot.return_value.__enter__.return_value = None
-                with self.assertRaises(ProviderTransportError):
-                    routing.generate_with_provider_retries(
-                        provider_name="p", image_input_paths=[], prompt="x",
-                        total_timeout_seconds=30, attempt_observer=observe,
-                    )
+                for invocation in (1,2):
+                    with self.assertRaises(ProviderTransportError):
+                        routing.send_provider_request(
+                            provider_name="p", image_input_paths=[], prompt="x",
+                            total_timeout_seconds=30, attempt_observer=observe,
+                        )
+                    self.assertEqual(invocation,call.call_count)
             self.assertEqual(["started", "timeout_failure", "started", "timeout_failure"], statuses)
             self.assertEqual(2, call.call_count)
             self.assertTrue(provider_run_circuit_open(routing.provider_runtime_circuit_key("p")))
@@ -959,7 +855,7 @@ class ProviderRuntimeV1Tests(unittest.TestCase):
         self.assertEqual("review", _generation_failure_status(unknown))
         with patch.object(routing, "_generate_with_provider_deadline", side_effect=unknown) as transport:
             with self.assertRaises(ProviderTransportError):
-                routing.generate_with_provider_retries(provider_name="p", image_input_paths=[], prompt="x")
+                routing.send_provider_request(provider_name="p", image_input_paths=[], prompt="x")
         self.assertEqual(1, transport.call_count)
         with patch("core.image_generation.generate_one", return_value=task):
             with self.assertRaisesRegex(OSError, "state write"):

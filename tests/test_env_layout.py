@@ -5,26 +5,26 @@ import unittest
 from core import env_layout
 
 
-def _spawn_image_admission(receipt_name, mutate, queue):
+def _spawn_image_admission(receipts, queue):
     """Actual Windows child, frozen env, image transport and original admission."""
     import io, os
-    from pathlib import Path
     from unittest.mock import patch
     from PIL import Image
     from core.io import read_json
     from core.image_response import submit_response
     from core.image_provider_transport import _generate_with_openai_images_edit
-    path=Path(receipt_name);record=read_json(path)
-    audit={**record['request_audit'],'attempt_id':path.stem,'receipt_path':str(path)}
-    if mutate:os.environ['AUDIT_NONEMPTY']='changed'
     buffer=io.BytesIO();Image.new('RGB',(16,16),'white').save(buffer,format='PNG')
-    with patch('urllib.request.urlopen',side_effect=RuntimeError('Synthetic transport boundary')) as network:
-        try:
-            _generate_with_openai_images_edit(provider_name='spawn_fixture', image_inputs=[buffer.getvalue()],
-                prompt='Synthetic image edit',request_audit=audit,request_observer=lambda value:submit_response(path,value))
-        except Exception as exc:
-            queue.put({'calls':network.call_count,'reason':getattr(exc,'reason_code',''),
-                       'admission':bool(audit.get('admission_id')),'error':f'{type(exc).__name__}: {exc}'})
+    for mutate,path in enumerate(receipts):
+        record=read_json(path)
+        audit={**record['request_audit'],'attempt_id':path.stem,'receipt_path':str(path)}
+        if mutate:os.environ['AUDIT_NONEMPTY']='changed'
+        with patch('urllib.request.urlopen',side_effect=RuntimeError('Synthetic transport boundary')) as network:
+            try:
+                _generate_with_openai_images_edit(provider_name='spawn_fixture', image_inputs=[buffer.getvalue()],
+                    prompt='Synthetic image edit',request_audit=audit,request_observer=lambda value:submit_response(path,value))
+            except Exception as exc:
+                queue.put({'calls':network.call_count,'reason':getattr(exc,'reason_code',''),
+                           'admission':bool(audit.get('admission_id')),'error':f'{type(exc).__name__}: {exc}'})
 
 
 def _verify_spawn_admission(test):
@@ -41,9 +41,9 @@ def _verify_spawn_admission(test):
     test.assertFalse(path.exists(),'Never replace a production ledger')
     ledger=BatchLedger(path)
     with tempfile.TemporaryDirectory() as tmp:
-        job=Path(tmp);config=job/'test.env';config.write_text('AUDIT_EMPTY=\nAUDIT_NONEMPTY=original\n')
+        job=Path(tmp);config=job/'test.env';config.write_text('AUDIT_EMPTY=\nAUDIT_NONEMPTY=original\nCXK_FIXED_API_KEY=synthetic\n')
         registry={'providers':[{'name':'spawn_fixture','family':'image_generation','scope':'image_generation',
-            'api_type':'openai_images_edit','base_url':'https://fixture.invalid/v1','api_key':'synthetic',
+            'api_type':'openai_images_edit','base_url':'https://fixture.invalid/v1','key_env':'CXK_FIXED_API_KEY',
             'model':'gpt-image-2','allowed_roles':['main','scene','func','size'],'prompt_max_chars':30000,
             'capabilities':['image_edit','reference_image','square_output'],
             'protocol_profile':{'request_size':'1024x1024','output_contract':'square'}}]}
@@ -54,18 +54,23 @@ def _verify_spawn_admission(test):
             with patch.dict(os.environ,FACTORY_BATCH_DB=str(path),FACTORY_BATCH_JOB=row['id'],
                             FACTORY_BATCH_LEASE=row['lease'],AMAZON_FACTORY_API_REGISTRY=json.dumps(registry)):
                 with frozen_execution_environment(config):
+                    receipts=[]
                     for mutate in (False,True):
                         binding=('b' if mutate else 'a')*64
                         receipt=begin_response(job/'reports/image_responses'/binding,provider='spawn_fixture',
                             audit={'response_binding':binding,'logical_task_id':'generate:B000000001:'+str(mutate)})
-                        context=multiprocessing.get_context('spawn');queue=context.Queue()
-                        child=context.Process(target=_spawn_image_admission,args=(str(receipt),mutate,queue))
-                        child.start();child.join(15)
-                        if child.is_alive():child.terminate();child.join();test.fail('Admission child stalled')
-                        test.assertEqual(0,child.exitcode);result=queue.get(timeout=2);queue.close();queue.join_thread()
+                        receipts.append(receipt)
+                    context=multiprocessing.get_context('spawn');queue=context.Queue()
+                    child=context.Process(target=_spawn_image_admission,args=(receipts,queue))
+                    child.start();child.join(15)
+                    if child.is_alive():child.terminate();child.join();test.fail('Admission child stalled')
+                    test.assertEqual(0,child.exitcode)
+                    for mutate in (False,True):
+                        result=queue.get(timeout=2)
                         test.assertEqual(0 if mutate else 1,result['calls'],result)
                         test.assertEqual('configuration_failure' if mutate else '',result['reason'],result)
                         test.assertEqual(not mutate,result['admission'],result)
+                    queue.close();queue.join_thread()
                 test.assertEqual(1,ledger.cost()['admitted_requests'])
         finally:
             path.unlink(missing_ok=True)
@@ -87,6 +92,7 @@ class EnvLayoutTests(unittest.TestCase):
                 "R2_BUCKET=my-bucket",
                 "IMAGE_PUBLISH_STORAGE=oci_par",
                 "OCI_PAR_UPLOAD_URL=https://fixture.invalid/secret",
+                "AMAZON_FACTORY_PYTHON=stale",
                 "UNKNOWN_KEEP=value",
                 "VIP123_API_KEY=retired",
                 "AMAZON_FACTORY_STRICT_OCR=0",
@@ -94,6 +100,7 @@ class EnvLayoutTests(unittest.TestCase):
         )
 
         normalized = env_layout.normalize_env_text(raw)
+        self.assertNotIn("AMAZON_FACTORY_PYTHON", normalized)
 
         self.assertIn("HOLDAI_API_KEY=secret-holdai", normalized)
         self.assertIn("YUNWU_API_KEY=secret-yunwu", normalized)

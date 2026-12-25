@@ -476,8 +476,7 @@ def _download(url: str, out_no_ext: Path, *, job_path: Path, deadline_monotonic:
                 _validate_image_bytes(existing.read_bytes(), url)
                 return existing
             except RuntimeError:
-                existing.unlink(missing_ok=True)
-                _download_url_marker(existing).unlink(missing_ok=True)
+                continue
     attempts = _download_retry_attempts()
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
@@ -554,15 +553,15 @@ def _download_once(url: str, out_no_ext: Path, *, deadline_monotonic: float | No
     # only introduce a race with Windows path metadata; it adds no safety.
     out = out_no_ext.with_suffix(_extension_for(url, content_type))
     out.parent.mkdir(parents=True, exist_ok=True)
-    for existing in _existing_download_candidates(out_no_ext):
-        if existing != out:
-            existing.unlink(missing_ok=True)
-            _download_url_marker(existing).unlink(missing_ok=True)
     write_bytes_atomic(out, data)
     write_bytes_atomic(
         _download_url_marker(out),
         (url if url==retrieved else url+"\n"+retrieved).encode("utf-8"),
     )
+    for existing in _existing_download_candidates(out_no_ext):
+        if existing != out:
+            existing.unlink(missing_ok=True)
+            _download_url_marker(existing).unlink(missing_ok=True)
     return out
 
 

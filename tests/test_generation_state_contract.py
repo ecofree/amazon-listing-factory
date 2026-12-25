@@ -169,10 +169,9 @@ class GenerationStateContractTests(unittest.TestCase):
                 from core.image_prompt_compiler import compile_task_prompt
                 equivalent={**current_image_task(role='main'),**deepcopy(task),'formation_status':'ready'}
                 equivalent['generation_references']=equivalent['generation_references'][:1]
-                equivalent['edit_contract']['create'] += ' Keep these selected instances from attachment 1 (source coordinates): [{"object_id":"frame","crop":{"top":0,"left":0,"bottom":1,"right":1}}]'
                 original_prompt=prompt_path.read_bytes()
                 canonical=compile_task_prompt(task=equivalent)
-                saved=canonical.replace('"bottom":1,"left":0,"right":1,"top":0','"top":0,"left":0,"bottom":1,"right":1')
+                saved=canonical
                 prompt_path.write_text(saved,encoding='utf-8')
                 saved_manifest={**manifest,'request_prompt_fingerprint':file_sha256(prompt_path),
                     'generation_references':deepcopy(equivalent['generation_references'])}
@@ -186,7 +185,7 @@ class GenerationStateContractTests(unittest.TestCase):
                 self.assertEqual(candidate_sha,candidate_by_sha(job,equivalent,candidate_sha)['candidate_sha256'])
                 self.assertEqual(before,manifest_path.read_bytes())
                 self.assertEqual(saved,prompt_path.read_text(encoding='utf-8'))
-                changed=deepcopy(equivalent);changed['edit_contract']['create']+=' Different authorized scene.'
+                changed=deepcopy(equivalent);changed['family_art_direction']['style']+=' Different authorized scene.'
                 with self.assertRaisesRegex(CandidateStateError,'Stored candidate'):current_candidate(job,changed)
                 prompt_path.write_bytes(original_prompt);write_json(manifest_path,manifest)
                 from tests.current_image_recovery_fixture import verify_exact_candidate_finalization
@@ -333,14 +332,13 @@ class GenerationStateContractTests(unittest.TestCase):
                 stack.enter_context(patch.dict('os.environ', {'AMAZON_FACTORY_IMAGEGEN_MODE': ''}))
                 stack.enter_context(patch.object(executor, 'generation_reference_primary_path', return_value=source))
                 stack.enter_context(patch.object(executor, 'generation_reference_sources', return_value=refs))
-                stack.enter_context(patch.object(executor, 'image_provider_fallback_only', side_effect=lambda name: name.startswith('backup')))
                 stack.enter_context(patch.object(executor, 'provider_runtime_circuit_key', side_effect=lambda name: name))
                 stack.enter_context(patch.object(executor, 'provider_run_circuit_open', side_effect=lambda name: name in closed))
                 stack.enter_context(patch.object(executor, 'open_provider_run_circuit', side_effect=lambda name, **kw: closed.add(name)))
                 for name in ('reserve_image', 'release_image', 'assert_imagegen_prompt_preflight', 'assert_provider_allowed',
                              '_record_generation_progress', '_record_provider_event_audit_only', 'record_provider_transport_attempt_event'):
                     stack.enter_context(patch.object(executor, name))
-                generated = stack.enter_context(patch.object(executor, 'generate_with_provider_retries', side_effect=remote))
+                generated = stack.enter_context(patch.object(executor, 'send_provider_request', side_effect=remote))
                 if scenario in {'unknown', 'contract', 'candidate_commit'}:
                     with self.assertRaises((ProviderTransportError, PromptCompileError, CandidateCommitError)):
                         executor.generate_one(task, plugin=_Plugin())

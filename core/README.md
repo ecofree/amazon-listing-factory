@@ -5,7 +5,7 @@ immutable, fingerprinted artifacts in one direction:
 
 ```text
 ProductFamilyV3 -> CopyV1 -> DownloadManifestV2 -> FinalSourceIntentV2
--> VisualDesignKitV21 -> ImageTaskV13 -> ImagePromptV2 -> bounded paid response
+-> VisualDesignKitV22 -> ImageTaskV13 -> ImagePromptV2 -> bounded paid response
 -> native integrity -> CandidateManifestV9 -> local image delivery -> ReleaseManifestV7 -> publish -> template
 ```
 
@@ -20,12 +20,9 @@ Each stage has one authority:
 - `asset_manager`: validated, job-relative DownloadManifestV2.
 - `final_source_intents`: final per-source intent plus child-level size arbitration; main uses the reliable observed appearance reference, not a fixed source index.
 - `required_role_policy`: required image roles used by every downstream gate.
-- `visual_design_kit`: the single child visual-plan owner, using the locally classified originals.
-- `planning_contract`: work-wire v3 schemas and shared proposal/local-execution/confirmation capabilities; supplied field/ID catalogs and atomic field updates. Kit V20 content identity is unchanged.
-- `planning_identity`: role-content-v2 dependencies include explicit source corrections, effective brand/policy design context, separate repair context and stable grant scope. Historical output reuse requires matching current source semantics and an exact saved candidate; matching image bytes alone is insufficient.
-- `planning_journal`: per-request submission accounting, atomic pending-action admission and explicit saved-proposal adoption for the existing planner, never a scheduler. Diagnostics use the admission scope predicate. Complete SHA-bound response evidence, not error prose, settles received/rejected outcomes; sent calls remain charged.
-- `planning_feedback` / `planning_provenance`: self-contained work transport, per-role sealed evidence and response recovery; no second controller or semantic judge.
-- `final_source_intents`: local gallery, pixels and literal text from PaddleOCR-VL-1.6 classify source roles; `review_required` retains an image with an inconclusive purpose.
+- visual_design_kit creates one visual direction per child from one classified subject image. A changed local topic reuses that direction when the actual style request is unchanged.
+- planning_identity and planning_journal retain the child scope, billed submissions, recovery evidence and explicit retry decisions.
+- image_task_inputs assigns original images and projects facts for each local purpose. The image provider chooses copy and composition during generation.
 - `visual_semantics`: product fact identity and shared visual-planner transport traces.
 - `measurement_sources`: the sole measurement-source authority, moved out of image_task_inputs. Default observed-image quantities remain unchanged; explicit child/size-role permissions may select verified scalar or explicitly axis-labelled product attributes as text-only statements or declared schematic diagrams. It never creates facts, image measurements, or publishing decisions.
 - `image_tasks`: deterministic immutable reference-edit contracts, one per confirmed child/source role.
@@ -52,65 +49,9 @@ planning artifacts before starting image stages. Only deterministic product iden
 evidence-reference and structured fact checks remain in plan compilation; natural
 language image-copy counts are not adjudicated by a second regex/LLM judge.
 
-`factory.py planning-status --job <job> [--child <asin>]` is a read-only projection
-of current contract issues, evidence-catalog identities and exact
-pending request IDs. It writes no locks, artifacts or grants. `resolve-planning-response`
-recovers local saved evidence only; it is not a provider-side request-status query.
-Unknown outcomes without verifiable response bytes remain unresolved.
+The planning-status command reports the child design, source identity and outstanding request IDs. Use resolve-planning-response for original evidence recovery or an explicit request disposition. Status inspection sends no requests.
 
-`run --stages brief --planning-tasks <json>` accepts exact
-`{child, role, visual_design_kit_id}` selections from `planning-status`. It is a
-repair execution subset, not a new RunScope. Shared facts, sources,
-brand/design inputs must still match the saved child contract; otherwise it
-stops before dispatch rather than expanding the selection. Unselected role
-statements, journal state and shared receipts are preserved.
-
-Candidate inventory is a read-only presence projection, not currentness or public eligibility.
-The production summary reports independent asset/binding/request/quality counts;
-never sum them into a generated-image total. An existing candidate with no current
-binding blocks automatic initial generation; explicit revision is a separate action.
-Delivery consumes the candidate owner's immutable provenance references and the
-native-receipt owner, not a hand-built candidate DTO. Exports use
-`Fianl_pics/<parent>/<child>/<role>.<ext>` and immutable child URL snapshots.
-Submit-ready canonical workbooks are projected to `Final_templates/<parent>/`.
-Same-hash commits are idempotent; different content is never overwritten or
-silently renamed. Canonical job artifacts remain the only execution authorities.
-
-`restore-role-contract --job <job> --input <request.json>` previews an explicit
-saved acceptance for a currently pending role. The request fixes child/role,
-expected kit ID, compiled snapshot and candidate manifest path/SHA, and the exact
-original consumed origin indexed in that child's journal. No directory-wide
-search, schema migration, rehashed acceptance, request settlement or publishing approval
-is performed. Applying requires `--apply --proposal-sha256 <preview hash>
---decision-id <id> --reason <reason>`. Current facts, source corrections, bytes,
-shared design and actual edit request must still match; changes affecting other
-roles or an active role operation stop the transaction.
-
-The journal retains replaced ready origins in its existing design_history.
-Local restoration is prepared before the canonical kit changes and completed
-last; unfinished decisions fence normal image execution. Retry the SAME input,
-preview hash and decision ID to finish locally. `cancel-role-restoration` requires
-the exact current plan artifact SHA and a reason; it restores only the prepared
-transaction's preimage and does not cancel any remote request or reset spending.
-Planning status exposes these local decisions and the current plan artifact SHA.
-Task/prompt projection remains with its existing owners in a separately requested
-brief stage. Restoring a contract never upgrades human publishing evidence.
-
-Role-scoped hard-policy revisions narrow only `role_specific_rules` and
-`role_visual_direction` by main/scene/func/size family. Shared/unknown constraints
-remain global. Shared art is checked against its sealed initial context; execution
-also checks the consumed role origin's actual frozen scope, so updating a row
-context cannot launder an old acceptance. ImageTask policy/context identities use
-the same role projection. A role-only change keeps shared art and requires that
-role's original planner to `confirm_policy` (accept, patch or block); it does not
-repurchase a full initial plan or silently change other roles.
-
-Tool requests carry only their selected role policies plus all shared constraints.
-Stop/retry work retains the initial shared plan's stable epoch and advances only
-the affected role's rules; other-role edits cannot reopen no-progress work.
-Existing unknown reservations, counters, source/quantity/material/correction gates
-and actual-request candidate matching remain in force. Planning status exposes
-`accepted_role_policy_current` independently of the saved brief's status.
+Use the normal brief stage for that child. Local classification, style input and the source inventory determine the current work. Explicit image revision is independent of the original planning response.
 
 `configure-measurement-source --job <job> --input <json>` previews a scoped
 `authorize` or `revoke` job-input decision; apply requires the preview hash,
@@ -122,8 +63,7 @@ bounds/part conditions are rejected, not stripped and printed as exact values.
 The Apify source owner supplies one canonical raw directory; raw_dir metadata is
 not a runtime path selector or fallback search list.
 
-`statement:` IDs remain separate from image measurement IDs. The original planner
-selects one source kind for a size contract; its output is still an original-photo
+Declared measurement IDs remain separate from image observations. Each size edit uses its own original. The default text_only mode uses standalone labels without arrows.
 edit. Default `text_only` uses standalone declared labels without arrows.
 Explicit `annotation_mode: declared_diagram` permits schematic arrows on visible
 product extents, never calibrated measurements, hidden endpoints or pixel-derived

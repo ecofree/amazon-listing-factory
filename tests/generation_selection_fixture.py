@@ -56,7 +56,7 @@ def _workspace():
             'AMAZON_FACTORY_PRODUCTION_IMAGEGEN':'0'}))
         stack.enter_context(patch.object(image_resources,'_LEDGER',job/'runtime/resources.json'))
         stack.enter_context(patch.object(image_resources,'_system_memory_bytes',return_value=(32*1024**3,24*1024**3)))
-        stack.enter_context(patch('core.image_generation_executor.generate_with_provider_retries',side_effect=AssertionError('No remote generation in this fixture')))
+        stack.enter_context(patch('core.image_generation_executor.send_provider_request',side_effect=AssertionError('No remote generation in this fixture')))
         # Selection tests own invocation permissions and real candidate commits,
         # not subprocess/memory isolation (covered by the finalizer deadline test).
         # A spawned worker cannot inherit this fixture's memory reservations.

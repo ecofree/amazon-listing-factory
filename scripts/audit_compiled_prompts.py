@@ -16,7 +16,6 @@ if str(ROOT) not in sys.path:
 from core.image_prompt_compiler import compile_task_prompt, PROMPT_CONTRACT_VERSION
 from core.image_tasks import validate_image_task
 from core.io import file_sha256, read_jsonl, write_json
-from core.image_task_inputs import task_renderable_text
 
 
 def main() -> None:
@@ -48,7 +47,7 @@ def main() -> None:
         path.write_text(prompt, encoding='utf-8')
         rows.append({'child': task['child'], 'role': task['role'], 'before_chars': len(previous),
             'after_chars': len(prompt), 'section_chars': sections, 'repeated_exact_lines': repeats,
-            'authored_copy': task_renderable_text(task),
+            'source_purpose': task['image_direction'],
             'prompt_sha256': hashlib.sha256(prompt.encode()).hexdigest(), 'prompt_path': path.name})
     sources = ['core/image_tasks.py', 'core/image_prompt_compiler.py', 'core/image_reference_context.py']
     write_json(args.output / 'audit.json', {'mode': 'offline_recompile_only_not_generation_input',

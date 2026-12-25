@@ -92,12 +92,20 @@ _MOJIBAKE_MARKERS = (
 )
 
 
-def normalize_text(value: Any) -> str:
-    text = str(value or "")
+def plain_fractions(text: str) -> str:
     for char, fraction in zip('¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞',
                               ('1/4','1/2','3/4','1/7','1/9','1/10','1/3','2/3','1/5','2/5','3/5','4/5','1/6','5/6','1/8','3/8','5/8','7/8')):
         text = text.replace(char, ' ' + fraction)
-    text = unicodedata.normalize("NFKC", text).translate(_QUOTE_MAP).replace('⁄', '/')
+    # An adjacent proper fraction with a length unit is part of the mixed
+    # number. Preserve separated range ends, dates and non-measurement IDs.
+    if '/' in text or '⁄' in text:
+        text=re.sub(r'(?<![\w./⁄])([1-9]\d*)-(\d{1,3})[/⁄](\d{1,3})(?=\s*(?:["″“”＂]|in(?:ch(?:es)?)?\b|ft\b|feet\b))',
+                    lambda m: m[0].replace('-', ' ') if 0<int(m[2])<int(m[3]) else m[0],text,flags=re.I)
+    return text.strip()
+
+
+def normalize_text(value: Any) -> str:
+    text = unicodedata.normalize("NFKC", plain_fractions(str(value or ""))).translate(_QUOTE_MAP).replace('⁄', '/')
     text = re.sub(r'(?<=\d)\s*/\s*(?=\d)', '/', text)
     text = re.sub(r"(?<=\d)\s*\u00a1[\u00e5\u00b1]", '"', text)
     text = re.sub(r"(?<=\d)\s*'{2,}", '"', text)
@@ -251,10 +259,10 @@ def us_measurement_text(value: Any, *, upper_bound: bool = False, length_unit: s
 def measurement_qualifiers(value: str) -> tuple[str, ...]:
     """Retain bounds and range meaning that numeric/OCR normalization discards."""
     text = normalize_text(value).casefold()
-    relations = ((r'<=|\u2264|\b(?:at most|up to|no more than|maximum|max)\b', 'upper_inclusive'),
+    relations = ((r'<=|\u2264|\b(?:at most|up to|no (?:more|greater) than|maximum|max)\b', 'upper_inclusive'),
                  (r'>=|\u2265|\b(?:at least|no less than|minimum|min)\b', 'lower_inclusive'),
                  (r'(?<![<>=])<(?![=])|\b(?:less than|under)\b', 'upper_exclusive'),
-                 (r'(?<![<>=])>(?![=])|\b(?:more than|over)\b', 'lower_exclusive'),
+                 (r'(?<![<>=])>(?![=])|\b(?:more than|greater than|over)\b', 'lower_exclusive'),
                  (r'\b(?:recommended|recommendation)\b', 'recommended'),
                  (r'\b(?:approx(?:imately)?\.?|about)\b|[~\u2248]', 'approximate'))
     pattern = '|'.join(f'(?P<{label}>{pattern})' for pattern, label in relations)

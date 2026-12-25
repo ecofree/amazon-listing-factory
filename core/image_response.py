@@ -133,10 +133,20 @@ def _reconcile_saved_bytes(path: Path, row: dict[str, Any], *, persist=True) -> 
     return row
 
 
+def _remaining_submissions(directory, records):
+    # Only new orders freeze a per-image budget. A queue wait has no POST marker.
+    metadata=directory.parents[2]/'job.json'
+    retries=read_json(metadata).get('image_generation_retries') if metadata.is_file() else None
+    if type(retries) is not int or retries not in (1,2,3):return None
+    return max(0,1+retries-sum(bool(r.get('submitted_at')) for p,r in records if p.parent==directory))
+
+
 def _authorization_current(row: dict) -> bool:
     resolution = row.get('resolution') or {}
     if resolution.get('action') != 'approve_one_resend' or resolution.get('duplicate_charge_risk_accepted') is not True:
         return False
+    if resolution.get('authorization_source')=='order_timeout':
+        return bool(resolution.get('authorization_id') and resolution.get('binding')==row.get('binding'))
     try:
         expires=datetime.fromisoformat(resolution['expires_at'])
         return bool(resolution.get('authorization_source') == 'operator' and resolution.get('authorization_id')
@@ -149,7 +159,11 @@ def _authorization_current(row: dict) -> bool:
 def _check_pending_responses(directory: Path, records: list[tuple[Path, dict[str, Any]]], provider: str,
                              logical_id: str = '') -> None:
     pending = [(path, row) for path, row in records if row['status'] in {'submitted', 'resend_authorized'}]
+    if provider and _remaining_submissions(directory,records)==0:
+        raise ReceiptDispositionRequired('Image submission budget exhausted for this edit')
     for path, row in records:
+        if provider and path.parent==directory and row['status']=='finalized':
+            raise CandidateCommitError('This edit already has a finalized response')
         if provider and row.get('provider_failure') and row['provider']==provider and path.parent==directory:
             raise ProviderTransportError(provider,'Provider confirmed failure for this binding; use another route')
         if row['status'] == 'output_rejected':
@@ -159,7 +173,7 @@ def _check_pending_responses(directory: Path, records: list[tuple[Path, dict[str
         resolution = row.get('resolution') or {}
         if row['status'] == 'resend_authorized' and not _authorization_current(row):
             raise ProviderTransportError(provider or row['provider'], 'Resend authorization is no longer current; explicit disposition required', ambiguous=True)
-        authorized_cross_binding = (bool(logical_id) and len(pending) == 1
+        authorized_cross_binding = (resolution.get('authorization_source')=='operator' and bool(logical_id) and len(pending) == 1
             and row.get('request_audit', {}).get('logical_task_id') == logical_id
             and resolution.get('action') == 'approve_one_resend'
             and resolution.get('duplicate_charge_risk_accepted') is True)
@@ -167,6 +181,13 @@ def _check_pending_responses(directory: Path, records: list[tuple[Path, dict[str
                                             and not authorized_cross_binding):
             raise ProviderTransportError(provider or row['provider'],
                 f'Unresolved request or original-binding resend requires reconciliation before another request: {path}', ambiguous=True)
+
+
+def admission_refused(row):
+    audit=row.get('request_audit') or {}
+    return (row.get('schema')==RESPONSE_SCHEMA and row.get('status')=='known_failure'
+            and bool(row.get('submitted_at')) and not audit.get('upstream_task_id')
+            and (audit.get('provider_error') or {}).get('next_action')=='switch_provider')
 
 
 def receipt_work(job, task, prompt, state):
@@ -191,6 +212,17 @@ def receipt_work(job, task, prompt, state):
         _check_pending_responses(directory, records, '', task['logical_task_id'])
     except (ReceiptDispositionRequired, ProviderTransportError, CandidateCommitError):
         return 'awaiting_receipt', {}
+    remaining=_remaining_submissions(directory,records)
+    if remaining==0:
+        return 'blocked_task', {'reason':'image_submission_budget_exhausted'}
+    if remaining:
+        path,last=max(((p,r) for p,r in records if p.parent==directory and r.get('submitted_at')),
+                      key=lambda pair:pair[1]['submitted_at'],default=(None,{}))
+        if admission_refused(last) and not any(p.parent==directory and r['status'] in {
+                'finalized','rejected_content','resend_authorized'} for p,r in records):
+            if any(path.with_suffix(s).is_file() for s in ('.bin','.http','.partial')):
+                return 'awaiting_receipt', {}
+            return 'switch_provider', {'receipt':path.relative_to(job).as_posix(),'evidence':input_revision_id(last)}
     for path,row in reversed(records):
         if path.parent==directory and row.get('provider_failure'):
             return 'switch_provider', {'receipt':path.relative_to(job).as_posix(),'evidence':input_revision_id(row['provider_failure'])}
@@ -210,6 +242,7 @@ def begin_response(directory: Path, *, provider: str, audit: dict[str, Any]) -> 
         records = _pending_responses(directory, str(audit.get('logical_task_id') or ''))
         _check_pending_responses(directory, records, provider, str(audit.get('logical_task_id') or ''))
         path = directory / (uuid.uuid4().hex + '.json')
+        audit['attempt_id']=path.stem
         write_json(path, {'schema': RESPONSE_SCHEMA, 'binding': audit['response_binding'], 'provider': provider,
                          'status': 'prepared', 'submitted_at': None, 'request_audit': dict(audit)})
         return path
@@ -413,11 +446,28 @@ def resolve_response(job: Path, receipt: str, *, action: str, reason: str, provi
     return {'receipt': str(path), 'status': row['status'], 'resolution': row['resolution'], 'requests_sent': 0}
 
 
+def record_image_timeout(path: Path) -> None:
+    """Seal the permitted next attempt at the transport boundary, before worker handoff."""
+    directory=path.parent
+    with process_file_lock(directory.parent/'.receipt.lock'):
+        audit=read_json(path).get('request_audit') or {}
+        records=_pending_responses(directory,str(audit.get('logical_task_id') or ''))
+        if not _remaining_submissions(directory,records):return
+        pending=[(p,r) for p,r in records if r['status'] in {'submitted','received','resend_authorized','output_rejected'}]
+        if len(pending)!=1 or pending[0][0]!=path:return
+        row=pending[0][1]
+        if (row['status']!='submitted' or not row.get('submitted_at') or row.get('body_sha256')
+                or row.get('raw_sha256') or audit.get('upstream_task_id') or audit.get('response_bytes_received')
+                or path.with_suffix('.partial').is_file() or row.get('partial_sha256')):return
+        resolution={'action':'approve_one_resend','binding':directory.name,'authorization_source':'order_timeout',
+                    'authorization_id':path.stem,'recorded_at':datetime.now(timezone.utc).isoformat(),
+                    'reason':'Submitted image timed out without a saved response','duplicate_charge_risk_accepted':True}
+        write_json(path,{**row,'status':'resend_authorized','resolution':resolution})
+
+
 def authorize_unknown_resend(task: dict[str, Any]) -> bool:
-    """Only an unconsumed, current operator grant may allow a replacement."""
-    directory = response_directory(task)
-    records = _pending_responses(directory, str(task.get('logical_task_id') or ''))
-    return _has_resend_grant(task, directory, records)
+    directory=response_directory(task)
+    return _has_resend_grant(task,directory,_pending_responses(directory,str(task.get('logical_task_id') or '')))
 
 
 def _has_resend_grant(task, directory, records):
@@ -431,19 +481,32 @@ def _has_resend_grant(task, directory, records):
         if not _authorization_current(row):
             return False
         resolution = row.get('resolution') or {}
-        return path.parent == directory or (row.get('request_audit', {}).get('logical_task_id')==task.get('logical_task_id')
+        return path.parent == directory or (resolution.get('authorization_source')=='operator'
+            and row.get('request_audit', {}).get('logical_task_id')==task.get('logical_task_id')
             and resolution.get('action')=='approve_one_resend' and resolution.get('duplicate_charge_risk_accepted') is True)
     return False
 
 
 def save_response(path: Path, data: bytes, audit: dict[str, Any]) -> None:
-    record = read_json(path)
     from .image_provider_transport import _validate_output_bytes
     _validate_output_bytes(data)
     raw = path.with_suffix('.bin')
-    write_bytes_atomic(raw, data)
-    write_json(path, {**record, 'status': 'received', 'raw_sha256': file_sha256(raw),
-                     'raw_bytes': raw.stat().st_size, 'request_audit': audit})
+    with process_file_lock(path.parent.parent / '.receipt.lock'):
+        record = read_json(path)
+        record['status'] = 'received'
+        # A timed-out request may return after its replacement. Preserve both
+        # native files without changing the first successful response.
+        if record.get('replaces') or (record.get('resolution') or {}).get('authorization_source')=='order_timeout':
+            for peer in path.parent.glob('*.json'):
+                if peer==path or not peer.with_suffix('.bin').is_file():continue
+                row=read_json(peer)
+                if (row['status'] in {'received','finalized'} and row.get('binding')==record['binding']
+                        and file_sha256(peer.with_suffix('.bin'))==row.get('raw_sha256')):
+                    record.update(status='superseded', replacement_receipt=peer.name)
+                    break
+        write_bytes_atomic(raw, data)
+        write_json(path, {**record, 'raw_sha256': file_sha256(raw),
+                          'raw_bytes': raw.stat().st_size, 'request_audit': audit})
 
 
 def save_transport_response(path: Path, phase: str, data: bytes, audit: dict[str, Any]) -> None:
@@ -492,7 +555,12 @@ def recover_response(task: dict[str, Any], *, check_pending: bool = True, dispat
         records = _pending_responses(directory, logical_id)
         _check_pending_responses(directory, records, '', logical_id)
         if dispatch is not None:
+            recent=sorted((r for p,r in records if p.parent==directory and r.get('submitted_at')),
+                          key=lambda r:r['submitted_at'])
             dispatch.update(resend=_has_resend_grant(task, directory, records),
+                            remaining=_remaining_submissions(directory,records),
+                            attempted=[r['provider'] for r in recent],
+                            nodes=[r['request_audit'].get('image_node') for r in recent],
                             failed={row['provider'] for path, row in records
                                     if path.parent == directory and row.get('provider_failure')})
     return {}

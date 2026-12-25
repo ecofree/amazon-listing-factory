@@ -8,7 +8,7 @@ from .io import read_json
 from .schema import validate_data
 
 
-MEASUREMENT_FACTS = {'height', 'item_weight', 'weight_capacity', 'load_capacity', 'item_depth'}
+MEASUREMENT_FACTS = {'length', 'width', 'height', 'item_weight', 'weight_capacity', 'load_capacity', 'item_depth'}
 _DIMENSION_AXES = {'length': 'length', 'width': 'width', 'height': 'height', 'depth': 'item_depth'}
 _BED_PART_DIMENSIONS = {'inner_width', 'inner_length', 'mattress_width', 'mattress_length', 'clearance'}
 _BED_SIZE = r'California[ -]+King|Cal[ -]+King|Twin(?:[ -]*(?:XL|Extra[ -]+Long))?|Full(?:[ -]+XL)?|Queen|King'
@@ -121,7 +121,28 @@ def effective_product_facts(child: dict[str, Any], category_id: str = '') -> dic
                 quantity = parse_quantity_unit(str(row['value']))
                 if quantity:
                     facts[key], facts[key + '_unit'] = quantity
+    if category_id == 'artificial_tree' or not category_id and ('artificial_tree' in (child.get('product_specific') or {}) or 'light_count' in facts):
+        state = lighting_state(facts)
+        if state is None and re.search(r'\bunlit\b', str(child.get('title') or ''), re.I):
+            state = False
+        if state is not None:
+            facts['has_lights'] = 'Yes' if state else 'No'
+            if not state:
+                for name in ('light_color','lighting_color','light_colour','light_type'):
+                    facts.pop(name,None)
     return facts
+
+
+def lighting_state(facts):
+    count = str(facts.get('light_count','')).replace(',','').strip()
+    if re.fullmatch(r'\d+(?:\.\d+)?',count):
+        return float(count)>0
+    for key in ('has_lights','has_builtin_light','light_included','has_led','light_type'):
+        if facts.get(key) is None:continue
+        value = str(facts[key]).strip().casefold()
+        if value in {'no','false','0','unlit','no lights','none'}:return False
+        if value in {'yes','true','1'}:return True
+    return None
 
 
 def _bed_size_names(text: str, *, origin: str) -> list[str]:
@@ -181,30 +202,32 @@ def _size_decisions(child, category_id, images):
             for name in names:
                 add(1,'size',name,next(line for line in image_lines if name in _bed_size_names(normalize_text(line),origin='source_image')),
                     source='source_image',source_index=image['source_index'],source_sha256=image['source_sha256'])
-        labels = r'(?:(?:overall|product|item|assembled|bed(?:\s+frame)?|frame)\s+)?'
-        for tier, line, proof in [(0, clause, {'source': 'title'}) for clause in re.split(r'[,;]|(?<!\d)\.(?!\d)', title)] + [
-            (1, line, {'source': 'source_image', 'source_index': image['source_index'], 'source_sha256': image['source_sha256']})
-            for image in own_images for line in image.get('ocr_evidence', {}).get('lines', [])]:
-            # An unlabelled list of numbers or a scoped clearance/mattress/part label cannot prove an outer axis.
-            normalized = normalize_text(line)
-            try:
-                measures = _records(normalized)
-            except ValueError:
-                continue
-            for record in measures:
-                axis = record['axis']
-                if record['relations']:continue
-                if re.search(r'\b(?:under[ -]+(?:the[ -]+)?bed|floor|ground)\b.*\b(?:clearance|height)\b|\bclearance\b', normalized, re.I):
-                    if axis in ('height','') and len(measures)==1:
-                        add(tier, 'clearance', record['text'], line, **proof)
-                elif axis in ('width','length') and re.search(r'\b(?:inner|inside|interior)\s+'+axis+r'\b',normalized,re.I):
-                    add(tier, 'inner_'+axis, record['text'], line, **proof)
-                elif axis in ('width','length') and record['owner']=='mattress':
-                    add(tier, 'mattress_'+axis, record['text'], line, **proof)
-                elif (axis in _DIMENSION_AXES and record['owner'] == 'product'
-                      and (tier == 0 or re.match(r'^' + labels + r'(?:dimensions?\b|length\b|width\b|height\b|depth\b|\d)', normalized, re.I))
-                      and not re.search(r'\b(headboard|footboard|under[ -]bed|clearance|mattress|slats?|inner|inside|interior)\b', normalized, re.I)):
-                    add(tier, _DIMENSION_AXES[axis], record['text'], line, **proof)
+    else:
+        own_images = images
+    labels = r'(?:(?:overall|product|item|assembled|bed(?:\s+frame)?|frame)\s+)?'
+    for tier, line, proof in [(0, clause, {'source': 'title'}) for clause in re.split(r'[,;]|(?<!\d)\.(?!\d)', title)] + [
+        (1, line, {'source': 'source_image', 'source_index': image['source_index'], 'source_sha256': image['source_sha256']})
+        for image in own_images for line in image.get('ocr_evidence', {}).get('lines', [])]:
+        # An unlabelled list of numbers or a scoped clearance/mattress/part label cannot prove an outer axis.
+        normalized = normalize_text(line)
+        try:
+            measures = _records(normalized)
+        except ValueError:
+            continue
+        for record in measures:
+            axis = record['axis']
+            if record['relations']:continue
+            if bed and re.search(r'\b(?:under[ -]+(?:the[ -]+)?bed|floor|ground)\b.*\b(?:clearance|height)\b|\bclearance\b', normalized, re.I):
+                if axis in ('height','') and len(measures)==1:
+                    add(tier, 'clearance', record['text'], line, **proof)
+            elif bed and axis in ('width','length') and re.search(r'\b(?:inner|inside|interior)\s+'+axis+r'\b',normalized,re.I):
+                add(tier, 'inner_'+axis, record['text'], line, **proof)
+            elif bed and axis in ('width','length') and record['owner']=='mattress':
+                add(tier, 'mattress_'+axis, record['text'], line, **proof)
+            elif (axis in _DIMENSION_AXES and record['owner'] == 'product'
+                  and (tier == 0 or re.match(r'^' + labels + r'(?:dimensions?\b|length\b|width\b|height\b|depth\b|\d)', normalized, re.I))
+                  and not re.search(r'\b(headboard|footboard|under[ -]bed|clearance|mattress|slats?|inner|inside|interior)\b', normalized, re.I)):
+                add(tier, _DIMENSION_AXES[axis], record['text'], line, **proof)
 
     size_evidence = current.get('size', {}).get('evidence') or []
     for row in size_evidence:
@@ -232,7 +255,7 @@ def _size_decisions(child, category_id, images):
                 'candidates': list(dict.fromkeys(row['value'] for row in rows))}
 
     decisions = {'size': choose('size')} if bed or size_evidence or any(tier.get('size') for tier in tiers) else {}
-    if not bed or not any(set(tier) - {'size'} for tier in tiers[:2]):
+    if not any(set(tier) - {'size'} for tier in tiers[:2]):
         return decisions
     facts = effective_product_facts(child, category_id)
     for field in sorted(_BED_PART_DIMENSIONS & (set(tiers[0]) | set(tiers[1]))):
@@ -510,6 +533,7 @@ def read_product_family(job_dir: str | Path, *, allow_metadata_stale: bool = Fal
             or identity['category_id'] != data['category_id']):
         raise ProductFamilyError('ProductFamily source identity disagrees with its own projection')
     root = path.parent.parent
+    job = {}
     if (root / 'job.json').is_file():
         from .job import load_job
         job = load_job(root)
@@ -546,24 +570,46 @@ def read_product_family(job_dir: str | Path, *, allow_metadata_stale: bool = Fal
         )
     if not source_snapshot:
         images = {}
-        if data['category_id'].casefold() == 'bed_frame':
-            from .final_source_intents import FINAL_SOURCE_INTENT_ARTIFACT, read_final_source_intents
-            if (root / 'reports' / FINAL_SOURCE_INTENT_ARTIFACT).is_file():
-                for row in read_final_source_intents(root, children=fact_children, dimension_evidence_only=True):
-                    images.setdefault(row['child'], []).append(row)
+        from .final_source_intents import FINAL_SOURCE_INTENT_ARTIFACT, read_final_source_intents
+        if (root / 'reports' / FINAL_SOURCE_INTENT_ARTIFACT).is_file():
+            for row in read_final_source_intents(root, children=fact_children, dimension_evidence_only=True):
+                images.setdefault(row['child'], []).append(row)
         for child in data['family']['children']:
             asin = child['asin']
             if fact_children is None or asin in fact_children:
                 normalized = child.setdefault('normalized_facts', {})
+                declaration = job.get('confirmed_materials', {}).get(asin)
+                if declaration:
+                    resolved = normalized.setdefault('resolved_facts', {})
+                    for part, value in declaration['parts'].items():
+                        key = fact_key(part + ' material')
+                        prior = resolved.get(key, {})
+                        resolved[key] = {
+                            'status': 'confirmed', 'value': value,
+                            'candidates': list(dict.fromkeys([value, *prior.get('candidates', [])])),
+                            'evidence': [*prior.get('evidence', []), {
+                                'source': declaration['source'], 'asin': asin, 'owner': part, 'value': value}],
+                        }
                 decisions = _size_decisions(child, data['category_id'], images.get(asin, ()))
                 if decisions:
+                    # Title-derived dimensions already project the full tuple on
+                    # the first read. Only a new image-derived tuple can replace
+                    # previously inline axes.
+                    supplied = {} if any(decisions.get(axis,{}).get('source_priority')=='title'
+                                         for axis in _DIMENSION_AXES.values()) else effective_product_facts(child)
                     prior = normalized.setdefault('resolved_facts', {})
                     for key, decision in decisions.items():
                         old = prior.get(key, {})
                         value = decision['value']
-                        current = old.get('status') == decision['status'] == 'confirmed'
-                        equivalent = current and identity_values_equal(old.get('value'),value) and all(
-                            identity_values_equal(candidate,value) for candidate in decision.get('candidates',[]))
+                        # A first corroborating read can also confirm an inline
+                        # source value that never needed a resolution.
+                        recorded=old.get('value') if old else supplied.get(key)
+                        if not old and recorded and supplied.get(key+'_unit'):
+                            recorded=f"{recorded} {supplied[key+'_unit']}"
+                        equivalent = (decision['status']=='confirmed' and recorded and
+                            (old.get('status')=='confirmed' if old else key in _DIMENSION_AXES.values())
+                            and identity_values_equal(str(recorded),value) and all(
+                                identity_values_equal(candidate,value) for candidate in decision.get('candidates',[])))
                         if equivalent:
                             # Preserve byte-stable consumer inputs after independent
                             # confirmation of the same value. Provenance is kept on

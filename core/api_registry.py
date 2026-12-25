@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -42,15 +44,22 @@ class ApiRegistryEntry:
 
 def configured_registry_entries(*, settings=None) -> list[ApiRegistryEntry]:
     """Include recoverable configuration faults when observing an allowed account's connections."""
-    blocked_accounts = load_provider_policy().get("forbidden_provider_accounts", {})
+    policy = load_provider_policy()
+    blocked_accounts = policy.get("forbidden_provider_accounts", {})
     entries: list[ApiRegistryEntry] = []
     for item in _raw_registry_items(settings=settings):
         try:
             entry = _normalize_entry(item, settings=settings)
         except (ValueError, TypeError, KeyError):
             continue
-        if entry is not None and not forbidden_registry_account(entry, blocked_accounts):
-            entries.append(entry)
+        if entry is None or forbidden_registry_account(entry, blocked_accounts):
+            continue
+        if entry.family == "image_generation" and (
+            entry.key_env not in policy["image_generation"]["allowed_key_envs"]
+            or item.get("api_key") or item.get("key")
+        ):
+            continue
+        entries.append(entry)
     return entries
 
 
@@ -105,17 +114,36 @@ def model_clients_for_scope(scope: str, *, settings=None) -> list[dict[str, str]
     return clients
 
 
+_IMAGE_SCOPE = ContextVar('image_registry_scope', default=None)
+
+
+@contextmanager
+def image_registry_scope():
+    """Read once per scheduling pass or worker. A subsequent order reads fresh settings."""
+    token = _IMAGE_SCOPE.set({})
+    try:
+        yield
+    finally:
+        _IMAGE_SCOPE.reset(token)
+
+
 def image_provider_entries() -> list[ApiRegistryEntry]:
-    return [
+    scope = _IMAGE_SCOPE.get()
+    if scope is not None and 'entries' in scope:
+        return scope['entries']
+    entries = [
         entry
         for entry in _entries_for_scope("image_generation", family="image_generation")
         if entry.family == "image_generation"
         and "image_generation" in entry.scopes
         and entry.name
         and entry.url
-        and (entry.key_env or entry.api_key)
+        and entry.api_key
         and entry.api_type in IMAGE_API_TYPES
     ]
+    if scope is not None:
+        scope['entries'] = entries
+    return entries
 
 
 def image_provider_names() -> list[str]:
@@ -138,22 +166,6 @@ def image_provider_resource_group(name: str) -> str:
 
 def image_provider_fallback_only(name: str) -> bool:
     return any(entry.name == name and entry.raw.get("fallback_only") is True for entry in image_provider_entries())
-
-
-def dedupe_image_provider_names(names: list[str]) -> list[str]:
-    """Collapse logical aliases that resolve to the same physical endpoint/model."""
-    unique: list[str] = []
-    identities: set[str] = set()
-    for name in names:
-        logical_name = str(name or "").strip()
-        if not logical_name:
-            continue
-        identity = image_provider_identity_key(image_provider_physical_identity(logical_name))
-        if identity in identities:
-            continue
-        identities.add(identity)
-        unique.append(logical_name)
-    return unique
 
 
 def image_provider_identity_key(identity: dict[str, Any]) -> str:
@@ -268,8 +280,8 @@ def validate_registry(*, items=None,settings=None) -> tuple[list[dict[str, str]]
                 errors.append({"error": f"api_registry {label}: image_generation requires prompt_max_chars >= 1000"})
             request_size = str(entry.protocol_profile.get("request_size") or "")
             output_contract = str(entry.protocol_profile.get("output_contract") or "")
-            if not re.fullmatch(r"[1-9]\d{2,4}x[1-9]\d{2,4}", request_size):
-                errors.append({"error": f"api_registry {label}: image_generation requires a pixel request_size"})
+            if request_size != '1:1' and not re.fullmatch(r"([1-9]\d{2,4})x\1", request_size):
+                errors.append({"error": f"api_registry {label}: use 1:1 or equal pixel dimensions"})
             if output_contract != "square":
                 errors.append({"error": f"api_registry {label}: image_generation output_contract must be square"})
         else:
